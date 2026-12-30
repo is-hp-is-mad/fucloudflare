@@ -445,12 +445,31 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .meter-bar.warn i{background:var(--color-kumo-warning)}
 .meter-bar.bad i{background:var(--color-kumo-danger)}
 
-/* Sub-tabs (for Workers / KV / D1 / Cron) */
-.tabs{display:flex;align-items:center;gap:4px;border-bottom:1px solid var(--color-kumo-hairline);margin-bottom:18px;overflow-x:auto}
-.tabs{gap:2px;border-bottom:0;padding:3px;background:var(--color-kumo-recessed);border-radius:var(--r-lg);width:max-content;max-width:100%}
-.tab{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 14px;border-radius:var(--r-md);background:transparent;box-shadow:none;color:var(--text-color-kumo-subtle);font-size:13.5px;font-weight:500}
-.tab:hover:not(:disabled){background:transparent;box-shadow:none;color:var(--text-color-kumo-strong)}
+/* The tabs of an object's page: links, so each has an address; on a narrow screen they scroll sideways */
+.tabs{position:relative;display:flex;align-items:center;gap:2px;margin-bottom:18px;padding:3px;background:var(--color-kumo-recessed);border-radius:var(--r-lg);width:max-content;max-width:100%;overflow-x:auto;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tab{flex:none;display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 14px;border-radius:var(--r-md);color:var(--text-color-kumo-subtle);font-size:13.5px;font-weight:500;white-space:nowrap;text-decoration:none}
+.tab:hover{color:var(--text-color-kumo-strong);text-decoration:none}
+.tab:focus-visible{outline:2px solid var(--clay-dark);outline-offset:-2px}
 .tab.on,.tab.on:hover{background:var(--color-kumo-base);color:var(--text-color-kumo-strong);box-shadow:0 1px 3px rgba(0,0,0,.08),0 0 0 .5px var(--color-kumo-line)}
+/* the way back to the list, above the title of an object's page */
+.ph>div:first-child{min-width:0}
+.ph h1{overflow-wrap:anywhere}
+.ph h1 .mono{font-size:23px;font-weight:500}
+.crumb{display:inline-flex;align-items:center;gap:5px;margin:0 0 8px -2px;color:var(--text-color-kumo-subtle);font-size:13px}
+.crumb svg{width:15px;height:15px;flex:none}
+.crumb:hover{color:var(--text-color-kumo-strong)}
+.crumb .mono{font-size:12.5px}
+a.nm{font-weight:600;overflow-wrap:anywhere}
+a.nm.mono{font-size:13px}
+a.lk{display:inline-flex;align-items:center;padding:3px 6px;font-size:13px}
+ul.plain{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+ul.plain li{display:flex;align-items:center;justify-content:space-between;gap:10px}
+ul.plain li>:first-child{min-width:0;overflow-wrap:anywhere}
+pre.src{margin:0;padding:12px 14px;max-height:420px;overflow:auto;background:var(--color-kumo-recessed);border:1px solid var(--color-kumo-hairline);border-radius:var(--r-md);font-family:var(--mono);font-size:12.5px;line-height:1.6;color:var(--text-color-kumo-strong);white-space:pre-wrap;overflow-wrap:anywhere}
+.cb>pre.src+.hint{margin:10px 0 0}
+textarea.code{min-height:min(62vh,640px);line-height:1.6;tab-size:2;white-space:pre;overflow:auto}
+#wCodeErr:empty{display:none}
 
 /* Fleet nodes & drag-and-drop board */
 .nodes{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-bottom:18px}
@@ -635,7 +654,7 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 }
 /* fingers: row links get room to be hit, and a gap between them */
 @media (pointer:coarse){
-  button.lk{min-height:34px;padding:6px 8px}
+  button.lk,a.lk{min-height:34px;padding:6px 8px}
   .npill .x{min-width:28px;min-height:28px;margin:-6px -8px -6px -4px}
   td.act button.lk+button.lk{margin-left:4px}
 }
@@ -715,7 +734,7 @@ const setBrand = b => { if (b && typeof b === "string") BRAND = b; document.titl
 let S = { view: "overview" };
 const C = {};
 const F = {};
-const WUI = { tab: "scripts", wf: "", wfInst: "", kvNs: "", d1Db: "", d1Sql: "SELECT name, type FROM sqlite_master WHERE type IN ('table','view');", d1Res: null, aeSql: "SHOW TABLES", aeRes: null, aeNode: "" };
+const WUI = { d1Db: "", d1Sql: "SELECT name, type FROM sqlite_schema WHERE type IN ('table', 'view');", d1Res: null, aeSql: "SHOW TABLES", aeRes: null, aeNode: "", code: null };
 
 // ----------------------------------------------------------------- i18n ----
 // The page is written in Chinese. In English, every text it shows is looked up in I18N_EN (at the end of
@@ -957,11 +976,11 @@ async function api(method, path, body, raw) {
   if (body !== undefined && !raw) headers["Content-Type"] = "application/json";
   const r = await authFetch(path, { method, headers, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) });
   if (!(r.headers.get("content-type") || "").includes("json")) {
-    if (!r.ok) throw new Error("HTTP " + r.status);
+    if (!r.ok) throw Object.assign(new Error("HTTP " + r.status), { status: r.status });
     return r.text();
   }
   const d = await r.json();
-  if (!d.success) throw new Error(apiText((d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status));
+  if (!d.success) throw Object.assign(new Error(apiText((d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status)), { status: r.status });
   return d.result;
 }
 // every page of a paged list (the API gives at most 5000 a page): asks for
@@ -1007,7 +1026,7 @@ function toast(msg, bad) {
   setTimeout(() => t.remove(), bad ? 6000 : 2500);
 }
 const run = async f => { try { await f(); } catch (e) { toast(e.message, true); } };
-function logout() { pushStop(); token = ""; me = {}; AUTH = { step: "start" }; localStorage.removeItem("fucf_token"); localStorage.removeItem("fucf_token_ok"); render(); }
+function logout() { pushStop(); token = ""; me = {}; WUI.d1Res = WUI.aeRes = null; AUTH = { step: "start" }; localStorage.removeItem("fucf_token"); localStorage.removeItem("fucf_token_ok"); render(); }
 // the session `used` has ended: signed out here, and in other tabs too unless one of them has signed in since
 function endSession(msg, used) {
   loginError = msg;
@@ -1897,8 +1916,8 @@ function redrawTable(id) {
   if (IE && el.contains(IE.el)) ieClose();
   (el.closest(".tblk") || el.closest(".tw")).outerHTML = table(...t);
 }
-// a search box for the table `id` (data-filter), once it has more than a few rows
-const findBox = (id, n, ph) => n > 6 ? `<input type="search" placeholder="${esc(ph || "搜索")}" data-filter="${id}" value="${esc(F[id] || "")}" aria-label="${esc(ph || "搜索")}">` : "";
+// a search box for the table `id` (data-filter), once it has more than a few rows (or a search is on)
+const findBox = (id, n, ph) => n > 6 || F[id] ? `<input type="search" placeholder="${esc(ph || "搜索")}" data-filter="${id}" value="${esc(F[id] || "")}" aria-label="${esc(ph || "搜索")}">` : "";
 const attrs = data => Object.entries(data || {}).map(([k, v]) => `data-${k}="${esc(v)}"`).join(" ");
 const btn = (act, text, data, cls, extra = "") => `<button type="button" class="${cls || ""}" data-act="${act}" ${attrs(data)} ${extra}>${text}</button>`;
 const lk = (act, text, data, cls) => btn(act, text, data, "lk " + (cls || ""));
@@ -2169,7 +2188,7 @@ const CACHE_WHY = {
   method: ["不是 GET / HEAD", "提交类的请求从不缓存"],
   authorization: ["带着登录凭据", "带 Authorization 头的请求从不缓存"],
   access: ["要先登录 Access", "Access 后面的内容从不缓存"],
-  worker: ["Worker 的应答", "在脚本的编辑页打开“缓存它的公开应答”"],
+  worker: ["Worker 的应答", "在这个 Worker 的“设置”页打开“缓存它的公开应答”"],
   rule_bypass: ["缓存规则不让存", "有一条缓存规则写着强制不缓存"],
   dev_mode: ["开发模式开着", "在缓存页关掉开发模式"],
 };
@@ -2959,7 +2978,7 @@ const ZONE = {
       card("图片缩放", "", setRow("图片缩放", `开启后，<code>https://${esc(z.name)}/cdn-cgi/image/width=400,format=webp/photos/a.jpg</code> 取本站的 <code>/photos/a.jpg</code>，缩放、转换格式后返回，结果按原图内容和参数缓存。原图照常经过防火墙、规则和缓存；只能取本域名下的路径。参数有 width、height、fit（scale-down、contain、cover、crop、pad）、quality（只对 JPEG）、format（jpeg、png、webp），不认识的忽略。只处理 16 MiB、5000 万像素以内的 JPEG、PNG、WebP，输出每边最多 4096 像素；动图和其他类型原样返回。`, sw("image_resizing", z.settings.image_resizing, "图片缩放"))) };
   },
   async workers(z) {
-    return { sub: "把匹配的请求交给 Worker 脚本处理。脚本本身在账户主页的 Workers 里管理。", acts: '<a class="btn" href="#/workers">管理脚本</a>', body: await ruleSection(z.id, "route") };
+    return { sub: "把匹配的请求交给 Worker 脚本处理。脚本本身在账户主页的 Workers 里管理。", acts: '<a class="btn" href="#/workers">管理 Worker</a>', body: await ruleSection(z.id, "route") };
   },
   async email(z) {
     const [e, dests] = await Promise.all([api("GET", `/zones/${z.id}/email`), api("GET", "/email/routing/addresses?per_page=200").catch(() => [])]);
@@ -3405,209 +3424,6 @@ async function viewSteer() {
         `<span class="flow flow-drop" data-drop-kind="steer-rule" data-rule-id="${esc(r.id)}">${r.nodes.map((n, i) => `<span class="tag pri fchip" ${admin ? `draggable="true" data-drag-kind="steer-node" data-rule-id="${esc(r.id)}" data-idx="${i}" data-drop-kind="steer-node"` : ""}>${esc(n)}${admin && r.nodes.length > 1 ? `<button type="button" class="x" data-act="steerNodeRm" data-rule-id="${esc(r.id)}" data-idx="${i}" title="从本规则移除">×</button>` : ""}</span>`).join('<span class="arr">→</span>')}</span>`) },
       { label: "状态", fmt: r => (r.enabled ? '<span class="st ok">启用</span>' : '<span class="st">停用</span>') },
     ], C.steer, r => rowActs("steerEdit", "steerDel", { id: r.id }), `<b>还没有调度规则</b>访客目前只按节点负责的大洲分配。<br><br>${btn("steerEdit", "添加规则", {}, "pri")}`)) + measuredCard(measured) };
-}
-
-// ------------------------------------------------------------ Workflows ----
-// Durable multi-step runs of a class a Worker exports (src/workers/workflows.rs).
-const WF_ST = { queued: ["", "排队中"], running: ["ok", "运行中"], waiting: ["", "等待中"], paused: ["warn", "已暂停"], complete: ["ok", "已完成"], errored: ["bad", "出错"], terminated: ["", "已终止"] };
-const wfSt = s => { const x = WF_ST[s] || ["", s]; return `<span class="st ${x[0]}">${esc(x[1])}</span>`; };
-const wfJson = v => v === null || v === undefined ? '<span class="hint">—</span>' : `<code class="expr">${esc(JSON.stringify(v))}</code>`;
-const wfErr = e => e ? `<span class="tag bad">${esc(e.name)}</span> ${esc(e.message)}` : '<span class="hint">—</span>';
-async function workflowsTab(tabsHtml) {
-  const admin = me.role === "admin";
-  const flows = (await api("GET", "/workflows?per_page=100").catch(() => [])) || [];
-  C.workflows = flows;
-  C.workers = (await api("GET", "/workers/scripts").catch(() => [])) || [];
-  if (WUI.wf && !flows.some(f => f.name === WUI.wf)) { WUI.wf = ""; WUI.wfInst = ""; }
-  if (!WUI.wf && flows.length) WUI.wf = flows[0].name;
-  let insts = "", detail = "";
-  if (WUI.wf) {
-    const list = (await api("GET", `/workflows/${encodeURIComponent(WUI.wf)}/instances?per_page=100`).catch(() => [])) || [];
-    if (WUI.wfInst && !list.some(i => i.id === WUI.wfInst)) WUI.wfInst = "";
-    const ctl = i => {
-      if (!admin) return "";
-      const d = { wf: WUI.wf, id: i.id }, out = [];
-      if (["queued", "running", "waiting"].includes(i.status)) out.push(lk("wfCtl", "暂停", { ...d, action: "pause" }));
-      if (i.status === "paused") out.push(lk("wfCtl", "继续", { ...d, action: "resume" }));
-      if (!["complete", "errored", "terminated"].includes(i.status)) out.push(lk("wfCtl", "终止", { ...d, action: "terminate" }, "bad"));
-      out.push(lk("wfCtl", "重启", { ...d, action: "restart" }));
-      return out.join("");
-    };
-    insts = card(`实例 · ${esc(WUI.wf)} <span class="cnt">${list.length}</span>`, admin ? btn("wfRun", "新建实例", { wf: WUI.wf }, "pri sm") : "", table([
-      { label: "实例 ID", fmt: i => `<a href="#" data-act="wfInst" data-id="${esc(i.id)}"><b class="mono">${esc(i.id)}</b></a>${i.id === WUI.wfInst ? ' <span class="tag pri">当前</span>' : ""}` },
-      { label: "状态", fmt: i => wfSt(i.status) },
-      { label: "创建时间", fmt: i => when(i.created_on) },
-      { label: "结束时间", fmt: i => when(i.ended_on) },
-    ], list, i => lk("wfInst", "步骤", { id: i.id }) + ctl(i), "<b>还没有实例</b>用“新建实例”、API，或在 Worker 里通过绑定（env.名称.create）启动一次运行。"));
-    if (WUI.wfInst) {
-      const i = await api("GET", `/workflows/${encodeURIComponent(WUI.wf)}/instances/${encodeURIComponent(WUI.wfInst)}`).catch(() => null);
-      if (i) {
-        const head = `<div class="cb"><div class="hint" style="margin-bottom:8px">已执行 ${esc(i.executions)} 次${i.wake ? ` · 下次唤醒 ${when(i.wake)}` : ""}${i.redacted ? " · 你的角色看不到参数、结果和错误内容" : ""}</div>
-          ${i.error ? `<div class="note warn">${wfErr(i.error)}</div>` : ""}${i.output !== null && i.output !== undefined ? `<div class="hint">输出</div>${wfJson(i.output)}` : ""}</div>`;
-        detail = card(`步骤 · ${esc(i.id)} ${wfSt(i.status)}`, "", head + table([
-          { label: "步骤", fmt: st => `<b class="mono">${esc(st.name)}</b>` },
-          { label: "类型", fmt: st => st.type === "sleep" ? '<span class="tag blue">睡眠</span>' : '<span class="tag">step.do</span>' },
-          { label: "状态", fmt: st => ({ complete: '<span class="st ok">完成</span>', failed: '<span class="st bad">失败</span>', retrying: '<span class="st warn">等待重试</span>', sleeping: '<span class="st">睡眠中</span>' }[st.state] || esc(st.state)) },
-          { label: "尝试次数", fmt: st => st.type === "sleep" ? '<span class="hint">—</span>' : esc(st.attempts), cls: "num" },
-          { label: "时间", fmt: st => `${when(st.start)} → ${st.state === "retrying" ? "重试于 " + when(st.retry_at) : when(st.end)}` },
-          { label: "结果 / 错误", fmt: st => st.error ? wfErr(st.error) : st.type === "sleep" ? '<span class="hint">—</span>' : wfJson(st.output) },
-        ], i.steps || [], null, "还没有步骤"));
-      }
-    }
-  }
-  return { title: "Workflows", sub: "多步骤的持久任务：每一步的结果存下来，失败按退避重试，step.sleep 到点自动唤醒；节点重启后从存下的步骤接着跑。", acts: admin && C.workers.length ? btn("wfEdit", "新建工作流", {}, "pri") : "", body:
-    tabsHtml +
-    card(`工作流 <span class="cnt">${flows.length}</span>`, "", table([
-      { label: "名称", fmt: f => `<a href="#" data-act="wfSelect" data-name="${esc(f.name)}"><b class="mono">${esc(f.name)}</b></a>${f.name === WUI.wf ? ' <span class="tag pri">当前</span>' : ""}` },
-      { label: "Worker 脚本", fmt: f => `<span class="mono">${esc(f.script_name)}</span>` },
-      { label: "类名", fmt: f => `<span class="mono">${esc(f.class_name)}</span>` },
-      { label: "实例", fmt: f => { const c = Object.entries(f.instances || {}).filter(([, n]) => n).map(([st, n]) => `${(WF_ST[st] || ["", st])[1]} ${n}`); return c.length ? chips(c) : '<span class="hint">—</span>'; } },
-      { label: "更新时间", fmt: f => when(f.modified_on) },
-    ], flows, f => lk("wfSelect", "实例", { name: f.name }) + (admin ? lk("wfEdit", "编辑", { name: f.name }) + lk("wfDel", "删除", { name: f.name }, "bad") : ""),
-    "<b>还没有工作流</b>在 Worker 脚本里导出一个继承 WorkflowEntrypoint 的类，再在这里用名称、脚本和类名定义工作流；wrangler deploy 的 [[workflows]] 也会建在这里。只有管理员能定义、启动和控制工作流。")) + insts + detail };
-}
-
-// -------------------------------------------- Workers, KV, D1 & Cron (R1) ----
-async function viewWorkers() {
-  WUI.tab = { kv: "kv", d1: "d1", workflows: "flows", "analytics-engine": "ae" }[S.view] || WUI.tab;
-
-  const tabsHtml = `<div class="tabs" role="tablist">
-    ${btn("wTab", "Workers 脚本", { tab: "scripts" }, "tab" + (WUI.tab === "scripts" ? " on" : ""))}
-    ${btn("wTab", "Workers KV", { tab: "kv" }, "tab" + (WUI.tab === "kv" ? " on" : ""))}
-    ${btn("wTab", "D1 数据库", { tab: "d1" }, "tab" + (WUI.tab === "d1" ? " on" : ""))}
-    ${btn("wTab", "Cron 定时触发", { tab: "cron" }, "tab" + (WUI.tab === "cron" ? " on" : ""))}
-    ${btn("wTab", "Workflows", { tab: "flows" }, "tab" + (WUI.tab === "flows" ? " on" : ""))}
-    ${me.role === "admin" ? btn("wTab", "Analytics Engine", { tab: "ae" }, "tab" + (WUI.tab === "ae" ? " on" : "")) : ""}
-  </div>`;
-  if (WUI.tab === "flows") return workflowsTab(tabsHtml);
-
-  // Analytics Engine (src/workers/analytics_engine.rs): the points each node's Workers wrote, read with SQL
-  // (administrators only). Every node keeps its own points: the nodes are asked when this tab shows and when
-  // a query runs (fleet=1: each node's own answer; node=NAME: that node's), and nothing is added up across them.
-  if (WUI.tab === "ae" && me.role === "admin") {
-    const st = await fleetGet("/analytics_engine/status?fleet=1").catch(e => ({ error: e.message }));
-    const engines = (Array.isArray(st.by_node) ? st.by_node : []).filter(isObj);
-    const keeping = engines.filter(n => n.enabled).map(n => n.node);
-    if (WUI.aeNode && !keeping.includes(WUI.aeNode)) WUI.aeNode = "";
-    const line = n => {
-      const c = n.counters || {};
-      const dropped = (c.dropped_queue_full || 0) + (c.dropped_invocation_limit || 0) + (c.dropped_write_failed || 0) + (c.dropped_disabled || 0);
-      return n.enabled
-        ? `<div class="hint">节点 ${esc(n.node)} · 数据集 ${(n.datasets || []).length ? chips(n.datasets, "blue") : "（还没有）"} · 保留 ${esc(n.retention_days)} 天 · 已用 ${bytes(n.used_bytes)} / ${bytes(n.max_bytes)} · 已写入 ${esc(c.written || 0)} · 截断 ${esc(c.truncated || 0)} · 丢弃 ${esc(dropped)} · 过期删除 ${esc(c.deleted_retention || 0)} · 超限删除 ${esc(c.deleted_size_cap || 0)}</div>`
-        : `<div class="hint">节点 ${esc(n.node)} · 没有开启 Analytics Engine：加速节点不保存数据点，Worker 写的点会被丢弃（已丢弃 ${esc(dropped)} 个）</div>`;
-    };
-    const info = st.error ? `<div class="note">${esc(st.error)}</div>`
-      : !keeping.length ? '<div class="note">没有节点开启 Analytics Engine：Worker 写的点会被丢弃（计数）。</div>' + engines.map(line).join("")
-      : `<div style="margin-bottom:8px">${engines.map(line).join("")}${fleetMiss(st.nodes)}</div>`;
-    const pick = `<label class="f"><span>查询哪个节点的数据</span><select id="aeNodeBox" aria-label="查询哪个节点的数据"><option value="">所有节点（各答各的，不合计）</option>${keeping.map(n => `<option value="${esc(n)}"${n === WUI.aeNode ? " selected" : ""}>${esc(n)}</option>`).join("")}</select></label>`;
-    const one = r => {
-      const rows = r.data || [];
-      const cols = (r.meta || []).map(m => ({ label: m.name, fmt: row => show(row[m.name]) }));
-      return `<div style="margin-top:14px">
-        ${typeof r.error === "string" ? `<div class="hint" style="margin-bottom:8px">节点 ${esc(r.node || "")} · 没有结果：${esc(apiText(r.error))}</div>`
-          : `<div class="hint" style="margin-bottom:8px">节点 ${esc(r.node || "")} · 返回 ${esc(r.rows)} 行${r.truncated ? "（超过上限，已截断）" : ""}</div>${rows.length ? table(cols, rows, null, "") : '<div class="note">查询成功，没有返回行。</div>'}`}</div>`;
-    };
-    let resHtml = "";
-    if (WUI.aeRes) resHtml = WUI.aeRes.fleet ? fleetMiss(WUI.aeRes.nodes) + (WUI.aeRes.answers || []).filter(isObj).map(one).join("") : one(WUI.aeRes);
-    return { title: "Workers Analytics Engine", sub: "Worker 用 env.<BINDING>.writeDataPoint({ blobs, doubles, indexes }) 写数据点，这里用 SQL 查询。数据按节点保存、不在节点之间同步：每个节点只有它自己的 Worker 写的点，打开这个页面和执行查询时才向各节点拉取，各节点各答各的；SQL 是 SQLite 的只读子集，每个数据集是一张表。", acts: "", body:
-      tabsHtml +
-      card("SQL 查询", btn("aeRun", "执行查询", {}, "pri sm"),
-        `<div class="cb">${info}${pick}<label class="f"><span>SQL（一条 SELECT 或 WITH … SELECT，或 SHOW TABLES；每个节点最多 5 秒、10000 行）</span><textarea id="aeSqlBox" spellcheck="false">${esc(WUI.aeSql)}</textarea></label>${resHtml}</div>`) };
-  }
-
-  if (WUI.tab === "kv") {
-    const nss = await api("GET", "/kv/namespaces").catch(() => []);
-    C.kvNamespaces = Array.isArray(nss) ? nss : [];
-    if (!WUI.kvNs && C.kvNamespaces.length) WUI.kvNs = C.kvNamespaces[0].id;
-    let browserHtml = "";
-    if (WUI.kvNs && C.kvNamespaces.some(n => n.id === WUI.kvNs)) {
-      const prefix = F.kvPrefix || "";
-      const listRes = await api("GET", `/kv/namespaces/${encodeURIComponent(WUI.kvNs)}/keys?limit=200${prefix ? "&prefix=" + encodeURIComponent(prefix) : ""}`).catch(() => ({ keys: [] }));
-      const keys = Array.isArray(listRes) ? listRes : (listRes.keys || []);
-      C.kvKeys = keys;
-      const curNs = C.kvNamespaces.find(n => n.id === WUI.kvNs);
-      browserHtml = card(`KV 键值浏览器 · ${esc(curNs ? curNs.title : WUI.kvNs)} <span class="cnt">${keys.length}</span>`,
-        `<input type="search" placeholder="前缀过滤" id="kvPrefixInput" value="${esc(prefix)}" aria-label="前缀过滤">` + findBox("kvKeys", keys.length, "搜索 Key") + btn("kvPut", "写入 Key", { ns: WUI.kvNs }, "pri sm"),
-        table([
-          { label: "Key", fmt: k => `<b class="mono">${esc(k.name)}</b>` },
-          { label: "过期时间 (Epoch)", fmt: k => k.expiration ? `<span class="mono">${esc(k.expiration)}</span>` : '<span class="hint">永不过期</span>' },
-          { label: "Metadata", fmt: k => k.metadata ? `<code class="expr">${esc(JSON.stringify(k.metadata))}</code>` : '<span class="hint">—</span>' },
-        ], keys, k => lk("kvView", "查看/编辑", { ns: WUI.kvNs, key: k.name }) + lk("kvDel", "删除", { ns: WUI.kvNs, key: k.name }, "bad"),
-        "<b>当前命名空间暂无 Key</b>点击右上角“写入 Key”添加键值对。", "kvKeys"));
-    }
-    return { title: "Workers KV", sub: "全局低延迟边缘键值存储，支持 TTL 与 JSON Metadata，并自动在 Peer 节点间同步。", acts: btn("kvNsAdd", "新建命名空间", {}, "pri"), body:
-      tabsHtml +
-      card(`KV 命名空间 <span class="cnt">${C.kvNamespaces.length}</span>`, "", table([
-        { label: "名称", fmt: n => `<a href="#" data-act="kvSelect" data-id="${esc(n.id)}"><b>${esc(n.title)}</b></a>${n.id === WUI.kvNs ? ' <span class="tag pri">当前</span>' : ""}` },
-        { label: "Namespace ID", fmt: n => `<code class="mono">${esc(n.id)}</code>` },
-      ], C.kvNamespaces, n => lk("kvSelect", "浏览", { id: n.id }) + lk("kvNsRename", "重命名", { id: n.id }) + lk("kvNsDel", "删除", { id: n.id, title: n.title }, "bad"),
-      `<b>还没有 KV 命名空间</b>点击右上角“新建命名空间”创建一个。`)) + browserHtml };
-  }
-
-  if (WUI.tab === "d1") {
-    const dbs = await api("GET", "/d1/database").catch(() => []);
-    C.d1Databases = Array.isArray(dbs) ? dbs : [];
-    if (WUI.d1Db && !C.d1Databases.some(d => (d.uuid || d.id) === WUI.d1Db)) { WUI.d1Db = ""; WUI.d1Res = null; }
-    if (!WUI.d1Db && C.d1Databases.length) WUI.d1Db = C.d1Databases[0].uuid || C.d1Databases[0].id;
-    let consoleHtml = "";
-    if (WUI.d1Db) {
-      const curDb = C.d1Databases.find(d => (d.uuid || d.id) === WUI.d1Db);
-      let resHtml = "";
-      if (WUI.d1Res) {
-        const rows = WUI.d1Res.results || [];
-        const cols = rows.length ? Object.keys(rows[0]).map(k => ({ label: k, fmt: r => show(r[k]) })) : [];
-        const durMs = WUI.d1Res.meta && WUI.d1Res.meta.duration !== undefined ? Number(WUI.d1Res.meta.duration).toFixed(2) + " ms" : "—";
-        resHtml = `<div style="margin-top:14px">
-          <div class="hint" style="margin-bottom:8px">耗时：${esc(durMs)} · 变更行：${esc(WUI.d1Res.meta && WUI.d1Res.meta.changes !== undefined ? WUI.d1Res.meta.changes : 0)} · 返回：${rows.length} 行</div>
-          ${rows.length ? table(cols, rows, null, "") : '<div class="note">语句执行成功，无返回行。</div>'}</div>`;
-      }
-      consoleHtml = card(`SQL 控制台 · ${esc(curDb ? curDb.name : WUI.d1Db)}`, btn("d1Run", "执行 SQL", { db: WUI.d1Db }, "pri sm"),
-        `<div class="cb"><label class="f"><span>SQL 语句（支持多条或单条查询）</span><textarea id="d1SqlBox" spellcheck="false">${esc(WUI.d1Sql)}</textarea></label>${resHtml}</div>`);
-    }
-    return { title: "D1 关系型数据库", sub: "基于内置 SQLite 的边缘关系型数据库，支持 Worker 绑定 env.<DB> 与 Peer 同步。", acts: btn("d1Add", "新建数据库", {}, "pri"), body:
-      tabsHtml +
-      card(`D1 数据库 <span class="cnt">${C.d1Databases.length}</span>`, "", table([
-        { label: "名称", fmt: d => `<a href="#" data-act="d1Select" data-id="${esc(d.uuid || d.id)}"><b>${esc(d.name)}</b></a>${(d.uuid || d.id) === WUI.d1Db ? ' <span class="tag pri">当前</span>' : ""}` },
-        { label: "Database ID", fmt: d => `<code class="mono">${esc(d.uuid || d.id)}</code>` },
-        { label: "创建时间", fmt: d => when(d.created_on || d.created_at) },
-      ], C.d1Databases, d => lk("d1Select", "控制台", { id: d.uuid || d.id }) + lk("d1Del", "删除", { id: d.uuid || d.id, name: d.name }, "bad"),
-      `<b>还没有 D1 数据库</b>点击右上角“新建数据库”创建一个。`)) + consoleHtml };
-  }
-
-  const ws = (await api("GET", "/workers/scripts")) || [];
-  if (WUI.tab === "cron") {
-    // the list says each script's crons already: no request per script
-    const withSettings = ws.map(w => ({ ...w, crons: Array.isArray(w.crons) ? w.crons : [] }));
-    C.cronWorkers = withSettings;
-    return { title: "Workers Cron Triggers", sub: "5 段式 UTC Cron 定时触发器，调用 Worker 导出的 scheduled(controller, env, ctx)。", acts: btn("workerEdit", "新建脚本", {}, "pri"), body:
-      tabsHtml +
-      card(`定时触发器配置 <span class="cnt">${withSettings.length}</span>`, "", table([
-        { label: "Worker 脚本", fmt: w => `<b class="mono">${esc(w.id)}</b>` },
-        { label: "Cron 表达式 (UTC)", fmt: w => w.crons.length ? chips(w.crons, "blue") : '<span class="hint">未配置</span>' },
-      ], withSettings, w => lk("cronEdit", "配置 Cron", { name: w.id }) + (w.crons.length ? lk("cronRun", "立即触发", { name: w.id }) : ""),
-      "<b>还没有 Worker 脚本</b>请先创建一个 Worker 脚本。")) };
-  }
-
-  // custom domains (src/workers/domains.rs): the whole host name to one Worker, with its DNS record made here
-  const doms = await api("GET", "/workers/domains?per_page=100").catch(() => []);
-  C.workers = ws;
-  const admin = me.role === "admin";
-  return { title: "Workers & 存储", sub: "在边缘节点运行的 JavaScript，支持 fetch / email / scheduled、KV、D1 与 WebCrypto。", acts: btn("workerUpload", "上传文件", {}) + btn("workerEdit", "新建脚本", {}, "pri"), body:
-    tabsHtml +
-    card(`脚本 <span class="cnt">${ws.length}</span>`, findBox("workers", ws.length, "搜索脚本"), table([{ label: "名称", fmt: w => `<b class="mono">${esc(w.id)}</b>` }, { label: "大小", fmt: w => bytes(w.size), cls: "num" }, { label: "更新时间", fmt: w => when(w.modified_on) }], ws,
-      w => lk("workerUpload", "上传文件", { name: w.id }) + rowActs("workerEdit", "workerDel", { name: w.id }) + (Array.isArray(w.crons) && w.crons.length ? lk("cronRun", "触发 Cron", { name: w.id }) : ""),
-      `<b>还没有脚本</b>写一个 fetch 处理函数，在边缘直接应答或改写请求；也可以上传 wrangler / esbuild 打包好的文件。<br><br>${btn("workerEdit", "新建脚本", {}, "pri")}`, "workers")) +
-    card(`自定义域名 <span class="cnt">${Array.isArray(doms) ? doms.length : 0}</span>`, admin && ws.length ? btn("wDomAdd", "绑定域名", {}, "pri sm") : "", table([
-      { label: "主机名", fmt: d => `<b class="mono">${esc(d.hostname)}</b>` },
-      { label: "Worker", fmt: d => `<span class="mono">${esc(d.service)}</span>` },
-      { label: "域名", fmt: d => esc(d.zone_name) },
-      { label: "证书", fmt: d => {
-        const st = { active: ["ok", "有效"], pending: ["", "申请中"], failed: ["bad", "申请失败"], custom: ["ok", "已上传"] }[d.cert_status] || ["warn", "自签名"];
-        return `<span class="st ${st[0]}"${d.cert_note ? ` title="${esc(d.cert_note)}"` : ""}>${st[1]}</span>${d.cert_auto ? ' <span class="tag">自动申请</span>' : ""}`;
-      } },
-      { label: "绑定时间", fmt: d => when(d.created_on) },
-    ], Array.isArray(doms) ? doms : [], admin ? d => lk("wDomDel", "解绑", { id: d.id, host: d.hostname }, "bad") : null,
-    "<b>还没有自定义域名</b>把整个主机名交给一个 Worker：自动添加一条代理的 DNS 记录（AAAA 100::），解绑时一起删除；没有证书覆盖这个名字时（完全托管的域名）自动申请一张，解绑时也一起删除；自定义域名优先于路由。只有管理员能绑定和解绑。")) };
 }
 
 // --------------------------------------------- Reverse Proxy (Caddy Repl.) ---
@@ -4139,7 +3955,8 @@ const NAV_GROUPS = [
 ];
 const NAV = NAV_GROUPS.flatMap(g => g[1]);
 const navSees = n => !n[3] || me.role === n[3];
-const VIEWS = { overview: viewOverview, zones: viewZones, zone: viewZone, steering: viewSteer, lists: viewLists, workers: viewWorkers, kv: viewWorkers, d1: viewWorkers, workflows: viewWorkers, "analytics-engine": viewWorkers, proxy: viewProxy, alerts: viewAlerts, fleet: viewFleet, account: viewAccount, users: viewUsers };
+const VIEWS = { overview: viewOverview, zones: viewZones, zone: viewZone, steering: viewSteer, lists: viewLists, proxy: viewProxy, alerts: viewAlerts, fleet: viewFleet, account: viewAccount, users: viewUsers };
+// <nav-hash>
 function parseHash() {
   const p = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   if (p[0] === "zone" && p[1]) return { view: "zone", zone: p[1], tab: p[2] || "overview" };
@@ -4148,6 +3965,7 @@ function parseHash() {
   return NAV.some(n => n[0] === p[0]) ? { view: p[0], path: p.slice(1).map(hashPart) } : { view: "overview", path: [] };
 }
 const hashPart = x => { try { return decodeURIComponent(x); } catch { return x; } };
+// </nav-hash>
 const go = h => { if (location.hash === h) render(); else location.hash = h; };
 function shell(v) {
   const z = S.view === "zone" && C.zone && C.zone.id === S.zone ? C.zone : null;
@@ -4173,7 +3991,7 @@ function shell(v) {
         `<a class="who" href="#/account" title="账户与安全" aria-label="账户与安全">${IC.lock}<span>${esc(me.api_token ? "API 令牌" : me.email || "")}</span></a>`}${
         btn("logout", `${IC.exit}<span class="lbl">退出</span>`, {}, "ghost sm", 'aria-label="退出" title="退出"')}</div></header>
     <main><div class="wrap">${sys.role === "accelerate" ? '<div class="note warn">这是只读加速节点（accelerate），部分写操作请在任意对等节点（peer）执行。</div>' : ""}
-      <header class="ph"><div><h1>${v.title}</h1>${v.sub ? `<p>${v.sub}</p>` : ""}</div>${v.acts ? `<div class="acts">${v.acts}</div>` : ""}</header>${v.body}</div></main></div></div>`;
+      <header class="ph"><div>${v.crumb || ""}<h1>${v.title}</h1>${v.sub ? `<p>${v.sub}</p>` : ""}</div>${v.acts ? `<div class="acts">${v.acts}</div>` : ""}</header>${v.body}</div></main></div></div>`;
 }
 function applyFilters() {
   for (const id in F) {
@@ -4314,6 +4132,11 @@ function swapPage(app, html) {
       if (a.top < b.top || a.bottom > b.bottom) now.scrollTop += a.top - b.top - (b.height - a.height) / 2;
     }
   }
+  // on a phone the tabs scroll sideways: the page's own one is shown
+  const showTab = () => { const tab = app.querySelector(".tabs .on"), box = tab && tab.parentElement; if (tab) box.scrollLeft = tab.offsetLeft - (box.clientWidth - tab.offsetWidth) / 2; };
+  showTab();
+  // (once more when the page's typeface is there: the words may be wider in it)
+  if (document.fonts && document.fonts.status !== "loaded") document.fonts.ready.then(showTab);
   if (href) { const el = [...app.querySelectorAll("a.nv,a.tab")].find(a => a.getAttribute("href") === href); if (el) el.focus({ preventScroll: true }); }
 }
 // Replace the page and put back what the reader had: where the window and every scrolled box
@@ -4387,82 +4210,6 @@ const A = {
   },
   mobMenuOpen: () => { const sh = document.querySelector(".shell"); if (sh) sh.classList.add("mob-open"); },
   mobMenuClose: () => { const sh = document.querySelector(".shell"); if (sh) sh.classList.remove("mob-open"); },
-  wTab: d => { WUI.tab = d.tab; render(); },
-  kvSelect: d => { WUI.kvNs = d.id; render(); },
-  kvNsAdd: () => openForm("新建 KV 命名空间", [{ k: "title", label: "命名空间名称", hint: "例如 AUTH_SESSIONS" }], {}, v => api("POST", "/kv/namespaces", v)),
-  kvNsRename: d => { const ns = (C.kvNamespaces || []).find(x => x.id === d.id) || {}; openForm("重命名 KV 命名空间", [{ k: "title", label: "新名称" }], ns, v => api("PATCH", `/kv/namespaces/${d.id}`, v)); },
-  kvNsDel: d => del(`/kv/namespaces/${d.id}`, `KV 命名空间“${d.title}”`),
-  kvPut: d => openForm("写入 KV 键值", [
-    { k: "key", label: "Key", hint: "最大 512 字节" },
-    { k: "value", label: "Value", type: "textarea", tall: 1 },
-    { k: "ttl", label: "过期 TTL（秒，>= 60，留空永不过期）", type: "number", opt: 1 },
-    { k: "metadata", label: "Metadata (JSON，可选)", type: "json", defJson: null },
-  ], {}, async v => {
-    const key = String(v.key || "").trim();
-    if (!key) throw new Error("Key 不能为空");
-    await api("PUT", `/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(key)}${kvQuery(v)}`, v.value || "", true);
-  }),
-  kvView: async d => {
-    // read as bytes: a value that can't be read, or that the text box would change on saving, is not opened
-    const r = await authFetch(`/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}`, {});
-    if (!r.ok) { const e = await r.json().catch(() => null); throw new Error(apiText((e && e.errors && e.errors[0] && e.errors[0].message) || "HTTP " + r.status)); }
-    let val;
-    try { val = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await r.arrayBuffer()); } catch { val = null; }
-    if (val === null || val.includes("\r") || val.includes("\0")) throw new Error("这个值含有二进制数据或回车符，在这里编辑会改坏它");
-    const item = (C.kvKeys || []).find(x => x.name === d.key) || {};
-    openForm(`编辑 KV · ${d.key}`, [
-      { k: "key", label: "Key", readonly: true },
-      { k: "value", label: "Value", type: "textarea", tall: 1 },
-      { k: "ttl", label: "更新 TTL（秒，>= 60，留空保持）", type: "number", opt: 1 },
-      { k: "metadata", label: "Metadata (JSON)", type: "json" },
-    ], { key: d.key, value: val, metadata: item.metadata || {} }, async v => {
-      await api("PUT", `/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}${kvQuery(v, item.expiration)}`, v.value || "", true);
-    });
-  },
-  kvDel: d => del(`/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}`, `Key “${d.key}”`),
-  d1Select: d => { WUI.d1Db = d.id; WUI.d1Res = null; render(); },
-  d1Add: () => openForm("新建 D1 数据库", [{ k: "name", label: "数据库名称", hint: "例如 auth_db" }], {}, v => api("POST", "/d1/database", v)),
-  d1Del: d => del(`/d1/database/${d.id}`, `D1 数据库“${d.name}”`),
-  d1Run: async d => {
-    const box = document.getElementById("d1SqlBox");
-    const sql = (box ? box.value : WUI.d1Sql).trim();
-    WUI.d1Sql = sql;
-    if (!sql) throw new Error("请输入 SQL 语句");
-    const res = await api("POST", `/d1/database/${d.db}/query`, { sql, params: [] });
-    WUI.d1Res = Array.isArray(res) ? res[0] : res;
-    render();
-  },
-  aeRun: async () => {
-    const box = document.getElementById("aeSqlBox");
-    const sql = (box ? box.value : WUI.aeSql).trim();
-    WUI.aeSql = sql;
-    const nodeBox = document.getElementById("aeNodeBox");
-    WUI.aeNode = nodeBox ? nodeBox.value : WUI.aeNode || "";
-    if (!sql) throw new Error("请输入 SQL 语句");
-    // the answer is ClickHouse JSON without the API envelope, so it does not go through api()
-    const which = WUI.aeNode ? "?node=" + encodeURIComponent(WUI.aeNode) : "?fleet=1";
-    const r = await authFetch("/analytics_engine/sql" + which, { method: "POST", headers: { "Content-Type": "text/plain" }, body: sql });
-    const d = await r.json().catch(() => null);
-    if (!d && r.ok) throw new Error("控制台只显示 FORMAT JSON 的结果");
-    if (!r.ok || !d || d.success === false) throw new Error(apiText((d && d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status));
-    WUI.aeRes = d;
-    render();
-  },
-  cronEdit: async d => {
-    const st = await api("GET", `/workers/scripts/${d.name}/settings`);
-    openForm(`配置 Cron Triggers · ${d.name}`, [
-      { k: "crons", label: "5 段式 UTC Cron 表达式（逗号或换行分隔）", type: "textarea", hint: "例如：*/5 * * * *, 0 0 * * *" },
-    ], { crons: (st.crons || []).join("\n") }, v => {
-      const crons = String(v.crons || "").split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-      return api("PATCH", `/workers/scripts/${d.name}/settings`, { crons });
-    });
-  },
-  cronRun: async d => {
-    // it runs the script's scheduled() for real: what it sends or writes is sent and written
-    if (!(await confirmBox(`现在运行 ${d.name} 的定时任务？`, "会真的执行一次脚本的 scheduled()，它发的信、写的数据都会生效。", "运行", false))) return;
-    const r = await api("POST", `/workers/scripts/${d.name}/scheduled`, {});
-    toast(`已触发 ${d.name} (${r.cron || "* * * * *"})`);
-  },
   proxyEdit: d => {
     const r = byId("proxyRules", d.id);
     openForm(d.id ? "编辑反向代理规则" : "添加反向代理规则", [
@@ -5238,97 +4985,6 @@ const A = {
       out.innerHTML = `<div>${chips(place)}</div><div style="margin-top:6px">${rule}</div>${meas}${repLine}${dbs.cn_provinces ? "" : '<div class="hint" style="margin-top:6px">本节点没有加载 ip2region 省份库：中国大陆多数地址查不到省份，按省份的规则多半不会命中。</div>'}`;
     } catch (ex) { out.innerHTML = `<span class="st bad">${esc(ex.message)}</span>`; }
   },
-  workerEdit: async d => {
-    const code = d.name ? await api("GET", "/workers/scripts/" + d.name) : 'export default {\n  async fetch(request, env, ctx) {\n    return new Response("hello from the edge");\n  }\n}\n';
-    const st = d.name ? await api("GET", `/workers/scripts/${d.name}/settings`) : { vars: {}, kv_bindings: {}, d1_bindings: {}, hyperdrive_bindings: {}, analytics_engine_bindings: {}, send_email_bindings: {}, crons: [] };
-    openForm(d.name ? "编辑脚本 " + d.name : "新建脚本", [
-      { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_" },
-      { k: "code", label: "代码", type: "textarea", tall: 1 },
-      { k: "vars", label: "环境变量 env (JSON)", type: "json" },
-      { k: "secret_vars", label: "其中是密钥的变量（逗号分隔）", type: "list", hint: "这些变量不发给用凭据启动的加速节点，用到它们的脚本在完整节点上运行。没改过时按名字预填（含 SECRET、PASSWORD、TOKEN、KEY 等）" },
-      { k: "kv_bindings", label: "KV 绑定 { BINDING: namespace_id } (JSON)", type: "json" },
-      { k: "d1_bindings", label: "D1 绑定 { DB: database_id } (JSON)", type: "json" },
-      { k: "hyperdrive_bindings", label: "Hyperdrive 绑定 { HYPERDRIVE: config_id } (JSON)", type: "json", hint: "脚本里用 env.HYPERDRIVE.query(sql, params) 查询" },
-      { k: "analytics_engine_bindings", label: "Analytics Engine 绑定 { BINDING: dataset } (JSON)", type: "json", hint: "数据集名用小写字母、数字和 _；脚本里用 env.BINDING.writeDataPoint({ blobs, doubles, indexes })" },
-      { k: "send_email_bindings", label: "发信绑定 { BINDING: { destination_address, allowed_destination_addresses, allowed_sender_addresses } } (JSON)", type: "json", hint: "脚本里 import { EmailMessage } from \"cloudflare:email\"，再 await env.BINDING.send(new EmailMessage(from, to, raw))；发件地址要在本账户带 DKIM 的域名下，普通用户的 Worker 只能发给已验证的目标地址。都留空 {} 表示不限" },
-      { k: "crons", label: "Cron 表达式（逗号分隔）", type: "list", spaced: 1, hint: "例如 */5 * * * *, 17 4 * * *" },
-      { k: "cache_on", label: "缓存它的公开应答", type: "check", hint: "脚本回了 Cache-Control: public, max-age=秒数 的应答，边缘存下来直接给后面的访客，这时脚本不运行（日志、计数也不会有）。带 Set-Cookie 的、带登录凭据的请求和 Access 后面的都不缓存" },
-      { k: "cache_versions", label: "改了脚本后继续用旧的缓存", type: "check", hint: "默认每次改代码、变量或绑定都从头存；打开后各版本共用一份，要更新就清除缓存" },
-    ], { name: d.name, cache_on: !!(st.cache_options && st.cache_options.enabled), cache_versions: !!(st.cache_options && st.cache_options.cross_version_cache), code, vars: st.vars || {}, secret_vars: st.secret_vars || [], kv_bindings: st.kv_bindings || {}, d1_bindings: st.d1_bindings || {}, hyperdrive_bindings: st.hyperdrive_bindings || {}, analytics_engine_bindings: st.analytics_engine_bindings || {}, send_email_bindings: st.send_email_bindings || {}, crons: st.crons || [] }, async v => {
-      const name = String(v.name || "").trim();
-      if (!name) throw new Error("脚本名称不能为空");
-      await api("PUT", "/workers/scripts/" + encodeURIComponent(name), v.code, true);
-      await api("PATCH", `/workers/scripts/${encodeURIComponent(name)}/settings`, { vars: v.vars, secret_vars: (v.secret_vars || []).filter(n => Object.prototype.hasOwnProperty.call(v.vars || {}, n)), kv_bindings: v.kv_bindings, d1_bindings: v.d1_bindings, hyperdrive_bindings: v.hyperdrive_bindings, analytics_engine_bindings: v.analytics_engine_bindings, send_email_bindings: v.send_email_bindings, crons: v.crons, cache_options: { enabled: v.cache_on, cross_version_cache: v.cache_versions } });
-    }, true);
-  },
-  workerDel: d => del("/workers/scripts/" + d.name, "脚本 " + d.name),
-  // The same multipart form wrangler deploy sends (src/workers/upload.rs): metadata, then one part per file.
-  workerUpload: d => openForm(d.name ? "上传脚本文件 " + d.name : "上传脚本文件", [
-    { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_；同名脚本的代码被替换，环境变量、绑定和 Cron 保持不变" },
-    { k: "format", label: "脚本格式", type: "select", options: [["module", "ES 模块（export default { fetch }）"], ["sw", "Service Worker（addEventListener(\"fetch\")）"]], def: "module" },
-    { type: "html", html: '<label class="f"><span>主模块</span><input type="file" id="wUpMain" accept=".js,.mjs,.cjs,text/javascript,application/javascript"><small>wrangler 或 esbuild 打包出的 .js 文件。脚本最多 1 MiB，整个上传最多 2 MiB。</small></label>' },
-    { type: "html", html: '<label class="f"><span>其他模块（可选，可多选）</span><input type="file" id="wUpMore" multiple><small>这里的 Worker 只能是一个模块（没有模块加载器）：带上其他文件时，服务端会拒绝并说明原因，请先打包成一个文件。</small></label>' },
-  ], { name: d.name }, async v => {
-    const name = String(v.name || "").trim();
-    if (!name) throw new Error("脚本名称不能为空");
-    const main = document.getElementById("wUpMain").files[0];
-    if (!main) throw new Error("请选择主模块文件");
-    const more = [...document.getElementById("wUpMore").files];
-    if (more.some(f => f.name === main.name || f.name === "metadata")) throw new Error("文件名不能重复，也不能叫 metadata");
-    if (main.size > 1 << 20) throw new Error(`主模块 ${bytes(main.size)}，超过 1 MiB`);
-    const total = [main, ...more].reduce((n, f) => n + f.size, 0);
-    if (total > 2 << 20) throw new Error(`一共 ${bytes(total)}，超过 2 MiB 的上传上限`);
-    const sw = v.format === "sw", js = sw ? "application/javascript" : "application/javascript+module";
-    const kind = f => /\.(m?js|cjs)$/i.test(f.name) ? js : /\.wasm$/i.test(f.name) ? "application/wasm" : /\.map$/i.test(f.name) ? "application/source-map" : "text/plain";
-    const fd = new FormData();
-    fd.append("metadata", new Blob([JSON.stringify(sw ? { body_part: main.name, bindings: [] } : { main_module: main.name, bindings: [] })], { type: "application/json" }), "blob");
-    fd.append(main.name, new Blob([main], { type: js }), main.name);
-    for (const f of more) fd.append(f.name, new Blob([f], { type: kind(f) }), f.name);
-    await api("PUT", "/workers/scripts/" + encodeURIComponent(name), fd, true);
-  }),
-  wDomAdd: () => openForm("绑定自定义域名", [
-    { k: "hostname", label: "主机名", hint: "如 shop.example.com，必须属于这里的某个域名；这个主机名的所有请求都交给 Worker，路由不再生效" },
-    { k: "service", label: "Worker 脚本", type: "select", options: (C.workers || []).map(w => w.id) },
-    { k: "override_existing_dns_record", label: "替换这个名字上已有的 A / AAAA / CNAME 记录", type: "check", hint: "不勾选时，已有记录会让绑定失败，什么都不改；其他类型（TXT、MX 等）不受影响" },
-  ], {}, v => api("PUT", "/workers/domains", { hostname: String(v.hostname || "").trim(), service: v.service, environment: "production", override_existing_dns_record: v.override_existing_dns_record })),
-  wDomDel: async d => {
-    if (!(await confirmBox(`解绑 ${d.host}？`, "会一起删除它的 DNS 记录（AAAA 100::），这个主机名不再由 Worker 应答。", "解绑"))) return;
-    await api("DELETE", "/workers/domains/" + encodeURIComponent(d.id));
-    toast("已解绑"); render();
-  },
-  wfSelect: d => { WUI.wf = d.name; WUI.wfInst = ""; render(); },
-  wfInst: d => { WUI.wfInst = d.id; render(); },
-  wfEdit: d => {
-    const f = (C.workflows || []).find(x => x.name === d.name) || {};
-    openForm(d.name ? "编辑工作流 " + d.name : "新建工作流", [
-      { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_，最多 64 个字符" },
-      { k: "script_name", label: "Worker 脚本", type: "select", options: (C.workers || []).map(w => w.id) },
-      { k: "class_name", label: "类名", hint: "脚本导出的类：export class MyFlow extends WorkflowEntrypoint { async run(event, step) { … } }" },
-    ], f, async v => {
-      const name = String(v.name || "").trim();
-      await api("PUT", "/workflows/" + encodeURIComponent(name), { script_name: v.script_name, class_name: String(v.class_name || "").trim() });
-      WUI.wf = name;
-    });
-  },
-  wfDel: async d => {
-    if (!(await confirmBox(`删除工作流 ${d.name}？`, "它的所有实例和步骤记录会一起删除，还没跑完的实例不会再运行。删除后无法恢复。"))) return;
-    await api("DELETE", "/workflows/" + encodeURIComponent(d.name));
-    toast("已删除"); render();
-  },
-  wfRun: d => openForm("新建实例 · " + d.wf, [
-    { k: "instance_id", label: "实例 ID（可选）", opt: 1, hint: "留空自动生成；字母、数字、_、-，最多 100 个字符" },
-    { k: "params", label: "参数 (JSON)", type: "json", defJson: {}, hint: "即 run(event, step) 里的 event.payload，最多 32 KiB" },
-  ], {}, async v => {
-    const r = await api("POST", `/workflows/${encodeURIComponent(d.wf)}/instances`, v);
-    WUI.wfInst = r.id;
-  }),
-  wfCtl: async d => {
-    const words = { pause: "暂停", resume: "继续", terminate: "终止", restart: "重启" };
-    const warn = { terminate: "终止后不会再运行，已完成的步骤留在记录里。", restart: "清空所有步骤结果，从头再跑一遍：已经做过的步骤会再做一次。" };
-    if (warn[d.action] && !(await confirmBox(`${words[d.action]}实例 ${d.id}？`, warn[d.action], words[d.action]))) return;
-    await api("PATCH", `/workflows/${encodeURIComponent(d.wf)}/instances/${encodeURIComponent(d.id)}/status`, { status: d.action });
-    toast("已" + words[d.action]); render();
-  },
 };
 
 // ------------------------------------------------------------- IP lists ----
@@ -5604,32 +5260,776 @@ Object.assign(A, {
   },
 });
 
-// ----------------------------------------------------------- hyperdrive ----
-// PostgreSQL databases that Workers query through each node's connection pool.
-// The password is written, never read back: the form leaves it empty, and an
-// empty field keeps the stored one (the server wants it again only when the
-// host, port or scheme changes).
+// ------------------------------------------- Workers, KV, D1 and the rest ----
+// <storage-pages>
+// Workers, their storage and what runs beside them, each on pages of its own as in Cloudflare's dashboard: a list,
+// and behind each name a page with tabs. Every page and tab has an address: #/workers/NAME/bindings, #/kv/ID/settings,
+// #/d1/ID/tables/NAME, #/workflows/NAME/instances/ID. The parts of a page that belong to no one Worker are tabs of the
+// list (#/workers/~crons: no script can have a name with a "~").
+const canWrite = () => me.role !== "viewer", isAdmin = () => me.role === "admin";
+const at = (...p) => "#/" + p.map(encodeURIComponent).join("/");
+// tabs that are pages of their own: [[key, name, address]]
+const tabLinks = (tabs, on, label) => `<nav class="tabs" aria-label="${esc(label)}">${tabs.map(([k, t, href]) => `<a class="tab${k === on ? " on" : ""}" href="${esc(href)}"${k === on ? ' aria-current="page"' : ""}>${t}</a>`).join("")}</nav>`;
+// the way back to the list, above a page's title
+const crumb = (text, href) => `<a class="crumb" href="${esc(href)}">${IC.back}<span>${text}</span></a>`;
+const nameLink = (text, href) => `<a class="mono nm" href="${esc(href)}">${esc(text)}</a>`;
+const goneCard = (id, href, text) => card("", "", `<div class="empty"><b>找不到 <span class="mono">${esc(id)}</span></b>它可能已经删除，或者不在这个账户里。<br><br><a class="btn" href="${esc(href)}">${text}</a></div>`);
+const asList = v => (Array.isArray(v) ? v : []);
+// what is not there is null; any other failure is a failure, not "deleted"
+const orNull = p => p.catch(e => { if (e && e.status === 404) return null; throw e; });
+// The searches and page numbers of tables that show another object's rows now (`what`: whose they are) start afresh.
+const SHOWN = {};
+function freshTables(what, ...ids) {
+  for (const id of ids) if (SHOWN[id] !== what) { SHOWN[id] = what; delete F[id]; delete TPAGE[id]; }
+}
+const wApi = name => "/workers/scripts/" + encodeURIComponent(name);
+// delete something that has a page of its own, and go back to its list
+async function delTo(path, what, hash, text) {
+  if (!(await confirmBox(`删除${what}？`, text || "删除后无法恢复。"))) return;
+  await api("DELETE", path);
+  toast("已删除"); go(hash);
+}
+// the kinds of binding a Worker can have: where the settings keep them, their name, what the list calls them
+const BINDS = {
+  kv: { key: "kv_bindings", name: "KV 命名空间", short: "KV" },
+  d1: { key: "d1_bindings", name: "D1 数据库", short: "D1" },
+  workflow: { key: "workflow_bindings", name: "Workflow", short: "Workflow" },
+  email: { key: "send_email_bindings", name: "发信", short: "发信" },
+  hyperdrive: { key: "hyperdrive_bindings", name: "Hyperdrive", short: "Hyperdrive", admin: 1 },
+  ae: { key: "analytics_engine_bindings", name: "Analytics Engine", short: "Analytics Engine", admin: 1 },
+};
+// one line of code that uses a binding of each kind
+const BIND_USE = {
+  kv: e => `await ${e}.put("key", "value"); const value = await ${e}.get("key");`,
+  d1: e => `const { results } = await ${e}.prepare("SELECT * FROM users WHERE id = ?").bind(1).all();`,
+  workflow: e => `const instance = await ${e}.create({ params: { order: 42 } });`,
+  email: e => `import { EmailMessage } from "cloudflare:email"; await ${e}.send(new EmailMessage(from, to, raw));`,
+  hyperdrive: e => `const { rows } = await ${e}.query("SELECT * FROM users WHERE id = $1", [1]);`,
+  ae: e => `${e}.writeDataPoint({ blobs: ["page"], doubles: [1], indexes: ["user"] });`,
+};
+const bindRows = st => Object.entries(BINDS).flatMap(([kind, b]) => Object.entries(st[b.key] || {}).map(([name, value]) => ({ kind, name, value })));
+const bindCounts = w => Object.values(BINDS).map(b => [b.short, Object.keys(w[b.key] || {}).length]).filter(x => x[1]).map(([t, n]) => `${t} ${n}`);
+// the names of what bindings point at, for showing them and for choosing one
+async function bindNames() {
+  // (a list that could not be read is null: what is in it is not said to be gone)
+  const list = path => api("GET", path).then(asList, () => null);
+  [C.kvNamespaces, C.d1Databases, C.workflows, C.hyperdrive] = await Promise.all([list("/kv/namespaces"), list("/d1/database"), list("/workflows?per_page=1000"), isAdmin() ? list("/hyperdrive/configs") : null]);
+}
+const bindHas = { kv: v => C.kvNamespaces && C.kvNamespaces.some(x => x.id === v), d1: v => C.d1Databases && C.d1Databases.some(x => dbId(x) === v), workflow: v => C.workflows && C.workflows.some(x => x.name === v), hyperdrive: v => C.hyperdrive && C.hyperdrive.some(x => x.id === v) };
+const dbId = d => d.uuid || d.id;
+function bindTarget(kind, v) {
+  const has = bindHas[kind] && bindHas[kind](v), named = { kv: [C.kvNamespaces, x => x.id, x => x.title], d1: [C.d1Databases, dbId, x => x.name], hyperdrive: [C.hyperdrive, x => x.id, x => x.name], workflow: [C.workflows, x => x.name, x => x.name] }[kind];
+  if (named) {
+    if (!has) return `<span class="mono">${esc(v)}</span>${has === false ? ' <span class="tag warn">已不存在</span>' : ""}`;
+    return `<a href="${at({ workflow: "workflows" }[kind] || kind, v)}">${esc(named[2](named[0].find(x => named[1](x) === v)))}</a>`;
+  }
+  if (kind === "ae") return `数据集 <span class="mono">${esc(v)}</span>`;
+  const only = [v.destination_address ? "只发到 " + v.destination_address : "", (v.allowed_destination_addresses || []).length ? "可发到 " + v.allowed_destination_addresses.join("、") : "",
+    (v.allowed_sender_addresses || []).length ? "可用发件地址 " + v.allowed_sender_addresses.join("、") : ""].filter(Boolean);
+  return only.length ? only.map(esc).join("<br>") : '<span class="hint">不限地址</span>';
+}
+// the Workers that a namespace, a database or a config is bound to: [[Worker, the names it has there]]
+const usedBy = (workers, key, id) => workers.map(w => [w.id, Object.keys(w[key] || {}).filter(k => w[key][k] === id)]).filter(x => x[1].length);
+const usedCard = (workers, key, id) => {
+  const rows = usedBy(workers, key, id);
+  return card(`用到它的 Worker <span class="cnt">${rows.length}</span>`, "", table([
+    { label: "Worker", fmt: r => nameLink(r[0], at("workers", r[0], "bindings")) },
+    { label: "脚本里的名字", fmt: r => r[1].map(n => `<code>env.${esc(n)}</code>`).join(" ") },
+  ], rows, null, "<b>还没有 Worker 用它</b>到某个 Worker 的“绑定”里加上，脚本里就能用。"));
+};
+
+// ---- Workers: the list, and what concerns all of them
+const W_TABS = [["", "全部 Worker"], ["~domains", "自定义域名"], ["~crons", "定时触发"], ["~usage", "用量与限额"]];
+async function viewWorkers() {
+  const first = S.path[0] || "";
+  if (first && first[0] !== "~") return workerPage(first, S.path[1] || "");
+  const tab = W_TABS.some(t => t[0] === first) ? first : "", edit = canWrite();
+  const ws = C.workers = await api("GET", "/workers/scripts") || [];
+  const out = { title: "Workers", sub: "在边缘节点上运行的 JavaScript：直接应答请求、收信、定时执行，也能读写 KV、D1 等存储。",
+    acts: edit ? btn("workerUpload", "上传文件", {}) + btn("workerNew", "新建 Worker", {}, "pri") : "" };
+  const tabs = tabLinks(W_TABS.map(([k, t]) => [k, t, k ? at("workers", k) : "#/workers"]), tab, "Workers");
+  if (tab === "~domains") return { ...out, body: tabs + await workerDomains("") };
+  if (tab === "~usage") return { ...out, body: tabs + await workerUsage() };
+  if (tab === "~crons") {
+    // the list says each script's crons already: no request per script
+    const rows = ws.map(w => ({ ...w, crons: Array.isArray(w.crons) ? w.crons : [] })).sort((a, b) => (b.crons.length > 0) - (a.crons.length > 0));
+    return { ...out, body: tabs + card(`定时触发 <span class="cnt">${rows.reduce((n, w) => n + w.crons.length, 0)}</span>`, findBox("wCronsAll", rows.length, "搜索 Worker"), table([
+      { label: "Worker", fmt: w => nameLink(w.id, at("workers", w.id, "triggers")) },
+      { label: "Cron 表达式 (UTC)", fmt: w => (w.crons.length ? chips(w.crons, "blue") : '<span class="hint">没有</span>') },
+    ], rows, edit ? w => lk("cronEdit", "修改", { name: w.id }) + (w.crons.length ? lk("cronRun", "立即运行", { name: w.id }) : "") : null,
+    "<b>还没有 Worker</b>先新建一个，再给它加定时触发。", "wCronsAll")) };
+  }
+  return { ...out, body: tabs + card(`Worker <span class="cnt">${ws.length}</span>`, findBox("workers", ws.length, "搜索 Worker"), table([
+    { label: "名称", fmt: w => nameLink(w.id, at("workers", w.id)), sort: w => w.id },
+    { label: "绑定", fmt: w => { const c = bindCounts(w); return c.length ? chips(c) : '<span class="hint">—</span>'; } },
+    { label: "定时", fmt: w => ((w.crons || []).length ? `<a href="${at("workers", w.id, "triggers")}">${w.crons.length}</a>` : '<span class="hint">—</span>') },
+    { label: "大小", fmt: w => bytes(w.size), cls: "num", sort: w => w.size, desc: true },
+    { label: "更新时间", fmt: w => when(w.modified_on), sort: w => w.modified_on, desc: true },
+  ], ws, edit ? w => lk("workerUpload", "上传文件", { name: w.id }) + lk("workerDel", "删除", { name: w.id }, "bad") : null,
+  `<b>还没有 Worker</b>写一个 fetch 处理函数，在边缘直接应答或改写请求；也可以上传 wrangler 或 esbuild 打包好的文件。${edit ? `<br><br>${btn("workerNew", "新建 Worker", {}, "pri")}` : ""}`, "workers")) };
+}
+// Custom domains (src/workers/domains.rs): a whole host name to one Worker, with its DNS record made here.
+// `name`: only this Worker's
+async function workerDomains(name) {
+  const doms = await api("GET", "/workers/domains?per_page=100" + (name ? "&service=" + encodeURIComponent(name) : "")).then(asList), admin = isAdmin();
+  return card(`自定义域名 <span class="cnt">${doms.length}</span>`, admin && (name || C.workers.length) ? btn("wDomAdd", "绑定域名", name ? { name } : {}, "pri sm") : "", table([
+    { label: "主机名", fmt: d => `<a class="mono" href="https://${esc(d.hostname)}/" target="_blank" rel="noopener">${esc(d.hostname)}</a>` },
+    ...(name ? [] : [{ label: "Worker", fmt: d => ((C.workers || []).some(w => w.id === d.service) ? nameLink(d.service, at("workers", d.service, "domains")) : `<span class="mono">${esc(d.service)}</span>`) }]),
+    { label: "域名", fmt: d => esc(d.zone_name) },
+    { label: "证书", fmt: d => {
+      const st = { active: ["ok", "有效"], pending: ["", "申请中"], failed: ["bad", "申请失败"], custom: ["ok", "已上传"] }[d.cert_status] || ["warn", "自签名"];
+      return `<span class="st ${st[0]}"${d.cert_note ? ` title="${esc(d.cert_note)}"` : ""}>${st[1]}</span>${d.cert_auto ? ' <span class="tag">自动申请</span>' : ""}`;
+    } },
+    { label: "绑定时间", fmt: d => when(d.created_on) },
+  ], doms, admin ? d => lk("wDomDel", "解绑", { id: d.id, host: d.hostname }, "bad") : null,
+  "<b>还没有自定义域名</b>把整个主机名交给一个 Worker：自动添加一条代理的 DNS 记录，没有证书时（完全托管的域名）自动申请一张，解绑时一起删除；自定义域名优先于路由。只有管理员能绑定和解绑。"));
+}
+// what the account uses of its quotas, and the limits each run of a Worker is held to (src/workers/quota.rs)
+const W_LIMITS = [["cpu_ms", "用户的 Worker 每次运行的 CPU 时间（毫秒）"], ["admin_cpu_ms", "管理员的 Worker 每次运行的 CPU 时间（毫秒）"], ["snippet_cpu_ms", "每个代码片段的 CPU 时间（毫秒）"],
+  ["scripts", "Worker 数量"], ["script_bytes", "每个脚本的大小（字节）"], ["crons", "定时触发"], ["routes", "路由"], ["custom_domains", "自定义域名"], ["workflows", "Workflows"],
+  ["kv_namespaces", "KV 命名空间"], ["kv_keys", "KV 键"], ["kv_bytes", "KV 数据（字节）"], ["d1_databases", "D1 数据库"], ["d1_bytes", "每个 D1 数据库的大小（字节）"]];
+const W_WARM = [["0", "每次都重新开始"], ["1", "管理员的 Worker 保留"], ["2", "所有 Worker 都保留"]];
+async function workerUsage() {
+  const r = C.workerLimits = await api("GET", "/workers/limits"), e = (r.limits && r.limits.effective) || {}, u = r.usage || {}, kv = u.kv || {}, d1 = u.d1 || {};
+  const rows = [["Worker 数量", u.scripts, e.scripts], ["定时触发", u.crons, e.crons], ["路由", u.routes, e.routes], ["自定义域名", u.custom_domains, e.custom_domains], ["Workflows", u.workflows, e.workflows],
+    ["KV 命名空间", kv.namespaces, e.kv_namespaces], ["KV 键", kv.keys, e.kv_keys], ["KV 数据", kv.bytes, e.kv_bytes, bytes], ["D1 数据库", d1.databases, e.d1_databases], ["D1 数据", d1.bytes, null, bytes]];
+  const run = [["用户的 Worker", `每次运行 ${num(e.cpu_ms)} 毫秒 CPU`], ["管理员的 Worker", `每次运行 ${num(e.admin_cpu_ms)} 毫秒 CPU`], ["代码片段", `每个 ${num(e.snippet_cpu_ms)} 毫秒 CPU`],
+    ["每个脚本", "最大 " + bytes(e.script_bytes)], ["每个 D1 数据库", "最大 " + bytes(e.d1_bytes)], ["运行环境", (W_WARM[e.warm_isolates] || W_WARM[1])[1]]];
+  return card("用量", "", table([
+    { label: "项目", fmt: x => esc(x[0]) },
+    { label: "已用", fmt: x => (x[1] === undefined || x[1] === null ? '<span class="hint">—</span>' : (x[3] || num)(x[1])), cls: "num" },
+    { label: r.limited ? "上限" : "普通用户的上限", fmt: x => (x[2] === undefined || x[2] === null ? '<span class="hint">—</span>' : (x[3] || num)(x[2])), cls: "num" },
+  ], rows) + (r.limited ? "" : '<p class="hint">你是管理员，数量上不受这些上限约束。</p>')) +
+    card("运行限制", isAdmin() ? btn("wLimits", "修改", {}, "sm") : "", `<dl class="kv pad">${run.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`);
+}
+
+// ---- one Worker
+// the code of a Worker typed here and not saved yet (this account's: another may sign in to the same page)
+const wDraft = name => (WUI.code && WUI.code.name === name && WUI.code.who === (me.id || me.email || "") ? WUI.code : null);
+const WORKER_TABS = [["overview", "概览"], ["code", "代码"], ["domains", "域名与路由"], ["bindings", "绑定"], ["vars", "变量与密钥"], ["triggers", "触发"], ["settings", "设置"]];
+async function workerPage(name, want) {
+  const [ws, st] = await Promise.all([api("GET", "/workers/scripts").then(asList), orNull(api("GET", wApi(name) + "/settings"))]);
+  C.workers = ws;
+  const w = ws.find(x => x.id === name), back = crumb("全部 Worker", "#/workers");
+  if (!w || !st) return { crumb: back, title: "Worker", body: goneCard(name, "#/workers", "全部 Worker") };
+  const tab = WORKER_TABS.some(t => t[0] === want) ? want : "overview";
+  freshTables(name, "wVars");
+  const tabs = tabLinks(WORKER_TABS.map(([k, t]) => [k, t, at("workers", name, k)]), tab, "Worker 的各项设置");
+  return { crumb: back, title: `<span class="mono">${esc(name)}</span>`, body: tabs + await WPAGE[tab](w, st, canWrite()) };
+}
+// The routes of every zone that go to this Worker. Zones are asked a few at a time; `missed`: those that did not answer.
+async function workerRoutes(name) {
+  const zones = (C.zones || []).filter(z => z.type !== "cert"), rows = [], missed = [];
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(8, zones.length) }, async () => {
+    while (i < zones.length) {
+      const z = zones[i++];
+      try { for (const r of await api("GET", `/zones/${z.id}/workers/routes?per_page=1000`)) if (r.script === name) rows.push({ ...r, zone: z }); } catch { missed.push(z.name); }
+    }
+  }));
+  rows.sort((a, b) => a.zone.name.localeCompare(b.zone.name) || a.pattern.localeCompare(b.pattern));
+  return { rows, missed };
+}
+const routeMiss = m => (m.length ? `<p class="hint"><span class="tag warn">没读到</span> ${m.map(esc).join("、")}</p>` : "");
+const WPAGE = {
+  async overview(w, st) {
+    const [doms, r] = await Promise.all([api("GET", "/workers/domains?per_page=100&service=" + encodeURIComponent(w.id)).then(asList), (C.zones || []).length <= 20 ? workerRoutes(w.id) : null, bindNames()]);
+    const b = bindRows(st), vars = Object.keys(st.vars || {}), secret = new Set(st.secret_vars || []), href = t => at("workers", w.id, t);
+    const places = [...doms.map(d => `<li><a class="mono" href="https://${esc(d.hostname)}/" target="_blank" rel="noopener">${esc(d.hostname)}</a><span class="tag">自定义域名</span></li>`),
+      ...(r ? r.rows : []).map(x => `<li><span class="mono">${esc(x.pattern)}</span><span class="tag">路由</span></li>`)];
+    return `<div class="tiles">${tile("绑定", b.length, bindCounts(st).join("，") || "还没有", href("bindings"), "db")}${tile("变量与密钥", vars.length, `其中 ${vars.filter(v => secret.has(v)).length} 个密钥`, href("vars"), "key")}${
+      tile("定时触发", (st.crons || []).length, (st.crons || []).slice(0, 2).join("，") || "还没有", href("triggers"), "bolt")}${tile("代码", bytes(w.size), "", href("code"), "code")}</div>
+      <div class="grid2">${card("在哪里运行", `<a href="${href("domains")}">域名与路由</a>`, places.length ? `<div class="cb"><ul class="plain">${places.join("")}</ul>${r ? "" : '<p class="hint">路由在“域名与路由”里看。</p>'}</div>`
+        : `<div class="empty"><b>还没有请求会到这里</b>${r ? "" : "没有自定义域名，路由在“域名与路由”里看。<br>"}绑定一个域名，或者加一条路由。</div>`)}
+      ${card("详情", "", `<dl class="kv pad"><dt>名称</dt><dd><span class="mono">${esc(w.id)}</span></dd><dt>创建时间</dt><dd>${when(w.created_on)}</dd><dt>更新时间</dt><dd>${when(w.modified_on)}</dd><dt>缓存应答</dt><dd>${st.cache_options && st.cache_options.enabled ? '<span class="st ok">开启</span>' : '<span class="st">关闭</span>'}</dd></dl>`)}</div>` +
+      card(`绑定 <span class="cnt">${b.length}</span>`, `<a href="${href("bindings")}">管理</a>`, bindTable(b, null));
+  },
+  async code(w, st, edit) {
+    if (!edit) return card("代码", "", '<div class="empty"><b>只读账户看不到代码</b>代码里可能写着密钥，要看请找管理员。</div>');
+    const text = await api("GET", wApi(w.id));
+    // an edit not saved yet is kept while other pages are looked at
+    const d = wDraft(w.id);
+    // the code itself is compared (a change of the settings has a new date too); a text box has its own line ends
+    const stale = d && d.orig !== text.replace(/\r\n?/g, "\n");
+    return card(`代码 <span class="cnt">${bytes(w.size)}</span>`, btn("workerUpload", "上传文件", { name: w.id }, "sm") + btn("wRevert", "放弃改动", { name: w.id }, "sm", d ? "" : "disabled") + btn("wSave", "保存并部署", { name: w.id }, "pri sm", d ? "" : "disabled"),
+      (d ? `<div class="note${stale ? " warn" : ""}">${stale ? "你改到一半时，这个脚本又有了新版本。现在保存会盖掉那个新版本。" : "这里有还没保存的改动。"}</div>` : "") +
+      `<div class="cb"><p class="ferr" id="wCodeErr" role="alert"></p><label class="f"><span>脚本（一个 ES 模块，保存后马上在所有节点生效）</span><textarea class="code" id="wCode" data-name="${esc(w.id)}" spellcheck="false" wrap="off">\n${esc(d ? d.text : text)}</textarea><small>Ctrl + S 或 ⌘ + S 保存。没有历史版本，改之前可以先留一份。</small></label></div>`);
+  },
+  async domains(w, st, edit) {
+    const [doms, r] = await Promise.all([workerDomains(w.id), workerRoutes(w.id)]);
+    return doms + card(`路由 <span class="cnt">${r.rows.length}</span>`, edit && (C.zones || []).length ? btn("wRouteEdit", "添加路由", { name: w.id }, "pri sm") : "", routeMiss(r.missed) + table([
+      { label: "匹配模式", fmt: x => `<span class="mono">${esc(x.pattern)}</span>` },
+      { label: "域名", fmt: x => `<a href="#/zone/${esc(x.zone.id)}/workers">${esc(x.zone.name)}</a>` },
+    ], r.rows, edit ? x => rowActs("wRouteEdit", "wRouteDel", { name: w.id, zone: x.zone.id, id: x.id, pattern: x.pattern }) : null,
+    "<b>还没有路由</b>路由把一个域名下的部分路径交给这个 Worker，如 example.com/api/*，其余路径照常回源。"));
+  },
+  async bindings(w, st, edit) {
+    await bindNames();
+    const rows = bindRows(st);
+    return card(`绑定 <span class="cnt">${rows.length}</span>`, edit ? btn("wBind", "添加绑定", { name: w.id }, "pri sm") : "",
+      bindTable(rows, edit ? r => (BINDS[r.kind].admin && !isAdmin() ? "" : lk("wBind", "编辑", { name: w.id, kind: r.kind, b: r.name }) + lk("wUnbind", "移除", { name: w.id, kind: r.kind, b: r.name }, "bad")) : null)) +
+      (rows.length ? card("脚本里怎么用", "", `<div class="cb"><pre class="src">${esc(rows.map(r => BIND_USE[r.kind]("env." + r.name)).join("\n"))}</pre></div>`) : "");
+  },
+  async vars(w, st, edit) {
+    const secret = new Set(st.secret_vars || []), rows = Object.entries(st.vars || {}).map(([k, v]) => ({ k, v, secret: secret.has(k) }));
+    return card(`变量与密钥 <span class="cnt">${rows.length}</span>`, findBox("wVars", rows.length, "搜索变量") + (edit ? btn("wVarsJson", "用 JSON 编辑", { name: w.id }, "sm") + btn("wVar", "添加", { name: w.id }, "pri sm") : ""), table([
+      { label: "名称", fmt: r => `<b class="mono">${esc(r.k)}</b>` },
+      { label: "类型", fmt: r => (r.secret ? '<span class="tag warn">密钥（隐藏）</span>' : '<span class="tag">文本</span>') },
+      { label: "值", fmt: r => (r.secret ? '<span class="hint">••••••</span>' : r.v === "" ? '<span class="hint">（空）</span>' : `<span class="mono">${esc(r.v)}</span>`) },
+    ], rows, edit ? r => lk("wVar", "编辑", { name: w.id, b: r.k }) + lk("wVarDel", "删除", { name: w.id, b: r.k }, "bad") : null,
+    "<b>还没有变量</b>地址、开关、密钥这类不想写死在代码里的值放在这里，脚本里用 env.名称 读取。", "wVars") +
+      '<p class="hint">密钥不发给用凭据启动的加速节点，用到密钥的脚本在完整节点上运行。</p>');
+  },
+  async triggers(w, st, edit) {
+    const rows = (st.crons || []).map(c => ({ c }));
+    return card(`定时触发 <span class="cnt">${rows.length}</span>`, edit ? btn("wCron", "添加", { name: w.id }, "pri sm") : "", table([
+      { label: "Cron 表达式 (UTC)", fmt: r => `<span class="mono">${esc(r.c)}</span>` },
+    ], rows, edit ? r => lk("cronRun", "立即运行", { name: w.id, cron: r.c }) + lk("wCron", "编辑", { name: w.id, b: r.c }) + lk("wCronDel", "删除", { name: w.id, b: r.c }, "bad") : null,
+    "<b>还没有定时触发</b>到点就运行脚本导出的 scheduled(controller, env, ctx)，时间按 UTC 算。")) +
+      card("其他触发方式", "", `<dl class="kv pad"><dt>请求</dt><dd>访客打开它的域名或路由时运行 fetch，在<a href="${at("workers", w.id, "domains")}">域名与路由</a>里设置。</dd><dt>收信</dt><dd>某个域名的“电子邮件”页里把转发规则的动作选成“交给 Worker 处理”，来信时运行 email。</dd><dt>Workflows</dt><dd>多步骤的任务由脚本导出的类来跑，在 <a href="#/workflows">Workflows</a> 里定义。</dd></dl>`);
+  },
+  async settings(w, st, edit) {
+    const c = st.cache_options || {}, box = (k, on, label) => `<label class="sw"><input type="checkbox" data-wcache="${k}" data-name="${esc(w.id)}" ${on ? "checked" : ""} aria-label="${label}"${roAttr()}><i></i></label>`;
+    return card("缓存", "", setRow("缓存它的公开应答", "脚本回了 Cache-Control: public, max-age=秒数 的应答，边缘存下来直接给后面的访客，这时脚本不运行。带 Set-Cookie 的、带登录凭据的请求和 Access 后面的都不缓存。", box("enabled", c.enabled, "缓存它的公开应答")) +
+      setRow("改了脚本后继续用旧的缓存", "默认每次改代码、变量或绑定都从头存；打开后各版本共用一份，要更新就清除缓存。", box("cross_version_cache", c.cross_version_cache, "改了脚本后继续用旧的缓存"))) +
+      card("运行限制", "", setRow("CPU 时间、内存和大小", "所有 Worker 用同一套限制，在 Workers 的“用量与限额”里看。", `<a class="btn" href="${at("workers", "~usage")}">查看</a>`)) +
+      (edit ? card("删除", "", setRow("删除这个 Worker", "代码、变量、绑定和定时触发一起删除，绑定的 KV 和 D1 数据留着。还有自定义域名、路由或 Workflow 用着它时删不掉，要先去掉那些。", btn("workerDel", "删除 Worker", { name: w.id }, "outbad")), "danger") : "");
+  },
+};
+const bindTable = (rows, acts) => table([
+  { label: "类型", fmt: r => `<span class="tag">${BINDS[r.kind].name}</span>` },
+  { label: "脚本里的名字", fmt: r => `<code>env.${esc(r.name)}</code>` },
+  { label: "指向", fmt: r => bindTarget(r.kind, r.value) },
+], rows, acts, "<b>还没有绑定</b>绑定让脚本用上 KV、D1、发信这些东西：起个名字，脚本里用 env.名字 读写。");
+
+// ---- KV
+const KV_TABS = [["pairs", "键值"], ["settings", "设置"]];
+const KVP = { ns: "", prefix: "", at: [""] }; // the keys shown: of which namespace, with which prefix, and the cursors walked through
+// a node to take the writes: a full node of the fleet, or the one that has them
+const writeNodes = cur => [...new Set([...(C.nodeRows || []).filter(n => n.role !== "accelerate").map(n => String(n.name).toLowerCase()), cur].filter(Boolean))].sort();
+const primaryRow = (label, p, act, id, text) => setRow(`${label} ${p && p.node ? `<span class="tag blue">${esc(p.node)}</span>` : '<span class="tag">还没定</span>'}`, text, canWrite() ? btn(act, "换节点", { id, node: (p && p.node) || "" }) : "");
+async function viewKv() {
+  const nss = C.kvNamespaces = await api("GET", "/kv/namespaces") || [], id = S.path[0] || "", edit = canWrite();
+  if (!id) return { title: "KV", sub: "每个节点都有一份的键值存储，读得快，写入几秒内传到所有节点。适合配置、会话、缓存这类读多写少的数据。", acts: edit ? btn("kvNsAdd", "新建命名空间", {}, "pri") : "",
+    body: card(`命名空间 <span class="cnt">${nss.length}</span>`, findBox("kvList", nss.length, "搜索命名空间"), table([
+      { label: "名称", fmt: n => `<a class="nm" href="${at("kv", n.id)}">${esc(n.title)}</a>`, sort: n => n.title },
+      { label: "ID", fmt: n => idv(n.id, "命名空间 ID") },
+      { label: "写入节点", fmt: n => (n.primary ? esc(n.primary.node) : '<span class="hint">—</span>') },
+      { label: "创建时间", fmt: n => when(n.created_on), sort: n => n.created_on, desc: true },
+    ], nss, edit ? n => lk("kvNsRename", "重命名", { id: n.id }) + lk("kvNsDel", "删除", { id: n.id, title: n.title }, "bad") : null,
+    `<b>还没有 KV 命名空间</b>先建一个命名空间，再到 Worker 的“绑定”里连上它。${edit ? `<br><br>${btn("kvNsAdd", "新建命名空间", {}, "pri")}` : ""}`, "kvList")) };
+  const ns = nss.find(n => n.id === id), back = crumb("全部命名空间", "#/kv");
+  if (!ns) return { crumb: back, title: "KV", body: goneCard(id, "#/kv", "全部命名空间") };
+  const tab = KV_TABS.some(t => t[0] === S.path[1]) ? S.path[1] : "pairs";
+  const out = { crumb: back, title: esc(ns.title), sub: `命名空间 ID ${idv(ns.id, "命名空间 ID")}` };
+  const tabs = tabLinks(KV_TABS.map(([k, t]) => [k, t, at("kv", id, k)]), tab, "命名空间的各项");
+  if (tab === "settings") {
+    const [ws, nodes] = await Promise.all([api("GET", "/workers/scripts").then(asList), api("GET", "/nodes").then(asList, () => [])]);
+    C.nodeRows = nodes;
+    return { ...out, body: tabs + card("设置", "", (edit ? setRow("名称", "只是给人看的名字，改了不影响绑定。", btn("kvNsRename", "重命名", { id })) : "") +
+      primaryRow("写入节点", ns.primary, "kvPrimary", id, "写入都先到这个节点再传给其他节点，读取由各节点自己答。它连不上时，写入由收到请求的节点先接着。")) + usedCard(ws, "kv_bindings", id) +
+      (edit ? card("删除", "", setRow("删除命名空间", "里面的键值会一起删除，用到它的 Worker 会读不到。", btn("kvNsDel", "删除命名空间", { id, title: ns.title }, "outbad")), "danger") : "") };
+  }
+  if (KVP.ns !== id) { Object.assign(KVP, { ns: id, prefix: "", at: [""] }); F.kvPrefix = ""; }
+  const prefix = F.kvPrefix || "";
+  if (KVP.prefix !== prefix) Object.assign(KVP, { prefix, at: [""] });
+  freshTables(JSON.stringify([id, KVP.prefix, KVP.at.length]), "kvKeys");
+  const cur = KVP.at[KVP.at.length - 1], got = await api("GET", `/kv/namespaces/${encodeURIComponent(id)}/keys?limit=1000${prefix ? "&prefix=" + encodeURIComponent(prefix) : ""}${cur ? "&cursor=" + encodeURIComponent(cur) : ""}`);
+  const keys = C.kvKeys = Array.isArray(got) ? got : got.keys || [], more = !Array.isArray(got) && got.cursor ? got.cursor : "";
+  const walk = more || KVP.at.length > 1 ? `<div class="pager"><span class="hint">第 ${KVP.at.length} 批，每批最多 1000 个键</span>${btn("kvBack", "上一批", {}, "sm", KVP.at.length > 1 ? "" : "disabled")}${btn("kvMore", "下一批", { cursor: more }, "sm", more ? "" : "disabled")}</div>` : "";
+  return { ...out, body: tabs + card(`键值 <span class="cnt">${keys.length}${more ? "+" : ""}</span>`,
+    `<input type="search" placeholder="按前缀找，回车" id="kvPrefixInput" value="${esc(prefix)}" aria-label="按前缀找">` + findBox("kvKeys", keys.length, "在这一批里搜索") + (edit ? btn("kvPut", "写入键值", { ns: id }, "pri sm") : ""), table([
+      { label: "键", fmt: k => `<b class="mono">${esc(k.name)}</b>`, sort: k => k.name },
+      { label: "过期时间", fmt: k => (k.expiration ? `<span title="${esc(k.expiration)}">${when(k.expiration * 1000)}</span>` : '<span class="hint">永不过期</span>'), sort: k => k.expiration },
+      { label: "Metadata", fmt: k => (k.metadata ? `<code class="expr">${esc(JSON.stringify(k.metadata))}</code>` : '<span class="hint">—</span>') },
+    ], keys, edit ? k => lk("kvView", "查看/编辑", { ns: id, key: k.name }) + lk("kvDel", "删除", { ns: id, key: k.name }, "bad") : null,
+    prefix ? `<b>没有找到</b>没有键以 ${esc(prefix)} 开头。换个前缀，或者清空后回车看全部。` : `<b>这个命名空间还是空的</b>在这里写入第一个键值，或者让绑定了它的 Worker 来写。${edit ? `<br><br>${btn("kvPut", "写入键值", { ns: id }, "pri")}` : ""}`, "kvKeys") + walk) };
+}
+
+// ---- D1
+const D1_TABS = [["tables", "表"], ["query", "查询"], ["settings", "设置"]], D1_ROWS = 50;
+const D1P = { key: "", page: 1 };
+const sqlName = n => '"' + String(n).replace(/"/g, '""') + '"';
+// What a statement answers: { results, columns (in their order), meta }. `read`: it only reads. Asked with a POST, yet no
+// change of this page's own, so the live channel's next word of a change still counts.
+async function d1Ask(db, sql, read) {
+  const own = OWN_WRITE, asked = api("POST", `/d1/database/${encodeURIComponent(db)}/query`, { sql, params: [] });
+  if (read) OWN_WRITE = own;
+  const got = await asked, r = (Array.isArray(got) ? got[0] : got) || {}, results = r.results || [];
+  // (a node on an older version does not name them)
+  return { results, columns: r.columns || Object.keys(results[0] || {}), meta: r.meta || {} };
+}
+// a value as the database has it: a NULL is not an empty text
+const d1Cell = v => (v === null || v === undefined ? '<span class="hint">NULL</span>' : v === "" ? `<span class="hint">''</span>` : esc(typeof v === "object" ? JSON.stringify(v) : v));
+const wideTable = html => html.replace('<div class="tw">', '<div class="tw wide" data-noi18n>');
+const d1Rows = ({ columns, results }, empty) => (results.length ? wideTable(table(columns.map(k => ({ label: k, fmt: r => d1Cell(r[k]) })), results, null, "")) : `<div class="empty">${empty}</div>`);
+async function viewD1() {
+  const dbs = C.d1Databases = await api("GET", "/d1/database") || [], id = S.path[0] || "", edit = canWrite();
+  if (!id) return { title: "D1 数据库", sub: "SQLite 数据库，Worker 用 env.名字 查询。写入在一个节点上执行，其他节点各有一份副本用来读。", acts: edit ? btn("d1Add", "新建数据库", {}, "pri") : "",
+    body: card(`数据库 <span class="cnt">${dbs.length}</span>`, findBox("d1List", dbs.length, "搜索数据库"), table([
+      { label: "名称", fmt: d => `<a class="nm" href="${at("d1", dbId(d))}">${esc(d.name)}</a>`, sort: d => d.name },
+      { label: "ID", fmt: d => idv(dbId(d), "数据库 ID") },
+      { label: "主节点", fmt: d => (d.primary ? esc(d.primary.node) : '<span class="hint">—</span>') },
+      { label: "创建时间", fmt: d => when(d.created_on || d.created_at), sort: d => d.created_on || d.created_at, desc: true },
+    ], dbs, edit ? d => `<a class="lk" href="${at("d1", dbId(d), "query")}">查询</a>` + lk("d1Del", "删除", { id: dbId(d), name: d.name }, "bad") : null,
+    `<b>还没有 D1 数据库</b>先建一个数据库，在“查询”里建表，再到 Worker 的“绑定”里连上它。${edit ? `<br><br>${btn("d1Add", "新建数据库", {}, "pri")}` : ""}`, "d1List")) };
+  const db = dbs.find(d => dbId(d) === id), back = crumb("全部数据库", "#/d1");
+  if (!db) return { crumb: back, title: "D1 数据库", body: goneCard(id, "#/d1", "全部数据库") };
+  const tab = D1_TABS.some(t => t[0] === S.path[1]) ? S.path[1] : "tables", one = tab === "tables" ? S.path[2] : "";
+  const out = { crumb: one ? crumb(`${esc(db.name)} 的表`, at("d1", id, "tables")) : back, title: one ? `<span class="mono">${esc(one)}</span>` : esc(db.name), sub: one ? "" : `数据库 ID ${idv(id, "数据库 ID")}` };
+  const tabs = tabLinks(D1_TABS.map(([k, t]) => [k, t, at("d1", id, k)]), tab, "数据库的各项");
+  if (tab === "settings") {
+    const [ws, nodes] = await Promise.all([api("GET", "/workers/scripts").then(asList), api("GET", "/nodes").then(asList, () => [])]);
+    C.nodeRows = nodes;
+    return { ...out, body: tabs + card("设置", "", primaryRow("主节点", db.primary, "d1Primary", id, "所有写入都在这个节点上执行，再传给其他节点。它连不上时只能读、不能写，要换一个节点。")) + usedCard(ws, "d1_bindings", id) +
+      (edit ? card("删除", "", setRow("删除数据库", "表和数据会一起删除，用到它的 Worker 会报错。", btn("d1Del", "删除数据库", { id, name: db.name }, "outbad")), "danger") : "") };
+  }
+  if (!edit) return { ...out, body: tabs + card("", "", '<div class="empty"><b>只读账户不能查询数据库</b>表里的内容和查询只有编辑和管理员能用。</div>') };
+  if (tab === "query") return { ...out, body: tabs + d1Console(id) };
+  if (one) return { ...out, body: tabs + await d1Table(id, one) };
+  freshTables(id, "d1Tables");
+  const all = (await d1Ask(id, "SELECT name, type, tbl_name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name", true)).results;
+  const rows = all.filter(t => t.type === "table" || t.type === "view");
+  return { ...out, body: tabs + card(`表 <span class="cnt">${rows.length}</span>`, findBox("d1Tables", rows.length, "搜索表"), table([
+    { label: "名称", fmt: t => nameLink(t.name, at("d1", id, "tables", t.name)), sort: t => t.name },
+    { label: "类型", fmt: t => (t.type === "view" ? '<span class="tag blue">视图</span>' : '<span class="tag">表</span>') },
+    { label: "索引", fmt: t => all.filter(x => x.type === "index" && x.tbl_name === t.name).length || '<span class="hint">—</span>', cls: "num" },
+    { label: "触发器", fmt: t => all.filter(x => x.type === "trigger" && x.tbl_name === t.name).length || '<span class="hint">—</span>', cls: "num" },
+  ], rows, null, `<b>这个数据库还没有表</b>到“查询”里用 CREATE TABLE 建第一张表。<br><br><a class="btn" href="${at("d1", id, "query")}">去查询</a>`, "d1Tables")) };
+}
+// one table: its rows a page at a time, and how it was made
+async function d1Table(id, name) {
+  if (D1P.key !== id + "/" + name) Object.assign(D1P, { key: id + "/" + name, page: 1 });
+  const lit = "'" + name.replace(/'/g, "''") + "'", from = sqlName(name);
+  const made = (await d1Ask(id, `SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND (name = ${lit} OR tbl_name = ${lit}) ORDER BY type = 'index', name`, true)).results;
+  if (!made.some(m => m.name === name && (m.type === "table" || m.type === "view"))) return goneCard(name, at("d1", id, "tables"), "全部表");
+  const total = await d1Ask(id, `SELECT count(*) AS n FROM ${from}`, true).then(r => Number(r.results[0].n), () => null);
+  const pages = total === null ? 1 : Math.max(1, Math.ceil(total / D1_ROWS)), page = D1P.page = Math.min(D1P.page, pages);
+  const got = await d1Ask(id, `SELECT * FROM ${from} LIMIT ${D1_ROWS} OFFSET ${(page - 1) * D1_ROWS}`, true);
+  return card(`数据 <span class="cnt">${total === null ? got.results.length : num(total)}</span>`, btn("d1Browse", "用 SQL 查", { db: id, table: name }, "sm"),
+    d1Rows(got, "<b>这张表还是空的</b>到“查询”里用 INSERT 加数据，或者让 Worker 来写。") + pagerBar(p => `data-act="d1Page" data-p="${p}"`, page, pages, total)) +
+    card("结构", "", `<div class="cb"><pre class="src">${esc(made.map(m => m.sql + ";").join("\n\n"))}</pre></div>`);
+}
+function d1Console(id) {
+  const r = WUI.d1Res && WUI.d1Db === id ? WUI.d1Res : null, m = r ? r.meta : {};
+  return card("SQL", btn("d1Run", "执行", { db: id }, "pri sm"),
+    `<div class="cb"><label class="f"><span>SQL 语句</span><textarea id="d1SqlBox" data-db="${esc(id)}" spellcheck="false">${esc(WUI.d1Sql)}</textarea><small>Ctrl + 回车或 ⌘ + 回车执行。写入和删除马上生效，没有撤销。</small></label></div>`) +
+    (r ? card(`结果 <span class="cnt">${r.results.length}</span>`, `<span class="hint">耗时 ${m.duration !== undefined ? esc(Number(m.duration).toFixed(2)) + " ms" : "—"}，改动 ${esc(m.changes !== undefined ? m.changes : 0)} 行</span>`,
+      d1Rows(r, "<b>执行成功</b>这条语句没有返回数据。")) : "");
+}
+
+// ---- Hyperdrive: PostgreSQL databases that Workers query through each node's connection pool.
+// The password is written, never read back: the form leaves it empty, and an empty field keeps the stored one (the
+// server wants it again only when the host, port or scheme changes).
 const SSLMODE = [["require", "require：加密，不验证书"], ["verify-full", "verify-full：加密并验证书和主机名"], ["disable", "disable：不加密（只允许内网地址）"]];
 async function viewHyperdrive() {
-  const configs = await api("GET", "/hyperdrive/configs");
-  C.hyperdrive = configs;
-  const list = card(`配置 <span class="cnt">${configs.length}</span>`, "", table([
-    { label: "名称", fmt: c => `<b>${esc(c.name)}</b>` },
-    { label: "ID", fmt: c => `<span class="mono">${esc(c.id)}</span> <button type="button" class="lk" data-copy="${esc(c.id)}">复制</button>` },
-    { label: "源站", fmt: c => `<span class="mono">${esc(c.origin.user)}@${esc(c.origin.host)}:${c.origin.port}/${esc(c.origin.database)}</span>` },
-    { label: "TLS", fmt: c => `<span class="tag ${c.mtls.sslmode === "disable" ? "warn" : ""}">${esc(c.mtls.sslmode)}</span>` },
-    { label: "每节点连接数", fmt: c => esc(c.origin_connection_limit) },
-    { label: "修改于", fmt: c => when(c.modified_on) },
-  ], configs, c => rowActs("hdEdit", "hdDel", { id: c.id }),
-    `<b>还没有 Hyperdrive 配置</b>添加一个 PostgreSQL 数据库，再在 Worker 的“Hyperdrive 绑定”里用它的 ID 绑定。<br><br>${btn("hdEdit", "添加配置", {}, "pri")}`));
-  return { title: "Hyperdrive", sub: "Worker 通过每个节点的连接池查询 PostgreSQL：在脚本里用 env.HYPERDRIVE.query(sql, params)（驱动不能通过这个绑定连接）。密码只写不读。源站必须是公网地址，除非节点开了 --hyperdrive-private-origins。",
-    acts: btn("hdEdit", "添加配置", {}, "pri"), body: list };
+  const configs = C.hyperdrive = await api("GET", "/hyperdrive/configs"), id = S.path[0] || "";
+  if (!id) return { title: "Hyperdrive", sub: "让 Worker 查询你自己的 PostgreSQL：每个节点留着几条连接反复用，不用每次重新登录。源站必须是公网地址，除非节点开了 --hyperdrive-private-origins。",
+    acts: btn("hdEdit", "添加配置", {}, "pri"), body: card(`配置 <span class="cnt">${configs.length}</span>`, findBox("hdList", configs.length, "搜索配置"), table([
+      { label: "名称", fmt: c => `<a class="nm" href="${at("hyperdrive", c.id)}">${esc(c.name)}</a>`, sort: c => c.name },
+      { label: "源站", fmt: c => `<span class="mono">${esc(c.origin.user)}@${esc(c.origin.host)}:${esc(c.origin.port)}/${esc(c.origin.database)}</span>` },
+      { label: "TLS", fmt: c => `<span class="tag ${c.mtls.sslmode === "disable" ? "warn" : ""}">${esc(c.mtls.sslmode)}</span>` },
+      { label: "每节点连接数", fmt: c => esc(c.origin_connection_limit), cls: "num" },
+      { label: "修改于", fmt: c => when(c.modified_on), sort: c => c.modified_on, desc: true },
+    ], configs, c => rowActs("hdEdit", "hdDel", { id: c.id }), `<b>还没有 Hyperdrive 配置</b>先填好一个 PostgreSQL 数据库的地址和账号，再到 Worker 的“绑定”里连上它。<br><br>${btn("hdEdit", "添加配置", {}, "pri")}`, "hdList")) };
+  const back = crumb("全部配置", "#/hyperdrive");
+  if (!configs.some(c => c.id === id)) return { crumb: back, title: "Hyperdrive", body: goneCard(id, "#/hyperdrive", "全部配置") };
+  const [c, ws] = await Promise.all([api("GET", "/hyperdrive/configs/" + encodeURIComponent(id)), api("GET", "/workers/scripts").then(asList)]), o = c.origin, p = c.pool;
+  const name = (usedBy(ws, "hyperdrive_bindings", id)[0] || ["", ["HYPERDRIVE"]])[1][0];
+  return { crumb: back, title: esc(c.name), sub: `配置 ID ${idv(c.id, "配置 ID")}`, acts: btn("hdEdit", "编辑", { id }), body:
+    card("连接", "", `<dl class="kv pad"><dt>主机</dt><dd><span class="mono">${esc(o.host)}:${esc(o.port)}</span></dd><dt>数据库</dt><dd><span class="mono">${esc(o.database)}</span></dd><dt>用户</dt><dd><span class="mono">${esc(o.user)}</span></dd><dt>密码</dt><dd><span class="hint">已保存，不显示</span></dd>
+      <dt>TLS</dt><dd><span class="tag ${c.mtls.sslmode === "disable" ? "warn" : ""}">${esc(c.mtls.sslmode)}</span></dd><dt>每节点连接数</dt><dd>${esc(c.origin_connection_limit)}</dd><dt>连接池</dt><dd>${p ? `这台节点开着 ${esc(p.size)} 条，${esc(p.in_use)} 条在用，${esc(p.idle)} 条空闲` : '<span class="hint">这台节点还没连过</span>'}</dd><dt>修改于</dt><dd>${when(c.modified_on)}</dd></dl>`) +
+    usedCard(ws, "hyperdrive_bindings", id) +
+    card("怎么用", "", `<div class="cb"><pre class="src">const { rows } = await env.${esc(name)}.query("SELECT now()", []);</pre><p class="hint">用自带的 query 查询；node-postgres 这类驱动不能通过这个绑定连接。</p></div>`) +
+    card("删除", "", setRow("删除配置", "只删这里的连接信息，数据库本身不动。还有 Worker 绑定着它时删不掉。", btn("hdDel", "删除配置", { id }, "outbad")), "danger") };
 }
-Object.assign(VIEWS, { hyperdrive: viewHyperdrive });
+
+// ---- Workflows: durable multi-step runs of a class a Worker exports (src/workers/workflows.rs)
+const WF_ST = { queued: ["", "排队中"], running: ["ok", "运行中"], waiting: ["", "等待中"], paused: ["warn", "已暂停"], complete: ["ok", "已完成"], errored: ["bad", "出错"], terminated: ["", "已终止"] };
+const wfSt = s => { const x = WF_ST[s] || ["", s]; return `<span class="st ${x[0]}">${esc(x[1])}</span>`; };
+const wfJson = v => v === null || v === undefined ? '<span class="hint">—</span>' : `<code class="expr">${esc(JSON.stringify(v))}</code>`;
+const wfErr = e => e ? `<span class="tag bad">${esc(e.name)}</span> ${esc(e.message)}` : '<span class="hint">—</span>';
+const WF_TABS = [["instances", "实例"], ["settings", "设置"]];
+function wfActs(wf, i, make) {
+  if (!isAdmin()) return "";
+  const d = { wf, id: i.id }, out = [];
+  if (["queued", "running", "waiting"].includes(i.status)) out.push(make("wfCtl", "暂停", { ...d, action: "pause" }));
+  if (i.status === "paused") out.push(make("wfCtl", "继续", { ...d, action: "resume" }));
+  if (!["complete", "errored", "terminated"].includes(i.status)) out.push(make("wfCtl", "终止", { ...d, action: "terminate" }, make === lk ? "bad" : "outbad"));
+  out.push(make("wfCtl", "重启", { ...d, action: "restart" }));
+  return out.join("");
+}
+async function viewWorkflows() {
+  const [flows, ws] = await Promise.all([api("GET", "/workflows?per_page=1000"), api("GET", "/workers/scripts").then(asList)]), name = S.path[0] || "", admin = isAdmin();
+  C.workflows = flows || []; C.workers = ws;
+  const counts = f => { const c = Object.entries(f.instances || {}).filter(([, n]) => n).map(([st, n]) => `${(WF_ST[st] || ["", st])[1]} ${n}`); return c.length ? chips(c) : '<span class="hint">—</span>'; };
+  const script = f => (ws.some(w => w.id === f.script_name) ? nameLink(f.script_name, at("workers", f.script_name)) : `<span class="mono">${esc(f.script_name)}</span> <span class="tag warn">已不存在</span>`);
+  if (!name) return { title: "Workflows", sub: "多步骤的任务：每一步的结果都存下来，失败会自动重试，中间可以等几天，节点重启后接着跑。", acts: admin && ws.length ? btn("wfEdit", "新建工作流", {}, "pri") : "",
+    body: card(`全部工作流 <span class="cnt">${C.workflows.length}</span>`, findBox("wfList", C.workflows.length, "搜索工作流"), table([
+      { label: "名称", fmt: f => nameLink(f.name, at("workflows", f.name)), sort: f => f.name },
+      { label: "Worker", fmt: script },
+      { label: "类名", fmt: f => `<span class="mono">${esc(f.class_name)}</span>` },
+      { label: "实例", fmt: counts },
+      { label: "更新时间", fmt: f => when(f.modified_on), sort: f => f.modified_on, desc: true },
+    ], C.workflows, admin ? f => rowActs("wfEdit", "wfDel", { name: f.name }) : null,
+    ws.length ? "<b>还没有工作流</b>先在一个 Worker 里导出继承 WorkflowEntrypoint 的类，再在这里给它起名；wrangler deploy 的 [[workflows]] 也会建在这里。只有管理员能定义、启动和控制。"
+      : '<b>还没有工作流</b>工作流跑的是 Worker 里的类，所以先要有一个 Worker。<br><br><a class="btn" href="#/workers">去 Workers</a>', "wfList")) };
+  const f = C.workflows.find(x => x.name === name), back = crumb("全部工作流", "#/workflows");
+  if (!f) return { crumb: back, title: "Workflows", body: goneCard(name, "#/workflows", "全部工作流") };
+  if (S.path[1] === "instances" && S.path[2]) return wfInstance(name, S.path[2]);
+  const tab = S.path[1] === "settings" ? "settings" : "instances";
+  const out = { crumb: back, title: `<span class="mono">${esc(name)}</span>`, acts: admin ? btn("wfRun", "新建实例", { wf: name }, "pri") : "" };
+  const tabs = tabLinks(WF_TABS.map(([k, t]) => [k, t, at("workflows", name, k)]), tab, "工作流的各项");
+  if (tab === "settings") return { ...out, body: tabs + card("设置", admin ? btn("wfEdit", "编辑", { name }, "sm") : "", `<dl class="kv pad"><dt>Worker</dt><dd>${script(f)}</dd><dt>类名</dt><dd><span class="mono">${esc(f.class_name)}</span></dd><dt>更新时间</dt><dd>${when(f.modified_on)}</dd></dl>`) +
+    usedCard(ws, "workflow_bindings", name) +
+    (admin ? card("删除", "", setRow("删除工作流", "它的实例和步骤记录会一起删除，还没跑完的不会再跑。脚本不受影响。", btn("wfDel", "删除工作流", { name }, "outbad")), "danger") : "") };
+  freshTables(name, "wfInsts");
+  const list = await api("GET", wfPath(name) + "?per_page=1000") || [];
+  return { ...out, body: tabs + card(`实例 <span class="cnt">${list.length}</span>`, findBox("wfInsts", list.length, "搜索实例"), table([
+    { label: "实例 ID", fmt: i => nameLink(i.id, at("workflows", name, "instances", i.id)) },
+    { label: "状态", fmt: i => wfSt(i.status), sort: i => (WF_ST[i.status] || ["", i.status])[1] },
+    { label: "创建时间", fmt: i => when(i.created_on), sort: i => i.created_on, desc: true },
+    { label: "结束时间", fmt: i => when(i.ended_on), sort: i => i.ended_on, desc: true },
+  ], list, admin ? i => wfActs(name, i, lk) : null, "<b>还没有实例</b>每启动一次就是一个实例：点“新建实例”，或者在 Worker 里用绑定的 create() 启动。", "wfInsts")) };
+}
+async function wfInstance(wf, id) {
+  const back = crumb(`<span class="mono">${esc(wf)}</span> 的实例`, at("workflows", wf, "instances")), i = await orNull(api("GET", wfPath(wf, id)));
+  if (!i) return { crumb: back, title: "实例", body: goneCard(id, at("workflows", wf, "instances"), "全部实例") };
+  return { crumb: back, title: `<span class="mono">${esc(i.id)}</span> ${wfSt(i.status)}`, acts: wfActs(wf, i, (act, text, data, cls) => btn(act, text, data, cls)), body:
+    card("运行情况", "", `<dl class="kv pad"><dt>创建时间</dt><dd>${when(i.queued)}</dd><dt>开始时间</dt><dd>${when(i.start)}</dd><dt>结束时间</dt><dd>${when(i.end)}</dd><dt>执行次数</dt><dd>${esc(i.executions)}</dd>${i.wake ? `<dt>下次唤醒</dt><dd>${when(i.wake)}</dd>` : ""}
+      ${i.redacted ? '<dt>内容</dt><dd><span class="hint">你的角色看不到参数、结果和错误内容</span></dd>' : `<dt>参数</dt><dd>${wfJson(i.params)}</dd><dt>输出</dt><dd>${wfJson(i.output)}</dd>`}${i.error ? `<dt>错误</dt><dd>${wfErr(i.error)}</dd>` : ""}</dl>`) +
+    card(`步骤 <span class="cnt">${(i.steps || []).length}</span>`, "", table([
+      { label: "步骤", fmt: st => `<b class="mono">${esc(st.name)}</b>` },
+      { label: "类型", fmt: st => st.type === "sleep" ? '<span class="tag blue">睡眠</span>' : '<span class="tag">step.do</span>' },
+      { label: "状态", fmt: st => ({ complete: '<span class="st ok">完成</span>', failed: '<span class="st bad">失败</span>', retrying: '<span class="st warn">等待重试</span>', sleeping: '<span class="st">睡眠中</span>' }[st.state] || esc(st.state)) },
+      { label: "尝试次数", fmt: st => st.type === "sleep" ? '<span class="hint">—</span>' : esc(st.attempts), cls: "num" },
+      { label: "时间", fmt: st => `${when(st.start)} → ${st.state === "retrying" ? "重试于 " + when(st.retry_at) : when(st.end)}` },
+      { label: "结果 / 错误", fmt: st => st.error ? wfErr(st.error) : st.type === "sleep" ? '<span class="hint">—</span>' : wfJson(st.output) },
+    ], i.steps || [], null, "<b>还没有步骤</b>第一步跑完后会出现在这里。")) };
+}
+
+// ---- Analytics Engine (src/workers/analytics_engine.rs): the points each node's Workers wrote, read with SQL
+// (administrators only). Every node keeps its own points: the nodes are asked when this page shows and when a query
+// runs (fleet=1: each node's own answer; node=NAME: that node's), and nothing is added up across them.
+async function viewAnalyticsEngine() {
+  const tab = S.path[0] === "query" ? "query" : "";
+  const st = await fleetGet("/analytics_engine/status?fleet=1").catch(e => ({ error: e.message }));
+  const engines = (Array.isArray(st.by_node) ? st.by_node : []).filter(isObj), keeping = engines.filter(n => n.enabled).map(n => n.node);
+  const out = { title: "Analytics Engine", sub: "Worker 用 writeDataPoint 写数据点，在这里用 SQL 查。每个节点只存自己收到的那部分，打开页面或查询时才去问，结果按节点分开列，不合计。" };
+  const tabs = tabLinks([["", "数据集", "#/analytics-engine"], ["query", "查询", at("analytics-engine", "query")]], tab, "Analytics Engine");
+  if (!tab) {
+    const sets = new Map(), dropped = c => (c.dropped_queue_full || 0) + (c.dropped_invocation_limit || 0) + (c.dropped_write_failed || 0) + (c.dropped_disabled || 0);
+    for (const n of engines) for (const d of n.datasets || []) sets.set(d, [...(sets.get(d) || []), n.node]);
+    const rows = [...sets].sort((a, b) => a[0].localeCompare(b[0]));
+    return { ...out, body: tabs + (st.error ? `<div class="note warn">${esc(st.error)}</div>` : "") + card(`数据集 <span class="cnt">${rows.length}</span>`, "", table([
+      { label: "数据集", fmt: r => `<b class="mono">${esc(r[0])}</b>` },
+      { label: "有数据的节点", fmt: r => chips(r[1]) },
+    ], rows, r => lk("aeBrowse", "查询", { dataset: r[0] }), "<b>还没有数据集</b>到一个管理员的 Worker 里加“Analytics Engine”绑定，脚本用 env.名字.writeDataPoint({ blobs, doubles, indexes }) 写第一个数据点，数据集就有了。")) +
+      card("各节点的存储", "", fleetMiss(st.nodes) + table([
+        { label: "节点", fmt: n => esc(n.node) },
+        { label: "状态", fmt: n => (n.enabled ? '<span class="st ok">保存数据点</span>' : '<span class="st" title="加速节点不保存数据点，Worker 写的点会被丢弃">不保存</span>') },
+        { label: "已用", fmt: n => (n.enabled ? `${bytes(n.used_bytes)}<span class="sub">容量上限 ${bytes(n.max_bytes)}</span>` : '<span class="hint">—</span>') },
+        { label: "保留", fmt: n => (n.enabled ? `${esc(n.retention_days)} 天` : '<span class="hint">—</span>') },
+        { label: "写入", fmt: n => num((n.counters || {}).written), cls: "num" },
+        { label: "截断", fmt: n => num((n.counters || {}).truncated), cls: "num" },
+        { label: "丢弃", fmt: n => num(dropped(n.counters || {})), cls: "num" },
+        { label: "清理", fmt: n => { const c = n.counters || {}; return `<span title="过期删除 ${esc(c.deleted_retention || 0)}，超过容量删除 ${esc(c.deleted_size_cap || 0)}">${num((c.deleted_retention || 0) + (c.deleted_size_cap || 0))}</span>`; }, cls: "num" },
+      ], engines, null, "<b>没有读到节点</b>稍后再打开这一页看看。")) };
+  }
+  if (WUI.aeNode && !keeping.includes(WUI.aeNode)) WUI.aeNode = "";
+  const one = r => card(`节点 ${esc(r.node || "")} <span class="cnt">${typeof r.error === "string" ? 0 : (r.data || []).length}</span>`, r.truncated ? '<span class="tag warn">超过上限，已截断</span>' : "",
+    typeof r.error === "string" ? `<div class="empty"><b>没有结果</b>${esc(apiText(r.error))}</div>`
+      : (r.data || []).length ? wideTable(table((r.meta || []).map(m => ({ label: m.name, fmt: row => show(row[m.name]) })), r.data, null, "")) : '<div class="empty"><b>查询成功</b>没有返回行。</div>');
+  const res = WUI.aeRes ? (WUI.aeRes.fleet ? fleetMiss(WUI.aeRes.nodes) + (WUI.aeRes.answers || []).filter(isObj).map(one).join("") : one(WUI.aeRes)) : "";
+  return { ...out, body: tabs + (st.error ? `<div class="note warn">${esc(st.error)}</div>` : !keeping.length ? '<div class="note warn">没有节点在保存数据点，Worker 写的会被丢弃。</div>' : "") +
+    card("SQL", btn("aeRun", "执行", {}, "pri sm"), `<div class="cb"><label class="f"><span>查询哪个节点的数据</span><select id="aeNodeBox" aria-label="查询哪个节点的数据"><option value="">所有节点（分开列）</option>${keeping.map(n => `<option value="${esc(n)}"${n === WUI.aeNode ? " selected" : ""}>${esc(n)}</option>`).join("")}</select></label>
+      <label class="f"><span>SQL 语句</span><textarea id="aeSqlBox" spellcheck="false">${esc(WUI.aeSql)}</textarea><small>一条 SELECT 或 WITH … SELECT，或 SHOW TABLES；每个数据集是一张表，每个节点最多跑 5 秒、返回 10000 行。Ctrl + 回车或 ⌘ + 回车执行。</small></label></div>`) + res };
+}
+Object.assign(VIEWS, { workers: viewWorkers, kv: viewKv, d1: viewD1, hyperdrive: viewHyperdrive, workflows: viewWorkflows, "analytics-engine": viewAnalyticsEngine });
+
+// ---- what the buttons of these pages do
+// A Worker's settings change one part at a time: read as they are now, the one part changed, only that part sent
+const wPatch = async (name, change) => api("PATCH", wApi(name) + "/settings", change(await api("GET", wApi(name) + "/settings")));
+const ENV_NAME = /^[A-Za-z_$][\w$]*$/;
+// the name a binding or variable gets in env: a JavaScript name nothing else there has (`was`: its name so far)
+function envName(st, name, was) {
+  const n = String(name || "").trim();
+  if (was && n === was) return n;
+  if (!ENV_NAME.test(n)) throw new Error("名字用字母、数字和下划线，不能以数字开头");
+  if ((Object.prototype.hasOwnProperty.call(st.vars || {}, n) || bindRows(st).some(b => b.name === n))) throw new Error(`env.${n} 已经用掉了，换一个名字`);
+  return n;
+}
+// `map` with `was` taken out and `name` set, in the place `was` had
+function renamed(map, was, name, value) {
+  const out = {};
+  for (const [k, v] of Object.entries(map || {})) if (k === was) out[name] = value; else if (k !== name) out[k] = v;
+  out[name] = value;
+  return out;
+}
+// The server takes a user's bindings only when every namespace and database among them is there. One that was deleted
+// would keep all the others of its kind from ever being changed, so it goes with the change (and that is said).
+function withoutDead(kind, map) {
+  if (isAdmin() || (kind !== "kv" && kind !== "d1")) return map;
+  const dead = Object.keys(map).filter(k => bindHas[kind](map[k]) === false);
+  if (dead.length) toast(`顺便去掉了指向已删除对象的绑定：${dead.join("、")}`);
+  return Object.fromEntries(Object.entries(map).filter(([k]) => !dead.includes(k)));
+}
+const CRON_HINT = "五段：分 时 日 月 周，按 UTC 算。如 */5 * * * * 每 5 分钟，0 1 * * * 每天 01:00（北京时间 09:00）";
+// (one that is gone stays the choice until another is made: a new name alone must not point the binding elsewhere)
+const pickOne = (list, none, v) => [...(v && !list.some(o => (Array.isArray(o) ? o[0] : o) === v) ? [[v, v + "（已不存在）"]] : []), ...(list.length || v ? list : [["", none]])];
+const BIND_FIELDS = {
+  kv: v => [{ k: "kv", label: "KV 命名空间", type: "select", options: pickOne((C.kvNamespaces || []).map(n => [n.id, n.title]), "（还没有，先去 KV 页新建）", v), v }],
+  d1: v => [{ k: "d1", label: "D1 数据库", type: "select", options: pickOne((C.d1Databases || []).map(d => [dbId(d), d.name]), "（还没有，先去 D1 页新建）", v), v }],
+  workflow: v => [{ k: "workflow", label: "工作流", type: "select", options: pickOne((C.workflows || []).map(f => f.name), "（还没有，先去 Workflows 页新建）", v), v }],
+  hyperdrive: v => [{ k: "hyperdrive", label: "Hyperdrive 配置", type: "select", options: pickOne((C.hyperdrive || []).map(c => [c.id, c.name]), "（还没有，先去 Hyperdrive 页添加）", v), v }],
+  ae: v => [{ k: "ae", label: "数据集", hint: "小写字母、数字和 _；第一次写入时自动建好", v }],
+  email: (v = {}) => [{ k: "to", label: "只发到这个地址", opt: 1, hint: "留空表示不固定收件人", v: v.destination_address },
+    { k: "to_list", label: "可以发到的地址（逗号分隔）", type: "list", opt: 1, hint: "留空不限；普通用户的 Worker 只能发给已验证的目标地址", v: v.allowed_destination_addresses },
+    { k: "from_list", label: "可以用的发件地址（逗号分隔）", type: "list", opt: 1, hint: "留空不限；要在本账户带 DKIM 的域名下", v: v.allowed_sender_addresses }],
+};
+const bindValue = (kind, v) => {
+  if (kind === "email") return { ...(v.to ? { destination_address: v.to.trim() } : {}), allowed_destination_addresses: v.to_list || [], allowed_sender_addresses: v.from_list || [] };
+  const x = String(v[kind] || "").trim();
+  if (!x) throw new Error(kind === "ae" ? "填上数据集的名字" : "先选好要绑定的对象");
+  return x;
+};
+// the page drawn again after something was sent from a big text box: whoever types there goes on where they were
+async function renderKeeping(id) {
+  const el = document.getElementById(id), on = el && document.activeElement === el ? [el.selectionStart, el.selectionEnd] : null;
+  await render();
+  const now = on && document.getElementById(id);
+  if (now && now !== document.activeElement) { now.focus({ preventScroll: true }); now.setSelectionRange(...on); }
+}
+async function wSaveCode(name) {
+  const box = document.getElementById("wCode"), err = document.getElementById("wCodeErr");
+  if (!box || !wDraft(name)) return;
+  err.textContent = "";
+  const sent = box.value;
+  try { await api("PUT", wApi(name), sent, true); }
+  // what is wrong with the code stays beside it, not in a message that goes away
+  catch (e) { if (err.isConnected) { err.textContent = e.message; err.scrollIntoView({ block: "nearest" }); return; } throw e; }
+  // typed on while it was being saved: that part is not saved yet, and starts from what was
+  if (wDraft(name)) { if (WUI.code.text === sent) WUI.code = null; else WUI.code.orig = sent; }
+  toast("已保存，正在传到各节点"); await renderKeeping("wCode");
+}
+const wfPath = (wf, id) => `/workflows/${encodeURIComponent(wf)}/instances` + (id ? "/" + encodeURIComponent(id) : "");
 Object.assign(A, {
+  workerNew: () => openForm("新建 Worker", [
+    { k: "name", label: "名称", hint: "小写字母、数字、-、_，建好后不能改" },
+    { k: "code", label: "代码", type: "textarea", tall: 1, hint: "绑定、变量、域名和定时触发，建好后在它自己的页面里设置" },
+  ], { code: 'export default {\n  async fetch(request, env, ctx) {\n    return new Response("hello from the edge");\n  }\n}\n' }, async v => {
+    const name = String(v.name || "").trim();
+    if (!name) throw new Error("名称不能为空");
+    if ((C.workers || []).some(w => w.id === name)) throw new Error(`已经有叫 ${name} 的 Worker 了，去它的“代码”里改`);
+    await api("PUT", wApi(name), v.code, true);
+    location.hash = at("workers", name);
+  }, true),
+  workerDel: d => delTo(wApi(d.name), "Worker " + d.name, "#/workers"),
+  // The same multipart form wrangler deploy sends (src/workers/upload.rs): metadata, then one part per file.
+  workerUpload: d => openForm(d.name ? `替换 ${d.name} 的代码` : "上传文件", [
+    { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_；同名 Worker 的代码被替换，变量、绑定和定时触发保持不变" },
+    { k: "format", label: "脚本格式", type: "select", options: [["module", "ES 模块（export default { fetch }）"], ["sw", "Service Worker（addEventListener(\"fetch\")）"]], def: "module" },
+    { type: "html", html: '<label class="f"><span>主模块</span><input type="file" id="wUpMain" accept=".js,.mjs,.cjs,text/javascript,application/javascript"><small>wrangler 或 esbuild 打包出的 .js 文件。脚本最多 1 MiB，整个上传最多 2 MiB。</small></label>' },
+    { type: "html", html: '<label class="f"><span>其他模块（可选，可多选）</span><input type="file" id="wUpMore" multiple><small>这里的 Worker 只能是一个模块（没有模块加载器）：带上其他文件时，服务端会拒绝并说明原因，请先打包成一个文件。</small></label>' },
+  ], { name: d.name }, async v => {
+    const name = String(v.name || "").trim();
+    if (!name) throw new Error("名称不能为空");
+    const main = document.getElementById("wUpMain").files[0];
+    if (!main) throw new Error("请选择主模块文件");
+    const more = [...document.getElementById("wUpMore").files];
+    if (more.some(f => f.name === main.name || f.name === "metadata")) throw new Error("文件名不能重复，也不能叫 metadata");
+    if (main.size > 1 << 20) throw new Error(`主模块 ${bytes(main.size)}，超过 1 MiB`);
+    const total = [main, ...more].reduce((n, f) => n + f.size, 0);
+    if (total > 2 << 20) throw new Error(`一共 ${bytes(total)}，超过 2 MiB 的上传上限`);
+    const sw = v.format === "sw", js = sw ? "application/javascript" : "application/javascript+module";
+    const kind = f => /\.(m?js|cjs)$/i.test(f.name) ? js : /\.wasm$/i.test(f.name) ? "application/wasm" : /\.map$/i.test(f.name) ? "application/source-map" : "text/plain";
+    const fd = new FormData();
+    fd.append("metadata", new Blob([JSON.stringify(sw ? { body_part: main.name, bindings: [] } : { main_module: main.name, bindings: [] })], { type: "application/json" }), "blob");
+    fd.append(main.name, new Blob([main], { type: js }), main.name);
+    for (const f of more) fd.append(f.name, new Blob([f], { type: kind(f) }), f.name);
+    await api("PUT", wApi(name), fd, true);
+    // the code typed here before is out of date now
+    if (wDraft(name)) WUI.code = null;
+    if (!d.name) location.hash = at("workers", name);
+  }),
+  wSave: d => wSaveCode(d.name),
+  wRevert: async d => {
+    if (!(await confirmBox("放弃还没保存的改动？", "改过的代码会变回现在线上的版本。", "放弃"))) return;
+    if (wDraft(d.name)) WUI.code = null;
+    render();
+  },
+  wDomAdd: d => openForm("绑定自定义域名", [
+    { k: "hostname", label: "主机名", hint: "如 shop.example.com，必须属于这里的某个域名；这个主机名的所有请求都交给 Worker，路由不再生效" },
+    ...(d.name ? [] : [{ k: "service", label: "Worker", type: "select", options: (C.workers || []).map(w => w.id) }]),
+    { k: "override_existing_dns_record", label: "替换这个名字上已有的 A / AAAA / CNAME 记录", type: "check", hint: "不勾选时，已有记录会让绑定失败，什么都不改；其他类型（TXT、MX 等）不受影响" },
+  ], {}, v => api("PUT", "/workers/domains", { hostname: String(v.hostname || "").trim(), service: d.name || v.service, environment: "production", override_existing_dns_record: v.override_existing_dns_record })),
+  wDomDel: async d => {
+    if (!(await confirmBox(`解绑 ${d.host}？`, "会一起删除它的 DNS 记录（AAAA 100::），这个主机名不再由 Worker 应答。", "解绑"))) return;
+    await api("DELETE", "/workers/domains/" + encodeURIComponent(d.id));
+    toast("已解绑"); render();
+  },
+  wRouteEdit: d => {
+    const r = d.id ? d : null;
+    openForm(r ? "编辑路由" : "添加路由", [
+      { k: "pattern", label: "匹配模式", hint: "如 example.com/api/*，* 代表任意文字" },
+      ...(r ? [] : [{ k: "zone", label: "域名", type: "select", options: [["", "按匹配模式里的主机名自动选"], ...(C.zones || []).filter(z => z.type !== "cert").map(z => [z.id, z.name])] }]),
+    ], r ? { pattern: r.pattern } : {}, v => {
+      const pattern = String(v.pattern || "").trim();
+      if (!pattern) throw new Error("匹配模式不能为空");
+      let zone = r ? r.zone : v.zone;
+      if (!zone) {
+        const host = pattern.replace(/^[a-z*]+:\/\//i, "").split("/")[0].replace(/^\*\.?/, "").replace(/:\d+$/, "").toLowerCase();
+        // the closest zone the host name is in
+        const z = (C.zones || []).filter(z => z.type !== "cert" && (host === z.name || host.endsWith("." + z.name))).sort((a, b) => b.name.length - a.name.length)[0];
+        if (!z) throw new Error("这个主机名不在这里的任何域名下，请自己选一个域名");
+        zone = z.id;
+      }
+      return api(r ? "PUT" : "POST", `/zones/${zone}/workers/routes` + (r ? "/" + r.id : ""), { pattern, script: d.name });
+    });
+  },
+  wRouteDel: d => del(`/zones/${d.zone}/workers/routes/${d.id}`, "这条路由"),
+  wBind: async d => {
+    // asked again: another Worker's page may have been loading meanwhile
+    const [st] = await Promise.all([api("GET", wApi(d.name) + "/settings"), bindNames()]), kinds = Object.entries(BINDS).filter(([, b]) => !b.admin || isAdmin()), cur = d.kind ? (st[BINDS[d.kind].key] || {})[d.b] : undefined;
+    const fields = d.kind ? BIND_FIELDS[d.kind](cur) : kinds.flatMap(([k]) => BIND_FIELDS[k]().map(f => ({ ...f, when: ["type", [k]] })));
+    openForm(d.kind ? `编辑绑定 env.${d.b}` : "添加绑定", [
+      ...(d.kind ? [] : [{ k: "type", label: "类型", type: "select", options: kinds.map(([k, b]) => [k, b.name]) }]),
+      { k: "env", label: "脚本里的名字", hint: "填 MY_KV，脚本里就是 env.MY_KV" }, ...fields,
+    ], { type: "kv", env: d.b || "", ...Object.fromEntries(fields.map(f => [f.k, f.v])) }, v => {
+      const kind = d.kind || v.type, key = BINDS[kind].key;
+      return wPatch(d.name, now => ({ [key]: withoutDead(kind, renamed(now[key], d.b, envName(now, v.env, d.b), bindValue(kind, v))) }));
+    });
+  },
+  wUnbind: async d => {
+    if (!(await confirmBox(`移除绑定 env.${d.b}？`, "脚本里用到它的地方会出错，它指向的数据不受影响。", "移除"))) return;
+    const key = BINDS[d.kind].key;
+    await bindNames();
+    await wPatch(d.name, now => { const m = { ...now[key] }; delete m[d.b]; return { [key]: withoutDead(d.kind, m) }; });
+    toast("已移除"); render();
+  },
+  wVar: async d => {
+    const st = await api("GET", wApi(d.name) + "/settings"), secret = !!d.b && (st.secret_vars || []).includes(d.b);
+    openForm(d.b ? `编辑 ${d.b}` : "添加变量", [
+      { k: "env", label: "名称", hint: "脚本里用 env.名称 读取" },
+      { k: "type", label: "类型", type: "select", options: [["text", "文本", "在这一页看得到"], ["secret", "密钥（隐藏）", "保存后这一页不再显示，也不发给用凭据启动的加速节点"]] },
+      { k: "value", label: "值", type: "textarea", hint: secret ? "留空则保持现在的值" : "" },
+    ], { env: d.b || "", type: secret ? "secret" : "text", value: d.b && !secret ? (st.vars || {})[d.b] : "" }, v => wPatch(d.name, now => {
+      const n = envName(now, v.env, d.b), keep = secret && v.value === "";
+      if (keep && !(d.b in (now.vars || {}))) throw new Error("这个变量刚被删掉了，请重新填值");
+      return { vars: renamed(now.vars, d.b, n, keep ? now.vars[d.b] : v.value), secret_vars: [...(now.secret_vars || []).filter(x => x !== d.b && x !== n), ...(v.type === "secret" ? [n] : [])] };
+    }));
+  },
+  wVarDel: async d => {
+    if (!(await confirmBox(`删除变量 ${d.b}？`, "脚本下次运行就读不到它了。"))) return;
+    await wPatch(d.name, now => { const m = { ...now.vars }; delete m[d.b]; return { vars: m, secret_vars: (now.secret_vars || []).filter(x => x !== d.b) }; });
+    toast("已删除"); render();
+  },
+  wVarsJson: async d => {
+    const st = await api("GET", wApi(d.name) + "/settings");
+    openForm("用 JSON 编辑全部变量", [
+      { k: "vars", label: "变量 (JSON)", type: "json", hint: "密钥的值也会显示在这里；值都是文本" },
+      { k: "secret_vars", label: "其中是密钥的变量（逗号分隔）", type: "list" },
+    ], { vars: st.vars || {}, secret_vars: st.secret_vars || [] }, v => api("PATCH", wApi(d.name) + "/settings", { vars: v.vars, secret_vars: (v.secret_vars || []).filter(n => Object.prototype.hasOwnProperty.call(v.vars || {}, n)) }), true);
+  },
+  wCron: d => openForm(d.b ? "编辑定时触发" : "添加定时触发", [{ k: "cron", label: "Cron 表达式", hint: CRON_HINT }], { cron: d.b || "" }, v => {
+    const c = String(v.cron || "").trim().replace(/\s+/g, " ");
+    if (!c) throw new Error("请填写 Cron 表达式");
+    return wPatch(d.name, now => { const list = (now.crons || []).filter(x => x !== c || x === d.b), i = list.indexOf(d.b); if (i >= 0) list[i] = c; else list.push(c); return { crons: list }; });
+  }),
+  wCronDel: async d => {
+    if (!(await confirmBox(`删除定时触发 ${d.b}？`, "到点不再运行，脚本不受影响。"))) return;
+    await wPatch(d.name, now => ({ crons: (now.crons || []).filter(x => x !== d.b) }));
+    toast("已删除"); render();
+  },
+  cronEdit: async d => {
+    const st = await api("GET", wApi(d.name) + "/settings");
+    openForm(`定时触发 · ${d.name}`, [{ k: "crons", label: "Cron 表达式（每行一条）", type: "textarea", hint: CRON_HINT }], { crons: (st.crons || []).join("\n") },
+      v => api("PATCH", wApi(d.name) + "/settings", { crons: String(v.crons || "").split(/\n+/).map(s => s.trim()).filter(Boolean) }));
+  },
+  cronRun: async d => {
+    // it runs the script's scheduled() for real: what it sends or writes is sent and written
+    if (!(await confirmBox(`现在运行 ${d.name} 的定时任务？`, "会真的执行一次脚本的 scheduled()，它发的信、写的数据都会生效。", "运行", false))) return;
+    const r = await api("POST", wApi(d.name) + "/scheduled", d.cron ? { cron: d.cron } : {});
+    toast(`已运行 ${d.name} (${r.cron || "* * * * *"})`);
+  },
+  wLimits: () => {
+    const l = (C.workerLimits || {}).limits || {};
+    openForm("修改限额", [...W_LIMITS.map(([k, label]) => ({ k, label, type: "number", min: 0, opt: 1 })),
+      { k: "warm_isolates", label: "两次运行之间保留运行环境", type: "select", options: W_WARM, hint: "保留时启动更快，模块顶层的变量也会留着" },
+      { k: "multiplier", label: "普通用户限额的倍数", type: "number", step: "any", opt: 1, hint: "上面的用户 CPU 时间和各项数量都乘以它；管理员和片段的 CPU 时间不变" },
+    ], { ...l, warm_isolates: String(l.warm_isolates) }, v => {
+      const change = {};
+      for (const [k, x] of Object.entries({ ...v, warm_isolates: Number(v.warm_isolates) })) if (x !== null && x !== l[k]) change[k] = x;
+      return api("PATCH", "/workers/limits", change);
+    }, true);
+  },
+  kvNsAdd: () => openForm("新建 KV 命名空间", [{ k: "title", label: "命名空间名称", hint: "例如 AUTH_SESSIONS" }], {}, async v => { const n = await api("POST", "/kv/namespaces", v); if (n && n.id) location.hash = at("kv", n.id); }),
+  kvNsRename: d => { const ns = (C.kvNamespaces || []).find(x => x.id === d.id) || {}; openForm("重命名 KV 命名空间", [{ k: "title", label: "新名称" }], ns, v => api("PATCH", `/kv/namespaces/${d.id}`, v)); },
+  kvNsDel: d => delTo(`/kv/namespaces/${d.id}`, `KV 命名空间“${d.title}”`, "#/kv", "里面的键值会一起删除，删除后无法恢复。"),
+  kvPrimary: d => openForm("换写入节点", [{ k: "node", label: "写入节点", type: "select", options: writeNodes(d.node), hint: "只能是完整节点" }], { node: d.node }, v => api("PUT", `/kv/namespaces/${d.id}/primary`, { node: v.node })),
+  kvMore: d => { KVP.at.push(d.cursor); return render(); },
+  kvBack: () => { if (KVP.at.length > 1) KVP.at.pop(); return render(); },
+  kvPut: d => openForm("写入键值", [
+    { k: "key", label: "键", hint: "最大 512 字节" },
+    { k: "value", label: "值", type: "textarea", tall: 1 },
+    { k: "ttl", label: "多少秒后过期（至少 60，留空永不过期）", type: "number", opt: 1 },
+    { k: "metadata", label: "Metadata（JSON，可选）", type: "json", defJson: null },
+  ], {}, async v => {
+    const key = String(v.key || "").trim();
+    if (!key) throw new Error("键不能为空");
+    await api("PUT", `/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(key)}${kvQuery(v)}`, v.value || "", true);
+  }),
+  kvView: async d => {
+    // read as bytes: a value that can't be read, or that the text box would change on saving, is not opened
+    const r = await authFetch(`/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}`, {});
+    if (!r.ok) { const e = await r.json().catch(() => null); throw new Error(apiText((e && e.errors && e.errors[0] && e.errors[0].message) || "HTTP " + r.status)); }
+    let val;
+    try { val = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await r.arrayBuffer()); } catch { val = null; }
+    if (val === null || val.includes("\r") || val.includes("\0")) throw new Error("这个值含有二进制数据或回车符，在这里编辑会改坏它");
+    const item = (C.kvKeys || []).find(x => x.name === d.key) || {};
+    openForm(`编辑 ${d.key}`, [
+      { k: "key", label: "键", readonly: true },
+      { k: "value", label: "值", type: "textarea", tall: 1 },
+      { k: "ttl", label: "多少秒后过期（至少 60，留空保持现在的）", type: "number", opt: 1 },
+      { k: "metadata", label: "Metadata（JSON，可选）", type: "json" },
+    ], { key: d.key, value: val, metadata: item.metadata || {} }, async v => {
+      await api("PUT", `/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}${kvQuery(v, item.expiration)}`, v.value || "", true);
+    });
+  },
+  kvDel: d => del(`/kv/namespaces/${encodeURIComponent(d.ns)}/values/${encodeURIComponent(d.key)}`, `键“${d.key}”`),
+  d1Add: () => openForm("新建 D1 数据库", [{ k: "name", label: "数据库名称", hint: "例如 auth_db" }], {}, async v => { const n = await api("POST", "/d1/database", v); if (n && dbId(n)) location.hash = at("d1", dbId(n)); }),
+  d1Del: d => delTo(`/d1/database/${d.id}`, `D1 数据库“${d.name}”`, "#/d1", "表和数据会一起删除，删除后无法恢复。"),
+  d1Primary: d => openForm("换主节点", [
+    { k: "node", label: "主节点", type: "select", options: writeNodes(d.node), hint: "只能是完整节点" },
+    { k: "force", label: "现在的主节点已经坏了，直接接管", type: "check", hint: "不勾选时由现在的主节点交接，不丢数据；勾选后，还没传出来的写入会丢" },
+  ], { node: d.node }, v => api("PUT", `/d1/database/${d.id}/primary`, { node: v.node, force: v.force })),
+  d1Page: d => { D1P.page = Number(d.p) || 1; return render(); },
+  d1Browse: d => { WUI.d1Sql = `SELECT * FROM ${sqlName(d.table)} LIMIT 100;`; WUI.d1Res = null; go(at("d1", d.db, "query")); },
+  d1Run: async d => {
+    const box = document.getElementById("d1SqlBox"), sql = (box ? box.value : WUI.d1Sql).trim();
+    WUI.d1Sql = sql;
+    if (!sql) throw new Error("请输入 SQL 语句");
+    WUI.d1Res = await d1Ask(d.db, sql, /^select\b/i.test(sql));
+    WUI.d1Db = d.db;
+    await renderKeeping("d1SqlBox");
+  },
+  aeBrowse: d => { WUI.aeSql = `SELECT * FROM ${d.dataset} LIMIT 100`; WUI.aeRes = null; go(at("analytics-engine", "query")); },
+  aeRun: async () => {
+    const box = document.getElementById("aeSqlBox"), sql = (box ? box.value : WUI.aeSql).trim(), nodeBox = document.getElementById("aeNodeBox");
+    WUI.aeSql = sql;
+    WUI.aeNode = nodeBox ? nodeBox.value : WUI.aeNode || "";
+    if (!sql) throw new Error("请输入 SQL 语句");
+    // the answer is ClickHouse JSON without the API envelope, so it does not go through api()
+    const which = WUI.aeNode ? "?node=" + encodeURIComponent(WUI.aeNode) : "?fleet=1";
+    const r = await authFetch("/analytics_engine/sql" + which, { method: "POST", headers: { "Content-Type": "text/plain" }, body: sql });
+    const d = await r.json().catch(() => null);
+    if (!d && r.ok) throw new Error("控制台只显示 FORMAT JSON 的结果");
+    if (!r.ok || !d || d.success === false) throw new Error(apiText((d && d.errors && d.errors[0] && d.errors[0].message) || "HTTP " + r.status));
+    WUI.aeRes = d;
+    await renderKeeping("aeSqlBox");
+  },
   hdEdit: d => {
-    const c = d.id ? byId("hyperdrive", d.id) : null;
-    const o = (c && c.origin) || { scheme: "postgresql", port: 5432 };
+    const c = d.id ? byId("hyperdrive", d.id) : null, o = (c && c.origin) || { scheme: "postgresql", port: 5432 };
     openForm(c ? "编辑 Hyperdrive 配置" : "添加 Hyperdrive 配置", [
       { k: "name", label: "名称" },
       { k: "host", label: "主机", hint: "数据库的主机名或 IP（不带协议和端口）" },
@@ -5643,11 +6043,65 @@ Object.assign(A, {
     async v => {
       const origin = { scheme: o.scheme || "postgresql", host: v.host.trim(), port: v.port, database: v.database, user: v.user };
       if (v.password) origin.password = v.password;
-      await api(c ? "PATCH" : "POST", "/hyperdrive/configs" + (c ? "/" + c.id : ""), { name: v.name, origin, mtls: { sslmode: v.sslmode }, origin_connection_limit: v.limit });
+      const r = await api(c ? "PATCH" : "POST", "/hyperdrive/configs" + (c ? "/" + c.id : ""), { name: v.name, origin, mtls: { sslmode: v.sslmode }, origin_connection_limit: v.limit });
+      if (!c && r && r.id) location.hash = at("hyperdrive", r.id);
     });
   },
-  hdDel: d => del("/hyperdrive/configs/" + d.id, "这个 Hyperdrive 配置"),
+  hdDel: d => delTo("/hyperdrive/configs/" + d.id, "这个 Hyperdrive 配置", "#/hyperdrive"),
+  wfEdit: d => {
+    const f = (C.workflows || []).find(x => x.name === d.name) || {};
+    openForm(d.name ? "编辑工作流 " + d.name : "新建工作流", [
+      { k: "name", label: "名称", readonly: !!d.name, hint: "小写字母、数字、-、_，最多 64 个字符" },
+      { k: "script_name", label: "Worker", type: "select", options: (C.workers || []).map(w => w.id) },
+      { k: "class_name", label: "类名", hint: "脚本导出的类：export class MyFlow extends WorkflowEntrypoint { async run(event, step) { … } }" },
+    ], f, async v => {
+      const name = String(v.name || "").trim();
+      if (!name) throw new Error("名称不能为空");
+      await api("PUT", "/workflows/" + encodeURIComponent(name), { script_name: v.script_name, class_name: String(v.class_name || "").trim() });
+      if (!d.name) location.hash = at("workflows", name);
+    });
+  },
+  wfDel: d => delTo("/workflows/" + encodeURIComponent(d.name), "工作流 " + d.name, "#/workflows", "它的所有实例和步骤记录会一起删除，还没跑完的实例不会再运行。删除后无法恢复。"),
+  wfRun: d => openForm("新建实例 · " + d.wf, [
+    { k: "instance_id", label: "实例 ID（可选）", opt: 1, hint: "留空自动生成；字母、数字、_、-，最多 100 个字符" },
+    { k: "params", label: "参数 (JSON)", type: "json", defJson: {}, hint: "即 run(event, step) 里的 event.payload，最多 32 KiB" },
+  ], {}, async v => {
+    const r = await api("POST", wfPath(d.wf), v);
+    if (r && r.id) location.hash = at("workflows", d.wf, "instances", r.id);
+  }),
+  wfCtl: async d => {
+    const words = { pause: "暂停", resume: "继续", terminate: "终止", restart: "重启" };
+    const warn = { terminate: "终止后不会再运行，已完成的步骤留在记录里。", restart: "清空所有步骤结果，从头再跑一遍：已经做过的步骤会再做一次。" };
+    if (warn[d.action] && !(await confirmBox(`${words[d.action]}实例 ${d.id}？`, warn[d.action], words[d.action]))) return;
+    await api("PATCH", wfPath(d.wf, d.id) + "/status", { status: d.action });
+    toast("已" + words[d.action]); render();
+  },
 });
+// switches of a Worker's page
+document.addEventListener("change", e => {
+  const el = e.target, key = el.dataset && el.dataset.wcache;
+  if (!key) return;
+  const on = el.checked;
+  run(async () => {
+    try { await wPatch(el.dataset.name, now => ({ cache_options: { ...now.cache_options, [key]: on } })); toast("已保存"); } finally { render(); }
+  });
+});
+document.addEventListener("input", e => {
+  const el = e.target;
+  if (el.id !== "wCode") return;
+  // the edit is kept until it is saved or given up, whatever page is opened meanwhile
+  const had = wDraft(el.dataset.name);
+  WUI.code = { who: me.id || me.email || "", name: el.dataset.name, orig: had ? had.orig : el.defaultValue, text: el.value };
+  document.querySelectorAll('[data-act="wSave"],[data-act="wRevert"]').forEach(b => { b.disabled = false; });
+});
+document.addEventListener("keydown", e => {
+  if (!(e.ctrlKey || e.metaKey) || !e.target || !e.target.id) return;
+  const el = e.target;
+  if (el.id === "wCode" && e.key.toLowerCase() === "s") { e.preventDefault(); run(() => wSaveCode(el.dataset.name)); }
+  else if (e.key === "Enter" && el.id === "d1SqlBox") { e.preventDefault(); run(() => A.d1Run({ db: el.dataset.db })); }
+  else if (e.key === "Enter" && el.id === "aeSqlBox") { e.preventDefault(); run(A.aeRun); }
+});
+// </storage-pages>
 
 // --------------------------------------------------------- auth service ----
 // The built-in OAuth 2.0 / OIDC provider (workers/auth/worker.js run by the
@@ -5678,7 +6132,7 @@ async function viewAuthService() {
     setRow("主机", "服务的全部路径都交给内置的 worker.js（/cdn-cgi/ 仍归边缘）。主机必须在本机群托管的域名里。", `<span class="mono">${esc(s.host || "—")}</span>`) +
     setRow("签发者 (issuer)", "默认 https://主机；变量 ISSUER 可以改。", `<span class="mono">${esc(s.issuer || "—")}</span>`) +
     setRow("PANEL_ORIGIN", "面板地址，给面板单点登录的回调用；变量 PANEL_ORIGIN 可以改。", `<span class="mono">${esc(s.panel_origin || "—")}</span>`) +
-    setRow("保留的存储", `KV 命名空间和 D1 数据库都叫 “fucf-auth (built-in)”，在 Workers & 存储里能看到，服务存在时不能删。`, `<span class="mono">KV ${esc(s.kv_namespace_id || "—")}<br>D1 ${esc(s.d1_database_id || "—")}</span>`) +
+    setRow("保留的存储", `KV 命名空间和 D1 数据库都叫 “fucf-auth (built-in)”，在 KV 和 D1 数据库页能看到，服务存在时不能删。`, `<span class="mono">KV ${esc(s.kv_namespace_id || "—")}<br>D1 ${esc(s.d1_database_id || "—")}</span>`) +
     (s.migrated_from ? setRow("迁移自", "回滚时主机会交还给这个 Worker。", `<span class="mono">${esc(s.migrated_from)}</span>`) : ""));
   const vars = card(`变量 <span class="cnt">${Object.keys(s.vars).length}</span>`, btn("authEdit", "编辑", {}, "sm"), table([
     { label: "名称", fmt: r => `<span class="mono">${esc(r[0])}</span>` },
@@ -6389,6 +6843,318 @@ window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); }
 // a text between tags with its spaces folded, "{}" where a template puts a value.
 // <i18n-dict>
 const I18N_EN = {
+  "脚本里怎么用": "How the script uses them",
+  "在这个 Worker 的“设置”页打开“缓存它的公开应答”": "Turn on \"Cache its public answers\" on this Worker's Settings page",
+  "管理 Worker": "Manage Workers",
+  "找不到": "Cannot find",
+  "它可能已经删除，或者不在这个账户里。": "It may have been deleted, or it is not in this account.",
+  "发信": "E-mail",
+  "已不存在": "gone",
+  "数据集": "Dataset",
+  "只发到": "only to",
+  "可发到": "may send to",
+  "可用发件地址": "may send from",
+  "不限地址": "Any address",
+  "用到它的 Worker": "Workers that use it",
+  "脚本里的名字": "Name in the script",
+  "还没有 Worker 用它": "No Worker uses it yet",
+  "到某个 Worker 的“绑定”里加上，脚本里就能用。": "Add it under \"Bindings\" of a Worker, and the script can use it.",
+  "全部 Worker": "All Workers",
+  "定时触发": "Cron triggers",
+  "用量与限额": "Usage and limits",
+  "在边缘节点上运行的 JavaScript：直接应答请求、收信、定时执行，也能读写 KV、D1 等存储。": "JavaScript that runs on the edge nodes: it answers requests, receives mail, runs on a schedule, and reads and writes KV, D1 and other storage.",
+  "新建 Worker": "New Worker",
+  "搜索 Worker": "Search Workers",
+  "没有": "None",
+  "修改": "Change",
+  "立即运行": "Run now",
+  "还没有 Worker": "No Workers yet",
+  "先新建一个，再给它加定时触发。": "Create one first, then give it a cron trigger.",
+  "绑定": "Bindings",
+  "定时": "Crons",
+  "写一个 fetch 处理函数，在边缘直接应答或改写请求；也可以上传 wrangler 或 esbuild 打包好的文件。{}": "Write a fetch handler that answers or rewrites requests at the edge, or upload a file bundled by wrangler or esbuild.{}",
+  "把整个主机名交给一个 Worker：自动添加一条代理的 DNS 记录，没有证书时（完全托管的域名）自动申请一张，解绑时一起删除；自定义域名优先于路由。只有管理员能绑定和解绑。": "Gives a whole host name to one Worker: a proxied DNS record is added, and a certificate is ordered when none covers the name (fully hosted zones); both go when it is unbound. A custom domain comes before routes. Only administrators bind and unbind.",
+  "用户的 Worker 每次运行的 CPU 时间（毫秒）": "CPU time per run of a user's Worker (ms)",
+  "管理员的 Worker 每次运行的 CPU 时间（毫秒）": "CPU time per run of an administrators' Worker (ms)",
+  "每个代码片段的 CPU 时间（毫秒）": "CPU time of each snippet (ms)",
+  "Worker 数量": "Number of Workers",
+  "每个脚本的大小（字节）": "Size of each script (bytes)",
+  "路由": "Routes",
+  "KV 键": "KV keys",
+  "KV 数据（字节）": "KV data (bytes)",
+  "每个 D1 数据库的大小（字节）": "Size of each D1 database (bytes)",
+  "每次都重新开始": "Start afresh each time",
+  "管理员的 Worker 保留": "Keep it for the administrators' Workers",
+  "所有 Worker 都保留": "Keep it for all Workers",
+  "KV 数据": "KV data",
+  "D1 数据": "D1 data",
+  "用户的 Worker": "A user's Worker",
+  "每次运行 {} 毫秒 CPU": "{} ms of CPU per run",
+  "管理员的 Worker": "An administrators' Worker",
+  "代码片段": "Snippets",
+  "每个 {} 毫秒 CPU": "{} ms of CPU each",
+  "每个脚本": "Each script",
+  "最大": "at most",
+  "每个 D1 数据库": "Each D1 database",
+  "运行环境": "Runtime context",
+  "用量": "Usage",
+  "项目": "Item",
+  "已用": "Used",
+  "上限": "Limit",
+  "普通用户的上限": "Limit for ordinary users",
+  "你是管理员，数量上不受这些上限约束。": "You are an administrator: these limits on numbers do not apply to you.",
+  "运行限制": "Run limits",
+  "域名与路由": "Domains and routes",
+  "变量与密钥": "Variables and secrets",
+  "触发": "Triggers",
+  "Worker 的各项设置": "Parts of the Worker",
+  "没读到": "Could not read",
+  "其中 {} 个密钥": "{} of them secret",
+  "在哪里运行": "Where it runs",
+  "路由在“域名与路由”里看。": "Its routes are under \"Domains and routes\".",
+  "没有自定义域名，路由在“域名与路由”里看。": "No custom domain; its routes are under \"Domains and routes\".",
+  "还没有请求会到这里": "No request gets here yet",
+  "{}绑定一个域名，或者加一条路由。": "{}Bind a domain, or add a route.",
+  "缓存应答": "Cached answers",
+  "只读账户看不到代码": "Read-only accounts do not see the code",
+  "代码里可能写着密钥，要看请找管理员。": "The code may hold secrets; ask an administrator for it.",
+  "放弃改动": "Discard changes",
+  "保存并部署": "Save and deploy",
+  "你改到一半时，这个脚本又有了新版本。现在保存会盖掉那个新版本。": "The script got a new version while you were editing. Saving now overwrites that version.",
+  "这里有还没保存的改动。": "There are changes not saved yet.",
+  "脚本（一个 ES 模块，保存后马上在所有节点生效）": "Script (one ES module; live on every node as soon as it is saved)",
+  "Ctrl + S 或 ⌘ + S 保存。没有历史版本，改之前可以先留一份。": "Ctrl + S or ⌘ + S saves. There is no version history, so keep a copy before you change it.",
+  "添加路由": "Add route",
+  "路由把一个域名下的部分路径交给这个 Worker，如 example.com/api/*，其余路径照常回源。": "A route gives some paths of a domain to this Worker, such as example.com/api/*; other paths go to the origin as usual.",
+  "添加绑定": "Add binding",
+  "搜索变量": "Search variables",
+  "用 JSON 编辑": "Edit as JSON",
+  "文本": "Text",
+  "不显示": "Not shown",
+  "（空）": "(empty)",
+  "还没有变量": "No variables yet",
+  "地址、开关、密钥这类不想写死在代码里的值放在这里，脚本里用 env.名称 读取。": "Put addresses, switches and secrets here instead of in the code; the script reads them as env.NAME.",
+  "密钥不发给用凭据启动的加速节点，用到密钥的脚本在完整节点上运行。": "Secrets are not sent to accelerate nodes started with a credential; scripts that use them run on full nodes.",
+  "还没有定时触发": "No cron triggers yet",
+  "到点就运行脚本导出的 scheduled(controller, env, ctx)，时间按 UTC 算。": "Runs the scheduled(controller, env, ctx) the script exports when the time comes; times are UTC.",
+  "其他触发方式": "Other triggers",
+  "访客打开它的域名或路由时运行 fetch，在": "Runs fetch when a visitor opens one of its domains or routes; set them under",
+  "里设置。": ".",
+  "收信": "Mail",
+  "某个域名的“电子邮件”页里把转发规则的动作选成“交给 Worker 处理”，来信时运行 email。": "On a domain's \"Email\" page, set a forwarding rule's action to \"Give to a Worker\"; email runs when mail comes in.",
+  "多步骤的任务由脚本导出的类来跑，在": "Multi-step tasks run a class the script exports; define them under",
+  "里定义。": ".",
+  "脚本回了 Cache-Control: public, max-age=秒数 的应答，边缘存下来直接给后面的访客，这时脚本不运行。带 Set-Cookie 的、带登录凭据的请求和 Access 后面的都不缓存。": "The edge keeps answers with Cache-Control: public, max-age=seconds and gives them to later visitors without running the script. Never cached: answers with Set-Cookie, requests with credentials, and anything behind Access.",
+  "默认每次改代码、变量或绑定都从头存；打开后各版本共用一份，要更新就清除缓存。": "By default every change of the code, variables or bindings starts afresh; when on, all versions share one copy until you purge the cache.",
+  "CPU 时间、内存和大小": "CPU time, memory and size",
+  "所有 Worker 用同一套限制，在 Workers 的“用量与限额”里看。": "All Workers share one set of limits, shown under \"Usage and limits\" of Workers.",
+  "查看": "View",
+  "删除这个 Worker": "Delete this Worker",
+  "代码、变量、绑定和定时触发一起删除，绑定的 KV 和 D1 数据留着。还有自定义域名、路由或 Workflow 用着它时删不掉，要先去掉那些。": "The code, variables, bindings and cron triggers go; the KV and D1 data it is bound to stays. It cannot be deleted while a custom domain, a route or a workflow uses it: take those off first.",
+  "密钥（隐藏）": "Secret",
+  "保存数据点": "Kept",
+  "顺便去掉了指向已删除对象的绑定：{}": "Bindings to deleted objects were taken off too: {}",
+  "（已不存在）": " (gone)",
+  "删除 Worker": "Delete Worker",
+  "还没有绑定": "No bindings yet",
+  "绑定让脚本用上 KV、D1、发信这些东西：起个名字，脚本里用 env.名字 读写。": "Bindings give the script KV, D1, e-mail and more: pick a name and use it as env.NAME in the script.",
+  "键值": "Keys and values",
+  "还没定": "none yet",
+  "换节点": "Change node",
+  "每个节点都有一份的键值存储，读得快，写入几秒内传到所有节点。适合配置、会话、缓存这类读多写少的数据。": "A key-value store with a copy on every node: reads are fast, writes reach all nodes in seconds. Good for configuration, sessions and caches that are read far more than written.",
+  "命名空间": "Namespaces",
+  "搜索命名空间": "Search namespaces",
+  "命名空间 ID": "namespace ID",
+  "写入节点": "Write node",
+  "先建一个命名空间，再到 Worker 的“绑定”里连上它。{}": "Create a namespace, then connect it under \"Bindings\" of a Worker.{}",
+  "全部命名空间": "All namespaces",
+  "命名空间 ID {}": "Namespace ID {}",
+  "命名空间的各项": "Parts of the namespace",
+  "只是给人看的名字，改了不影响绑定。": "A name for people only; changing it does not affect bindings.",
+  "写入都先到这个节点再传给其他节点，读取由各节点自己答。它连不上时，写入由收到请求的节点先接着。": "Writes go to this node first and then to the others; every node answers reads itself. When it cannot be reached, the node that gets a write takes it.",
+  "删除命名空间": "Delete namespace",
+  "里面的键值会一起删除，用到它的 Worker 会读不到。": "Its keys and values go too, and Workers that use it find nothing.",
+  "上一批": "Previous batch",
+  "下一批": "Next batch",
+  "第 {} 批，每批最多 1000 个键": "Batch {}, at most 1000 keys each",
+  "按前缀找，回车": "Find by prefix, then Enter",
+  "按前缀找": "Find by prefix",
+  "在这一批里搜索": "Search in this batch",
+  "写入键值": "Write a key",
+  "键": "Key",
+  "过期时间": "Expires",
+  "这个命名空间还是空的": "This namespace is empty",
+  "在这里写入第一个键值，或者让绑定了它的 Worker 来写。{}": "Write the first key here, or let a Worker bound to it write.{}",
+  "表": "Tables",
+  "查询": "Query",
+  "SQLite 数据库，Worker 用 env.名字 查询。写入在一个节点上执行，其他节点各有一份副本用来读。": "SQLite databases that Workers query as env.NAME. Writes run on one node; the others keep copies for reads.",
+  "搜索数据库": "Search databases",
+  "数据库 ID": "database ID",
+  "主节点": "Primary node",
+  "先建一个数据库，在“查询”里建表，再到 Worker 的“绑定”里连上它。{}": "Create a database, make its tables under \"Query\", then connect it under \"Bindings\" of a Worker.{}",
+  "全部数据库": "All databases",
+  "{} 的表": "Tables of {}",
+  "数据库 ID {}": "Database ID {}",
+  "数据库的各项": "Parts of the database",
+  "所有写入都在这个节点上执行，再传给其他节点。它连不上时只能读、不能写，要换一个节点。": "All writes run on this node and are then sent to the others. When it cannot be reached the database is read-only until you move it to another node.",
+  "删除数据库": "Delete database",
+  "表和数据会一起删除，用到它的 Worker 会报错。": "Its tables and data go too, and Workers that use it fail.",
+  "只读账户不能查询数据库": "Read-only accounts cannot query databases",
+  "表里的内容和查询只有编辑和管理员能用。": "Only editors and administrators see what is in the tables and run queries.",
+  "搜索表": "Search tables",
+  "视图": "View",
+  "索引": "Indexes",
+  "触发器": "Triggers",
+  "这个数据库还没有表": "No tables in this database yet",
+  "到“查询”里用 CREATE TABLE 建第一张表。": "Create the first one under \"Query\" with CREATE TABLE.",
+  "去查询": "Go to Query",
+  "全部表": "All tables",
+  "数据": "Data",
+  "用 SQL 查": "Query with SQL",
+  "这张表还是空的": "This table is empty",
+  "到“查询”里用 INSERT 加数据，或者让 Worker 来写。": "Add rows under \"Query\" with INSERT, or let a Worker write them.",
+  "结构": "Structure",
+  "执行": "Run",
+  "SQL 语句": "SQL statement",
+  "Ctrl + 回车或 ⌘ + 回车执行。写入和删除马上生效，没有撤销。": "Ctrl + Enter or ⌘ + Enter runs it. Writes and deletes take effect at once and cannot be undone.",
+  "耗时 {}，改动 {} 行": "{}, {} rows changed",
+  "执行成功": "Done",
+  "这条语句没有返回数据。": "This statement returned no rows.",
+  "让 Worker 查询你自己的 PostgreSQL：每个节点留着几条连接反复用，不用每次重新登录。源站必须是公网地址，除非节点开了 --hyperdrive-private-origins。": "Lets Workers query your own PostgreSQL: each node keeps a few connections open and reuses them instead of signing in every time. The origin must be a public address unless the node runs with --hyperdrive-private-origins.",
+  "搜索配置": "Search configurations",
+  "先填好一个 PostgreSQL 数据库的地址和账号，再到 Worker 的“绑定”里连上它。": "Enter the address and account of a PostgreSQL database, then connect it under \"Bindings\" of a Worker.",
+  "全部配置": "All configurations",
+  "配置 ID": "configuration ID",
+  "配置 ID {}": "Configuration ID {}",
+  "这台节点开着 {} 条，{} 条在用，{} 条空闲": "This node has {} open, {} in use, {} idle",
+  "这台节点还没连过": "This node has not connected yet",
+  "已保存，不显示": "Saved, not shown",
+  "连接池": "Connection pool",
+  "怎么用": "How to use it",
+  "用自带的 query 查询；node-postgres 这类驱动不能通过这个绑定连接。": "Query with the built-in query method; drivers such as node-postgres cannot connect through this binding.",
+  "删除配置": "Delete configuration",
+  "只删这里的连接信息，数据库本身不动。还有 Worker 绑定着它时删不掉。": "Only the connection details here go; the database itself is not touched. It cannot be deleted while a Worker is bound to it.",
+  "多步骤的任务：每一步的结果都存下来，失败会自动重试，中间可以等几天，节点重启后接着跑。": "Multi-step tasks: the result of every step is kept, failures are retried, a run can wait for days and goes on after a node restarts.",
+  "搜索工作流": "Search workflows",
+  "先在一个 Worker 里导出继承 WorkflowEntrypoint 的类，再在这里给它起名；wrangler deploy 的 [[workflows]] 也会建在这里。只有管理员能定义、启动和控制。": "Export a class extending WorkflowEntrypoint from a Worker, then give it a name here; [[workflows]] of wrangler deploy shows up here too. Only administrators define, start and control them.",
+  "工作流跑的是 Worker 里的类，所以先要有一个 Worker。": "A workflow runs a class of a Worker, so you need a Worker first.",
+  "去 Workers": "Go to Workers",
+  "全部工作流": "All workflows",
+  "工作流的各项": "Parts of the workflow",
+  "删除工作流": "Delete workflow",
+  "它的实例和步骤记录会一起删除，还没跑完的不会再跑。脚本不受影响。": "Its instances and step records go too, and unfinished ones stop. The script is not affected.",
+  "搜索实例": "Search instances",
+  "每启动一次就是一个实例：点“新建实例”，或者在 Worker 里用绑定的 create() 启动。": "Every start makes an instance: press \"New instance\", or call create() on the binding in a Worker.",
+  "的实例": "instances",
+  "全部实例": "All instances",
+  "运行情况": "This run",
+  "下次唤醒": "Next wake-up",
+  "你的角色看不到参数、结果和错误内容": "Your role does not see parameters, results or error texts",
+  "参数": "Parameters",
+  "错误": "Error",
+  "开始时间": "Started",
+  "执行次数": "Executions",
+  "第一步跑完后会出现在这里。": "The first step shows here once it has run.",
+  "Worker 用 writeDataPoint 写数据点，在这里用 SQL 查。每个节点只存自己收到的那部分，打开页面或查询时才去问，结果按节点分开列，不合计。": "Workers write data points with writeDataPoint; query them here with SQL. Each node keeps only what it received and is asked when you open the page or run a query; results are listed per node, not added up.",
+  "有数据的节点": "Nodes with data",
+  "还没有数据集": "No datasets yet",
+  "到一个管理员的 Worker 里加“Analytics Engine”绑定，脚本用 env.名字.writeDataPoint({ blobs, doubles, indexes }) 写第一个数据点，数据集就有了。": "Add an \"Analytics Engine\" binding to an administrators' Worker; the dataset exists once the script writes its first point with env.NAME.writeDataPoint({ blobs, doubles, indexes }).",
+  "各节点的存储": "Storage on each node",
+  "加速节点不保存数据点，Worker 写的点会被丢弃": "Accelerate nodes keep no data points; what their Workers write is dropped",
+  "不保存": "Not kept",
+  "容量上限 {}": "at most {}",
+  "保留": "Kept for",
+  "{} 天": "{} days",
+  "写入": "Written",
+  "截断": "Truncated",
+  "丢弃": "Dropped",
+  "清理": "Cleared",
+  "过期删除 {}，超过容量删除 {}": "{} deleted by age, {} deleted for space",
+  "没有读到节点": "No node could be read",
+  "稍后再打开这一页看看。": "Open this page again in a moment.",
+  "超过上限，已截断": "Over the limit, cut short",
+  "没有结果": "No result",
+  "查询成功": "Done",
+  "没有返回行。": "No rows returned.",
+  "没有节点在保存数据点，Worker 写的会被丢弃。": "No node keeps data points: what Workers write is dropped.",
+  "所有节点（分开列）": "All nodes (listed separately)",
+  "一条 SELECT 或 WITH … SELECT，或 SHOW TABLES；每个数据集是一张表，每个节点最多跑 5 秒、返回 10000 行。Ctrl + 回车或 ⌘ + 回车执行。": "One SELECT or WITH … SELECT, or SHOW TABLES; every dataset is a table. At most 5 seconds and 10000 rows per node. Ctrl + Enter or ⌘ + Enter runs it.",
+  "名字用字母、数字和下划线，不能以数字开头": "Use letters, digits and underscores, not starting with a digit",
+  "env.{} 已经用掉了，换一个名字": "env.{} is taken; pick another name",
+  "五段：分 时 日 月 周，按 UTC 算。如 */5 * * * * 每 5 分钟，0 1 * * * 每天 01:00（北京时间 09:00）": "Five fields: minute hour day month weekday, in UTC. */5 * * * * is every 5 minutes; 0 1 * * * is every day at 01:00 UTC",
+  "（还没有，先去 KV 页新建）": "(none yet: create one on the KV page)",
+  "（还没有，先去 D1 页新建）": "(none yet: create one on the D1 page)",
+  "（还没有，先去 Workflows 页新建）": "(none yet: create one on the Workflows page)",
+  "Hyperdrive 配置": "Hyperdrive configuration",
+  "（还没有，先去 Hyperdrive 页添加）": "(none yet: add one on the Hyperdrive page)",
+  "小写字母、数字和 _；第一次写入时自动建好": "Lowercase letters, digits and _; made by itself at the first write",
+  "只发到这个地址": "Only to this address",
+  "留空表示不固定收件人": "Empty: the recipient is not fixed",
+  "可以发到的地址（逗号分隔）": "Addresses it may send to (comma-separated)",
+  "留空不限；普通用户的 Worker 只能发给已验证的目标地址": "Empty: any. An ordinary user's Worker can only send to verified destination addresses",
+  "可以用的发件地址（逗号分隔）": "Addresses it may send from (comma-separated)",
+  "留空不限；要在本账户带 DKIM 的域名下": "Empty: any. They must be in a domain of this account with DKIM",
+  "填上数据集的名字": "Enter the dataset's name",
+  "先选好要绑定的对象": "Choose what to bind first",
+  "已保存，正在传到各节点": "Saved; on its way to every node",
+  "小写字母、数字、-、_，建好后不能改": "Lowercase letters, digits, - and _; cannot be changed later",
+  "绑定、变量、域名和定时触发，建好后在它自己的页面里设置": "Bindings, variables, domains and cron triggers are set on its own page once it exists",
+  "名称不能为空": "Enter a name",
+  "已经有叫 {} 的 Worker 了，去它的“代码”里改": "There is already a Worker called {}; change it under its \"Code\" tab",
+  "小写字母、数字、-、_；同名 Worker 的代码被替换，变量、绑定和定时触发保持不变": "Lowercase letters, digits, - and _; the code of a Worker of the same name is replaced, its variables, bindings and cron triggers stay",
+  "放弃还没保存的改动？": "Discard the changes not saved?",
+  "改过的代码会变回现在线上的版本。": "The code goes back to the version that is live now.",
+  "放弃": "Discard",
+  "编辑路由": "Edit route",
+  "如 example.com/api/*，* 代表任意文字": "Such as example.com/api/*; * stands for any text",
+  "按匹配模式里的主机名自动选": "Choose by the host name in the pattern",
+  "匹配模式不能为空": "Enter a pattern",
+  "这个主机名不在这里的任何域名下，请自己选一个域名": "This host name is in none of the domains here; choose a domain yourself",
+  "这条路由": "this route",
+  "编辑绑定 env.{}": "Edit binding env.{}",
+  "填 MY_KV，脚本里就是 env.MY_KV": "MY_KV becomes env.MY_KV in the script",
+  "移除绑定 env.{}？": "Remove the binding env.{}?",
+  "脚本里用到它的地方会出错，它指向的数据不受影响。": "The script fails where it uses it; the data it points at is not touched.",
+  "编辑 {}": "Edit {}",
+  "添加变量": "Add variable",
+  "脚本里用 env.名称 读取": "The script reads it as env.NAME",
+  "在这一页看得到": "Shown on this page",
+  "保存后这一页不再显示，也不发给用凭据启动的加速节点": "Not shown here once saved, and not sent to accelerate nodes started with a credential",
+  "留空则保持现在的值": "Leave empty to keep the present value",
+  "这个变量刚被删掉了，请重新填值": "This variable was just deleted; enter a value again",
+  "删除变量 {}？": "Delete the variable {}?",
+  "脚本下次运行就读不到它了。": "The script no longer finds it from its next run on.",
+  "用 JSON 编辑全部变量": "Edit all variables as JSON",
+  "密钥的值也会显示在这里；值都是文本": "Secret values show here too; every value is a text",
+  "编辑定时触发": "Edit cron trigger",
+  "添加定时触发": "Add cron trigger",
+  "Cron 表达式": "Cron expression",
+  "请填写 Cron 表达式": "Enter a cron expression",
+  "删除定时触发 {}？": "Delete the cron trigger {}?",
+  "到点不再运行，脚本不受影响。": "It no longer runs at that time; the script is not affected.",
+  "定时触发 · {}": "Cron triggers · {}",
+  "Cron 表达式（每行一条）": "Cron expressions (one per line)",
+  "已运行 {} ({})": "Ran {} ({})",
+  "修改限额": "Change the limits",
+  "两次运行之间保留运行环境": "Keep the runtime context between runs",
+  "保留时启动更快，模块顶层的变量也会留着": "When kept, a Worker starts faster and its top-level variables live on",
+  "普通用户限额的倍数": "Multiplier for ordinary users' limits",
+  "上面的用户 CPU 时间和各项数量都乘以它；管理员和片段的 CPU 时间不变": "Users' CPU time and all the counts and sizes above are multiplied by it; administrators' and snippets' CPU time is not",
+  "里面的键值会一起删除，删除后无法恢复。": "Its keys and values go too; they cannot be brought back.",
+  "换写入节点": "Change the write node",
+  "只能是完整节点": "Full nodes only",
+  "多少秒后过期（至少 60，留空永不过期）": "Expires after so many seconds (at least 60; empty: never)",
+  "Metadata（JSON，可选）": "Metadata (JSON, optional)",
+  "键不能为空": "Enter a key",
+  "多少秒后过期（至少 60，留空保持现在的）": "Expires after so many seconds (at least 60; empty: as it is now)",
+  "键“{}”": "the key \"{}\"",
+  "表和数据会一起删除，删除后无法恢复。": "Its tables and data go too; they cannot be brought back.",
+  "换主节点": "Change the primary node",
+  "现在的主节点已经坏了，直接接管": "The present primary is broken: take over without it",
+  "不勾选时由现在的主节点交接，不丢数据；勾选后，还没传出来的写入会丢": "When not ticked, the present primary hands over and nothing is lost; when ticked, writes it had not sent on are lost",
+  "没有找到": "Nothing found",
+  "没有键以 {} 开头。换个前缀，或者清空后回车看全部。": "No key starts with {}. Try another prefix, or clear it and press Enter to see all.",
+  "替换 {} 的代码": "Replace the code of {}",
   "Vary 里有没列出的头": "Vary names a header that is not listed",
   "给别的网站用的文件（Vary: Origin）在下面“按请求头各存一份”里填 origin；其他的填它们的名字，或者在缓存规则里按请求头区分": "For files other sites use (Vary: Origin), put origin in \"One copy per request header\" below; for others put their names there, or tell them apart by request header in a cache rule",
   "去掉 Set-Cookie 再缓存": "Take Set-Cookie off and cache",
@@ -6460,7 +7226,6 @@ const I18N_EN = {
   "要先登录 Access": "Needs an Access sign-in",
   "Access 后面的内容从不缓存": "What is behind Access is never cached",
   "Worker 的应答": "A Worker's answer",
-  "在脚本的编辑页打开“缓存它的公开应答”": "Turn on \"Cache its public answers\" on the script's edit page",
   "缓存规则不让存": "A cache rule forbids it",
   "有一条缓存规则写着强制不缓存": "A cache rule says never to cache",
   "开发模式开着": "Development mode is on",
@@ -6496,17 +7261,13 @@ const I18N_EN = {
   "请填写要预热的 URL": "Enter the URLs to prefetch",
   "各节点正在取，最多要半分钟…": "The nodes are fetching them, for half a minute at most…",
   "缓存它的公开应答": "Cache its public answers",
-  "脚本回了 Cache-Control: public, max-age=秒数 的应答，边缘存下来直接给后面的访客，这时脚本不运行（日志、计数也不会有）。带 Set-Cookie 的、带登录凭据的请求和 Access 后面的都不缓存": "The edge keeps the script's answers that have Cache-Control: public, max-age=seconds and gives them to later visitors; the script does not run then (nor write logs or counters). Answers with Set-Cookie, requests with credentials and anything behind Access are not cached",
   "改了脚本后继续用旧的缓存": "Go on with the old cache after the script changes",
-  "默认每次改代码、变量或绑定都从头存；打开后各版本共用一份，要更新就清除缓存": "By default every change of the code, variables or bindings starts afresh; when on, all versions share one cache, and you purge it to update",
   "发测试信": "Send a test message",
   "按机群自己发信的方式（管理员域名的 DKIM 签名，有发件节点时交给发件节点）发一封短信到你填的地址，看能不能收到、进不进垃圾箱。": "Sends a short message to the address you give, the way the fleet sends its own mail (signed by an administrators' zone, handed to a sending node when there is one), to see whether it arrives and whether it lands in spam.",
   "收件邮箱": "Recipient address",
   "没发出去：": "Not sent: ",
   "原因不明": "reason unknown",
   "已发出（发件人 {}，用了 {} 毫秒），去收件箱和垃圾箱看看": "Sent (from {}, in {} ms): look in the inbox and the spam folder",
-  "发信绑定 { BINDING: { destination_address, allowed_destination_addresses, allowed_sender_addresses } } (JSON)": "Send email bindings { BINDING: { destination_address, allowed_destination_addresses, allowed_sender_addresses } } (JSON)",
-  "脚本里 import { EmailMessage } from \"cloudflare:email\"，再 await env.BINDING.send(new EmailMessage(from, to, raw))；发件地址要在本账户带 DKIM 的域名下，普通用户的 Worker 只能发给已验证的目标地址。都留空 {} 表示不限": "In the script: import { EmailMessage } from \"cloudflare:email\", then await env.BINDING.send(new EmailMessage(from, to, raw)). The sender must be an address of a zone of this account with a DKIM key; a user's Worker sends only to verified destination addresses. Empty {} means no limit",
   "邮件 ·": "Email ·",
   "邮件": "Email",
   "要先在邮件转发的目标地址里验证过（管理员的地址）；从带 DKIM 的管理员域名发出": "It has to be a verified destination address (of the administrators); mail comes from an administrators' zone with a DKIM key",
@@ -6626,8 +7387,6 @@ const I18N_EN = {
   "安全事件": "Security events",
   "搜索规则、路径、IP、UA、Ray ID": "Search rule, path, IP, UA, Ray ID",
   "搜索原因、路径或 Ray ID": "Search reason, path or Ray ID",
-  "搜索 Key": "Search keys",
-  "搜索脚本": "Search scripts",
   "搜索用户": "Search users",
   "搜索地址或备注": "Search address or note",
   "非洲": "Africa",
@@ -7528,7 +8287,6 @@ const I18N_EN = {
   "取本站的": "fetches this site's",
   "，缩放、转换格式后返回，结果按原图内容和参数缓存。原图照常经过防火墙、规则和缓存；只能取本域名下的路径。参数有 width、height、fit（scale-down、contain、cover、crop、pad）、quality（只对 JPEG）、format（jpeg、png、webp），不认识的忽略。只处理 16 MiB、5000 万像素以内的 JPEG、PNG、WebP，输出每边最多 4096 像素；动图和其他类型原样返回。": ", resizes and converts it, and caches the result by the original and the options. The original goes through the firewall, rules and cache as usual; only paths of this domain can be used. Options are width, height, fit (scale-down, contain, cover, crop, pad), quality (JPEG only) and format (jpeg, png, webp); unknown ones are ignored. Only JPEG, PNG and WebP up to 16 MiB and 50 megapixels are processed, with at most 4096 pixels per side out; animations and other types come back as they are.",
   "把匹配的请求交给 Worker 脚本处理。脚本本身在账户主页的 Workers 里管理。": "Hand matching requests to Worker scripts. The scripts themselves are managed under Workers on the account home.",
-  "管理脚本": "Manage scripts",
   "优先级": "Priority",
   "添加这些记录": "Add these records",
   "邮件要正常收发，DNS 还缺这些记录：": "For mail to work, DNS still lacks these records:",
@@ -7843,7 +8601,6 @@ const I18N_EN = {
   "已终止": "Terminated",
   "终止": "Terminate",
   "重启": "Restart",
-  "实例 · {}": "Instances · {}",
   "新建实例": "New instance",
   "实例 ID": "Instance ID",
   "当前": "Current",
@@ -7851,12 +8608,7 @@ const I18N_EN = {
   "结束时间": "Ended",
   "步骤": "Steps",
   "还没有实例": "No instances yet",
-  "用“新建实例”、API，或在 Worker 里通过绑定（env.名称.create）启动一次运行。": "Start a run with \"New instance\", the API, or from a Worker through its binding (env.NAME.create).",
-  "· 下次唤醒 {}": "· next wake-up {}",
-  "· 你的角色看不到参数、结果和错误内容": "· your role cannot see the parameters, results or errors",
   "输出": "Output",
-  "已执行 {} 次{}{}": "Ran {} times{}{}",
-  "步骤 · {} {}": "Step · {} {}",
   "睡眠": "Sleep",
   "完成": "Done",
   "失败": "Failed",
@@ -7866,71 +8618,26 @@ const I18N_EN = {
   "重试于": "Retry at",
   "结果 / 错误": "Result / error",
   "还没有步骤": "No steps yet",
-  "多步骤的持久任务：每一步的结果存下来，失败按退避重试，step.sleep 到点自动唤醒；节点重启后从存下的步骤接着跑。": "Durable multi-step tasks: each step's result is stored, failures retry with backoff, step.sleep wakes up on time, and after a node restart the run goes on from the stored steps.",
   "新建工作流": "New workflow",
   "工作流": "Workflow",
-  "Worker 脚本": "Worker script",
   "类名": "Class name",
   "实例": "Instances",
   "还没有工作流": "No workflows yet",
-  "在 Worker 脚本里导出一个继承 WorkflowEntrypoint 的类，再在这里用名称、脚本和类名定义工作流；wrangler deploy 的 [[workflows]] 也会建在这里。只有管理员能定义、启动和控制工作流。": "Export a class extending WorkflowEntrypoint from a Worker script, then define the workflow here by name, script and class name; the [[workflows]] of wrangler deploy are created here too. Only administrators can define, start and control workflows.",
-  "Workers 脚本": "Workers scripts",
   "D1 数据库": "D1 databases",
-  "Cron 定时触发": "Cron Triggers",
   "这个节点没有开启 Analytics Engine：加速节点不保存数据点，Worker 写的点会被丢弃（计数）。": "Analytics Engine is not on on this node: accelerate nodes keep no data points, and points Workers write are dropped (and counted).",
-  "（还没有）": "(none yet)",
-  "节点 {} · 数据集 {} · 保留 {} 天 · 已用 {} / {} · 已写入 {} · 截断 {} · 丢弃 {} · 过期删除 {} · 超限删除 {}": "Node {} · dataset {} · kept {} days · used {} / {} · written {} · truncated {} · dropped {} · expired {} · deleted over limit {}",
-  "（超过上限，已截断）": "(over the limit, truncated)",
-  "查询成功，没有返回行。": "The query succeeded and returned no rows.",
-  "节点 {} · 返回 {} 行{}": "Node {} · {} rows{}",
-  "Worker 用 env.": "Workers write data points with env.",
   ".writeDataPoint({ blobs, doubles, indexes }) 写数据点，这里用 SQL 查询。数据按节点保存，查询只回答本节点的数据；SQL 是 SQLite 的只读子集，每个数据集是一张表。": ".writeDataPoint({ blobs, doubles, indexes }); query them here with SQL. Data is kept per node and a query answers with this node's data only; the SQL is a read-only subset of SQLite, with one table per dataset.",
-  "SQL 查询": "SQL query",
-  "执行查询": "Run query",
   "SQL（一条 SELECT 或 WITH … SELECT，或 SHOW TABLES；最多 5 秒、10000 行）": "SQL (one SELECT or WITH … SELECT, or SHOW TABLES; at most 5 seconds and 10000 rows)",
-  "KV 键值浏览器 · {}": "KV browser · {}",
-  "前缀过滤": "Prefix filter",
-  "写入 Key": "Write key",
-  "过期时间 (Epoch)": "Expiration (epoch)",
   "永不过期": "Never expires",
   "查看/编辑": "View / edit",
-  "当前命名空间暂无 Key": "No keys in this namespace yet",
-  "点击右上角“写入 Key”添加键值对。": "Use \"Write key\" at the top right to add a key-value pair.",
-  "全局低延迟边缘键值存储，支持 TTL 与 JSON Metadata，并自动在 Peer 节点间同步。": "A low-latency global key-value store at the edge, with TTLs and JSON metadata, synced between peer nodes automatically.",
   "新建命名空间": "New namespace",
   "KV 命名空间": "KV namespaces",
-  "浏览": "Browse",
   "重命名": "Rename",
   "还没有 KV 命名空间": "No KV namespaces yet",
-  "点击右上角“新建命名空间”创建一个。": "Use \"New namespace\" at the top right to create one.",
-  "语句执行成功，无返回行。": "The statement ran and returned no rows.",
-  "耗时：{} · 变更行：{} · 返回：{} 行": "Took {} · rows changed {} · returned {} rows",
-  "SQL 控制台 · {}": "SQL console · {}",
-  "执行 SQL": "Run SQL",
-  "SQL 语句（支持多条或单条查询）": "SQL statements (one or several)",
-  "D1 关系型数据库": "D1 relational databases",
-  "基于内置 SQLite 的边缘关系型数据库，支持 Worker 绑定 env.": "Relational databases at the edge on the built-in SQLite; Workers bind them as env.",
-  "与 Peer 同步。": ", synced between peers.",
   "新建数据库": "New database",
-  "控制台": "Console",
   "还没有 D1 数据库": "No D1 databases yet",
-  "点击右上角“新建数据库”创建一个。": "Use \"New database\" at the top right to create one.",
-  "5 段式 UTC Cron 定时触发器，调用 Worker 导出的 scheduled(controller, env, ctx)。": "Five-field UTC cron triggers that call the Worker's exported scheduled(controller, env, ctx).",
-  "新建脚本": "New script",
-  "定时触发器配置": "Cron trigger settings",
   "Cron 表达式 (UTC)": "Cron expression (UTC)",
-  "未配置": "Not set",
-  "配置 Cron": "Set up cron",
-  "立即触发": "Run now",
-  "还没有 Worker 脚本": "No Worker scripts yet",
-  "请先创建一个 Worker 脚本。": "Create a Worker script first.",
-  "Workers & 存储": "Workers & storage",
-  "在边缘节点运行的 JavaScript，支持 fetch / email / scheduled、KV、D1 与 WebCrypto。": "JavaScript running on the edge nodes, with fetch / email / scheduled, KV, D1 and WebCrypto.",
   "上传文件": "Upload file",
   "大小": "Size",
-  "触发 Cron": "Trigger cron",
-  "还没有脚本": "No scripts yet",
-  "写一个 fetch 处理函数，在边缘直接应答或改写请求；也可以上传 wrangler / esbuild 打包好的文件。": "Write a fetch handler to answer or rewrite requests right at the edge, or upload a file bundled by wrangler / esbuild.",
   "自定义域名": "Custom domains",
   "绑定域名": "Bind domain",
   "证书": "Certificate",
@@ -7942,7 +8649,6 @@ const I18N_EN = {
   "绑定时间": "Bound at",
   "解绑": "Unbind",
   "还没有自定义域名": "No custom domains yet",
-  "把整个主机名交给一个 Worker：自动添加一条代理的 DNS 记录（AAAA 100::），解绑时一起删除；没有证书覆盖这个名字时（完全托管的域名）自动申请一张，解绑时也一起删除；自定义域名优先于路由。只有管理员能绑定和解绑。": "Hand a whole host name to a Worker: a proxied DNS record (AAAA 100::) is added automatically and removed on unbinding; when no certificate covers the name (fully set-up domains), one is requested and also removed on unbinding; custom domains win over routes. Only administrators can bind and unbind.",
   "路径条件": "Path conditions",
   "查询参数": "Query parameters",
   "排除": "Exclude",
@@ -8437,23 +9143,13 @@ const I18N_EN = {
   "重命名 KV 命名空间": "Rename KV namespace",
   "新名称": "New name",
   "KV 命名空间“{}”": "KV namespace \"{}\"",
-  "写入 KV 键值": "Write a KV pair",
   "最大 512 字节": "At most 512 bytes",
-  "过期 TTL（秒，>= 60，留空永不过期）": "Expiration TTL (seconds, >= 60, empty never expires)",
-  "Metadata (JSON，可选)": "Metadata (JSON, optional)",
-  "Key 不能为空": "The key cannot be empty",
-  "编辑 KV · {}": "Edit KV · {}",
-  "更新 TTL（秒，>= 60，留空保持）": "New TTL (seconds, >= 60, empty keeps it)",
   "新建 D1 数据库": "New D1 database",
   "数据库名称": "Database name",
   "例如 auth_db": "E.g. auth_db",
   "D1 数据库“{}”": "D1 database \"{}\"",
   "请输入 SQL 语句": "Enter SQL statements",
   "控制台只显示 FORMAT JSON 的结果": "The console shows results in FORMAT JSON only",
-  "配置 Cron Triggers · {}": "Cron Triggers · {}",
-  "5 段式 UTC Cron 表达式（逗号或换行分隔）": "Five-field UTC cron expressions (separated by commas or line breaks)",
-  "例如：*/5 * * * *, 0 0 * * *": "E.g. */5 * * * *, 0 0 * * *",
-  "已触发 {} ({})": "Triggered {} ({})",
   "编辑反向代理规则": "Edit reverse proxy rule",
   "添加反向代理规则": "Add reverse proxy rule",
   "规则名称": "Rule name",
@@ -8879,23 +9575,8 @@ const I18N_EN = {
   "（纯净度库：{}）": "(reputation data: {})",
   "本节点没有开启 IP 纯净度库。": "This node has no IP reputation data turned on.",
   "本节点没有加载 ip2region 省份库：中国大陆多数地址查不到省份，按省份的规则多半不会命中。": "This node has no ip2region province database loaded: most mainland China addresses have no province, so province rules will mostly not match.",
-  "编辑脚本": "Edit script",
-  "小写字母、数字、-、_": "Lower-case letters, digits, -, _",
   "代码": "Code",
-  "环境变量 env (JSON)": "Environment variables env (JSON)",
   "其中是密钥的变量（逗号分隔）": "Variables among them that are secrets (comma-separated)",
-  "这些变量不发给用凭据启动的加速节点，用到它们的脚本在完整节点上运行。没改过时按名字预填（含 SECRET、PASSWORD、TOKEN、KEY 等）": "These variables are not sent to accelerate nodes started with credentials; scripts using them run on full nodes. Filled in from the names until changed (SECRET, PASSWORD, TOKEN, KEY and the like)",
-  "KV 绑定 { BINDING: namespace_id } (JSON)": "KV bindings { BINDING: namespace_id } (JSON)",
-  "D1 绑定 { DB: database_id } (JSON)": "D1 bindings { DB: database_id } (JSON)",
-  "Hyperdrive 绑定 { HYPERDRIVE: config_id } (JSON)": "Hyperdrive bindings { HYPERDRIVE: config_id } (JSON)",
-  "脚本里用 env.HYPERDRIVE.query(sql, params) 查询": "Scripts query with env.HYPERDRIVE.query(sql, params)",
-  "Analytics Engine 绑定 { BINDING: dataset } (JSON)": "Analytics Engine bindings { BINDING: dataset } (JSON)",
-  "数据集名用小写字母、数字和 _；脚本里用 env.BINDING.writeDataPoint({ blobs, doubles, indexes })": "Dataset names use lower-case letters, digits and _; scripts write with env.BINDING.writeDataPoint({ blobs, doubles, indexes })",
-  "Cron 表达式（逗号分隔）": "Cron expressions (comma-separated)",
-  "例如 */5 * * * *, 17 4 * * *": "E.g. */5 * * * *, 17 4 * * *",
-  "脚本名称不能为空": "The script name cannot be empty",
-  "上传脚本文件": "Upload script file",
-  "小写字母、数字、-、_；同名脚本的代码被替换，环境变量、绑定和 Cron 保持不变": "Lower-case letters, digits, -, _; a script of the same name gets the new code and keeps its variables, bindings and crons",
   "脚本格式": "Script format",
   "ES 模块（export default { fetch }）": "ES module (export default { fetch })",
   "主模块": "Main module",
@@ -8916,7 +9597,6 @@ const I18N_EN = {
   "编辑工作流": "Edit workflow",
   "小写字母、数字、-、_，最多 64 个字符": "Lower-case letters, digits, -, _, at most 64 characters",
   "脚本导出的类：export class MyFlow extends WorkflowEntrypoint { async run(event, step) { … } }": "The class the script exports: export class MyFlow extends WorkflowEntrypoint { async run(event, step) { … } }",
-  "删除工作流 {}？": "Delete workflow {}?",
   "它的所有实例和步骤记录会一起删除，还没跑完的实例不会再运行。删除后无法恢复。": "All its instances and step records are deleted too, and instances not finished never run again. This cannot be undone.",
   "新建实例 ·": "New instance ·",
   "实例 ID（可选）": "Instance ID (optional)",
@@ -9117,8 +9797,6 @@ const I18N_EN = {
   "每节点连接数": "Connections per node",
   "添加配置": "Add configuration",
   "还没有 Hyperdrive 配置": "No Hyperdrive configurations yet",
-  "添加一个 PostgreSQL 数据库，再在 Worker 的“Hyperdrive 绑定”里用它的 ID 绑定。": "Add a PostgreSQL database, then bind it by its ID under the Worker's \"Hyperdrive bindings\".",
-  "Worker 通过每个节点的连接池查询 PostgreSQL：在脚本里用 env.HYPERDRIVE.query(sql, params)（驱动不能通过这个绑定连接）。密码只写不读。源站必须是公网地址，除非节点开了 --hyperdrive-private-origins。": "Workers query PostgreSQL through each node's connection pool: call env.HYPERDRIVE.query(sql, params) in the script (a driver cannot connect through this binding). The password is write-only. The origin must be a public address unless the node runs with --hyperdrive-private-origins.",
   "编辑 Hyperdrive 配置": "Edit Hyperdrive configuration",
   "添加 Hyperdrive 配置": "Add Hyperdrive configuration",
   "主机": "Host",
@@ -9134,7 +9812,7 @@ const I18N_EN = {
   "默认 https://主机；变量 ISSUER 可以改。": "Defaults to https://host; the variable ISSUER changes it.",
   "面板地址，给面板单点登录的回调用；变量 PANEL_ORIGIN 可以改。": "Panel address, used for the panel's single sign-on callback; the variable PANEL_ORIGIN changes it.",
   "保留的存储": "Reserved storage",
-  "KV 命名空间和 D1 数据库都叫 “fucf-auth (built-in)”，在 Workers & 存储里能看到，服务存在时不能删。": "The KV namespace and the D1 database are both called \"fucf-auth (built-in)\"; they show under Workers & storage and cannot be deleted while the service exists.",
+  "KV 命名空间和 D1 数据库都叫 “fucf-auth (built-in)”，在 KV 和 D1 数据库页能看到，服务存在时不能删。": "The KV namespace and the D1 database are both called \"fucf-auth (built-in)\"; they show on the KV and D1 pages and cannot be deleted while the service exists.",
   "迁移自": "Migrated from",
   "回滚时主机会交还给这个 Worker。": "On rollback the host goes back to this Worker.",
   "没有变量。常用的有 LINUXDO_CLIENT_ID、GITHUB_CLIENT_ID、GOOGLE_CLIENT_ID、ISSUER。": "No variables. Common ones are LINUXDO_CLIENT_ID, GITHUB_CLIENT_ID, GOOGLE_CLIENT_ID and ISSUER.",
@@ -9377,13 +10055,7 @@ const I18N_EN = {
   "各节点的泄露密码表（每个节点启动时各自加载，不在节点之间同步）：{}": "The nodes' leaked password tables (each node loads its own when it starts; not synced between nodes): {}",
   "所有节点自启动以来为这个域名应答的 DNS 查询之和（各节点各自计数，重启清零；打开这个页面时才向各节点拉取，平时不同步）。": "The DNS queries all nodes answered for this domain since each started, added up (each node counts on its own, cleared on restart; the nodes are asked only when this page is opened, nothing is synced meanwhile).",
   "各节点：": "By node:",
-  "节点 {} · 没有开启 Analytics Engine：加速节点不保存数据点，Worker 写的点会被丢弃（已丢弃 {} 个）": "Node {} · Analytics Engine is not on: accelerate nodes keep no data points, and points Workers write are dropped ({} dropped)",
-  "没有节点开启 Analytics Engine：Worker 写的点会被丢弃（计数）。": "No node has Analytics Engine on: points Workers write are dropped (and counted).",
   "查询哪个节点的数据": "Whose data to query",
-  "所有节点（各答各的，不合计）": "All nodes (each answers for itself; nothing is added up)",
-  "节点 {} · 没有结果：{}": "Node {} · no result: {}",
-  ".writeDataPoint({ blobs, doubles, indexes }) 写数据点，这里用 SQL 查询。数据按节点保存、不在节点之间同步：每个节点只有它自己的 Worker 写的点，打开这个页面和执行查询时才向各节点拉取，各节点各答各的；SQL 是 SQLite 的只读子集，每个数据集是一张表。": ".writeDataPoint({ blobs, doubles, indexes }); here they are queried with SQL. The data is kept per node and not synced between nodes: each node has only the points its own Workers wrote, the nodes are asked only when this page is opened or a query runs, and each answers for itself; SQL is a read-only subset of SQLite's, and each dataset is a table.",
-  "SQL（一条 SELECT 或 WITH … SELECT，或 SHOW TABLES；每个节点最多 5 秒、10000 行）": "SQL (one SELECT or WITH … SELECT, or SHOW TABLES; at most 5 seconds and 10000 rows per node)",
   "省份库": "Province database",
   "IP 纯净度库": "IP reputation data",
   "泄露密码表": "Leaked password table",

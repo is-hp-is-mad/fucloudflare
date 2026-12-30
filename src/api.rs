@@ -5460,12 +5460,11 @@ async fn d1_query(State(st): St, axum::Extension(who): Who, Path(db_id): Path<St
         .map_err(bad)?;
     let d1 = d1_store(&st)?;
     own_database(&d1, &who, &db_id)?;
-    let mut res = tokio::task::spawn_blocking(move || d1.query(&db_id, &req.sql, params, false, false, None))
+    // (its `columns` say their order: a row is an object, whose keys are sorted)
+    let res = tokio::task::spawn_blocking(move || d1.query(&db_id, &req.sql, params, false, false, None))
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
-    // (the order of the columns, for a Worker)
-    res.as_object_mut().map(|r| r.remove("columns"));
     if !st.role.is_accelerate() {
         wake_push(&st);
     }
@@ -8504,6 +8503,11 @@ pub(crate) mod tests {
         let (sc, b) = call(&mut app, "POST", &format!("/client/v4/d1/database/{db_id}/raw"), br#"{"sql":"SELECT id, name FROM items"}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::OK);
         assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["result"], json!([["id", "name"], [1, "alpha"]]));
+        // rows as objects: the columns are named in the order the statement has them
+        let (sc, b) = call(&mut app, "POST", &format!("/client/v4/d1/database/{db_id}/query"), br#"{"sql":"SELECT name, id FROM items"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let r = &serde_json::from_slice::<Value>(&b).unwrap()["result"][0];
+        assert_eq!((&r["columns"], &r["results"]), (&json!(["name", "id"]), &json!([{ "id": 1, "name": "alpha" }])));
 
         // 3. Worker upload + bindings + scheduled trigger route
         let worker_js = br#"export default { async scheduled(ctrl, env, ctx) { await env.KV.put("ran", ctrl.cron); } }"#.to_vec();

@@ -3484,7 +3484,7 @@ GET    /d1/database
 POST   /d1/database                       {"name"}
 GET    /d1/database/{id}
 DELETE /d1/database/{id}                 409 for the built-in auth service's own database
-POST   /d1/database/{id}/query            {"sql", "params": [...]}: rows as objects
+POST   /d1/database/{id}/query            {"sql", "params": [...]}: rows as objects, "columns" in their order
 POST   /d1/database/{id}/raw              the same; rows as arrays
 GET    /d1/database/{id}/primary          {"node", "term"}: the database's primary (null: none yet)
 PUT    /d1/database/{id}/primary          {"node", "force": false}: move it to another node
