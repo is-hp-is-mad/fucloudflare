@@ -835,11 +835,13 @@ const I18N = (() => {
     for (const [zh, en] of Object.entries(I18N_EN)) {
       if (!zh.includes("{}")) { exact.set(zh, en); if (zh.length > 1) pieces.set(zh, en); continue; }
       const lits = zh.split("{}");
-      pats.push([new RegExp("^" + lits.map(reEsc).join("(.+?)") + "$"), en]);
+      pats.push([new RegExp("^" + lits.map(reEsc).join("(.+?)") + "$"), en, zh.replace(/\{\}/g, "").length]);
       // the pattern's words alone, for when a value brought elements in between
       const enLits = en.split(/\{\d*\}/);
       if (enLits.length === lits.length) lits.forEach((l, i) => { l = l.trim(); if (l.length > 1 && HAN.test(l)) parts.push([l, enLits[i].trim()]); });
     }
+    // the pattern with the most words of its own first: "AS{} 等 {} 个" before "{} 个"
+    pats.sort((a, b) => b[2] - a[2]);
     for (const [zh, en] of parts) if (!pieces.has(zh)) pieces.set(zh, en);
     pieceRe = new RegExp([...pieces.keys()].sort((a, b) => b.length - a.length).map(reEsc).join("|"), "g");
   }
@@ -6834,7 +6836,7 @@ async function accessAppsCard(count) {
     { label: "动作", fmt: colFmt("decision", f("decision")) },
     { label: "启用", fmt: colFmt("enabled", f("enabled")) },
     { label: "登录规则", l: 1, fmt: r => `${count("access:" + r.id)} 条` },
-    { label: "域名", fmt: r => `<a href="#/zone/${esc(r.zone_id)}/security">${esc(r.zone_name)}</a>` },
+    { label: "域名", fmt: r => `<a href="#/zone/${esc(r.zone_id)}/security/access">${esc(r.zone_name)}</a>` },
   ];
   return card(`Access 应用 <span class="cnt">${rows.length}</span>`, zones.length ? btn("accessAppEdit", "添加", {}, "pri sm") : "",
     axTable(cols, rows, r => `<a class="lk" href="${axHref("flow", "access:" + r.id)}">看流程</a>` + rowActs("accessAppEdit", "accessAppDel", { id: r.id }), "<b>还没有 Access 应用</b>应用按主机名和路径决定哪些地方要先登录、谁能进；它属于主机名所在的域名，在这里或那个域名的安全页里都能建。") +
