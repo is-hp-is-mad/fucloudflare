@@ -966,7 +966,16 @@ async function signIn(env, request, url, userId, amr, once, returnTo, via = "", 
       if (!once) cookies.push(clearCookie(name, url));
     }
   }
-  const sid = await createSession(env, request, userId, amr, once, via, code, qr);
+  // This browser's session here before, whose cookie goes now: nobody could
+  // sign out of it any more. The same account takes over what was opened with
+  // it, somebody else does not.
+  const before = once ? null : await loadSession(env, parseCookies(request)[COOKIE_SID]);
+  const same = !!before && before.sess.user_id === userId;
+  const sid = await createSession(env, request, userId, amr, once, via, code, qr, same ? famOf(before.sess) : "");
+  if (before && !same) {
+    signInOver(env, before.sess);
+    await Promise.all([env.AUTH_KV.delete("session:" + before.sid), env.AUTH_KV.delete(`sess_idx:${before.sess.user_id}:${before.sid}`)]);
+  }
   cookies.push(once
     ? makeCookie(await onceCookieName(once), sid, STATE_TTL, url)
     : makeCookie(COOKIE_SID, sid, SESSION_TTL, url));
@@ -985,8 +994,8 @@ async function endOnce(env, session, url, res) {
 // `via`: what the account page says of it: "qr" or "code:<name>" for a sign-in
 // by QR code. `code`: the fixed code it was opened with, { id, made } (see
 // codeEnded), so that it can be ended with that code. `qr`: which kind of QR
-// code it was, for the sign-in rules (see openedBy).
-async function createSession(env, request, userId, amr = ["pwd"], once = "", via = "", code = null, qr = "") {
+// code it was, for the sign-in rules (see openedBy). `fam`: see famOf.
+async function createSession(env, request, userId, amr = ["pwd"], once = "", via = "", code = null, qr = "", fam = "") {
   const sid = randomToken(24);
   const csrfToken = randomToken(24);
   const now = Math.floor(Date.now() / 1000);
@@ -1004,9 +1013,25 @@ async function createSession(env, request, userId, amr = ["pwd"], once = "", via
   if (once) sess.once = once;
   if (code) sess.code = code;
   if (qr) sess.qr = qr;
+  if (fam) sess.fam = fam;
   await env.AUTH_KV.put("session:" + sid, JSON.stringify(sess), { expirationTtl: ttl });
-  if (!once) await env.AUTH_KV.put(`sess_idx:${userId}:${sid}`, JSON.stringify(Object.assign({ sid, ua: sess.ua, ip: sess.ip, created_at: now }, via ? { via } : {}, code ? { code } : {})), { expirationTtl: ttl });
+  if (!once) await env.AUTH_KV.put(`sess_idx:${userId}:${sid}`, JSON.stringify(Object.assign({ sid, ua: sess.ua, ip: sess.ip, created_at: now }, via ? { via } : {}, code ? { code } : {}, fam ? { fam } : {})), { expirationTtl: ttl });
   return sid;
+}
+
+// What the sites behind Access know a session by: a part of its id that says
+// nothing of the rest, or what the session it took over from was known by.
+function famOf(sess) {
+  return String(sess.fam || (sess.sid ? "s" + String(sess.sid).slice(0, 14) : ""));
+}
+
+// A session ended before its time: every site behind Access that was opened
+// with it ends too. The node this runs on tells the fleet (it takes the header
+// off the answer, see ENDED_HEADER in src/edge/access/rules.rs). Not for a
+// sign-in for one request alone, which ends as soon as that is answered.
+function signInOver(env, sess, userId = "") {
+  const fam = famOf(sess);
+  if (env.ENDED_SIGN_INS && fam && !sess.once) env.ENDED_SIGN_INS.push([fam, String(sess.user_id || userId), Number(sess.expires_at) || nowSec() + SESSION_TTL]);
 }
 
 // What the account page says of how a session was opened (`via` above).
@@ -2558,8 +2583,9 @@ async function handleAdminApi(request, env, url) {
     // for the panel's Access pages: who there is and what each could sign in
     // and confirm with (names and kinds, never a secret)
     case "rules-people": {
-      const all = async (sql) => ((await db.prepare(sql).all().catch(() => null)) || {}).results || [];
-      const users = await all("SELECT id, email, username, name, role, password_hash IS NOT NULL AS pw, totp_enabled, created_at FROM users ORDER BY created_at LIMIT 2001");
+      const sure = async (sql) => (await db.prepare(sql).all()).results || [];
+      const all = (sql) => sure(sql).catch(() => []);
+      const users = await sure("SELECT id, email, username, name, role, password_hash IS NOT NULL AS pw, totp_enabled, created_at FROM users ORDER BY created_at LIMIT 2001");
       const by = {};
       const of = (uid) => (by[uid] = by[uid] || { emails: [], passkeys: 0, providers: [], qr_codes: 0, qr_auto: 0 });
       for (const r of await all("SELECT user_id, email FROM user_emails WHERE verified = 1 ORDER BY created_at, email")) of(r.user_id).emails.push(normEmail(r.email));
@@ -2935,16 +2961,26 @@ function stepsOf(sess) {
 // What goes with a code or a refresh token: enough to ask the rules again.
 function signOf(session, request) {
   const { ip, country } = whereFrom(request);
-  return { first: openedBy(session.sess), steps: stepsOf(session.sess), at: Number(session.sess.created_at) || 0, ip, country };
+  const s = session.sess;
+  // `sid`, `until`: for the sites behind Access, which end with it (one for this request alone ends nothing)
+  return { first: openedBy(s), steps: stepsOf(s), at: Number(s.created_at) || 0, ip, country, sid: famOf(s), until: s.once ? 0 : Number(s.expires_at) || 0 };
 }
 
 // What the rules are asked about. `sign`: see signOf (null: nothing is known).
 async function ruleFacts(env, rules, user, sign) {
   const s = sign || {};
+  let emails = [], more = false;
+  if (rulesName(rules, ["email:", "domain:"])) {
+    try {
+      const res = await env.AUTH_DB.prepare("SELECT email FROM user_emails WHERE user_id = ? AND verified = 1").bind(user.id).all();
+      emails = ((res && res.results) || []).map((r) => normEmail(r.email));
+    } catch (_) {
+      more = true; // (not read: whatever a rule asks of them is not known)
+    }
+  }
   return {
     uid: user.id, first: s.first || "", steps: s.steps || {}, at: Number(s.at) || 0, ip: s.ip || "", country: s.country || "",
-    role: user.role || "user", more: false,
-    emails: rulesName(rules, ["email:", "domain:"]) ? (await verifiedEmails(env, user.id)).map(normEmail) : [],
+    role: user.role || "user", more, emails,
   };
 }
 
@@ -3026,16 +3062,30 @@ async function strictGate(request, env, session, adding = false) {
   const named = [...new Set(rules.rules.flatMap((r) => r.apps))].filter((a) => a !== "*");
   const apps = [[RULES_AUTH], ["client:"]].concat(named.filter((a) => a !== RULES_AUTH).map((a) => (a.startsWith("access:") ? ["client:" + rules.access, a] : [a])));
   let first = null;
-  for (const refs of apps) {
-    const d = decideRules(rules, facts, refs, nowSec());
-    if (ruleOk(d)) continue;
+  const says = async (d, own) => {
+    if (ruleOk(d)) return null;
     const rule = rules.rules.find((r) => r.id === d.rule) || {};
-    // (kept out of an app however they sign in: nothing here gets around that)
-    if (rule.action === "block" && !(rule.methods || []).length) continue;
+    // (kept out of an app however they sign in and wherever they are: nothing
+    // here gets around that. These pages themselves are kept shut.)
+    if (!own && rule.action === "block" && !(rule.methods || []).length && !(rule.from || []).length) return null;
     const g = await ruleKind(env, session, d);
-    if (g.kind === "enroll" && adding) continue;
-    if (g.kind !== "mfa") return g;
-    first = first || g;
+    return g.kind === "enroll" && adding ? null : g;
+  };
+  for (const refs of apps) {
+    const own = refs[0] === RULES_AUTH;
+    const found = [await says(decideRules(rules, facts, refs, nowSec()), own)];
+    // what is asked for in other places holds here too: what is set up here
+    // would count there
+    for (const r of rules.rules) {
+      const anywhere = decideRules({ rules: [Object.assign({}, r, { from: [] })], groups: rules.groups }, facts, refs, nowSec());
+      if (anywhere.effect === "none") continue;
+      if (r.action === "require") found.push(await says(anywhere, own));
+      if (!(r.from || []).length) break;
+    }
+    for (const g of found.filter(Boolean)) {
+      if (g.kind !== "mfa") return g;
+      first = first || g;
+    }
   }
   return first;
 }
@@ -3066,12 +3116,12 @@ async function ownCallStopped(request, env, session, g, back) {
 // The claim `fucf` in the ID tokens of fucf's own apps: what the edge and the
 // panel ask the rules with at every request (`Sign` in rules.rs).
 async function signClaim(env, user, sign) {
-  if (!sign || !sign.first) return {};
+  if (!sign || (!sign.first && !sign.sid)) return {};
   const emails = (await verifiedEmails(env, user.id)).map(normEmail);
   const primary = normEmail(user.email);
   const rules = rulesOf(env);
   const kept = emails.length < 2 || (rules && rulesName(rules, ["email:", "domain:"])) ? emails.slice(0, RULES_EMAILS_KEPT) : emails.filter((e) => e === primary);
-  return { fucf: Object.assign({ first: sign.first, steps: sign.steps || {}, at: Number(sign.at) || 0, role: user.role || "user", emails: kept }, kept.length < emails.length ? { more: true } : {}) };
+  return { fucf: Object.assign({ first: sign.first, steps: sign.steps || {}, at: Number(sign.at) || 0, sid: sign.sid || "", until: Number(sign.until) || 0, role: user.role || "user", emails: kept }, kept.length < emails.length ? { more: true } : {}) };
 }
 
 // A line for the decision log of the node this runs on (it takes the header
@@ -5217,6 +5267,7 @@ async function handleLogout(request, env, url) {
     await env.AUTH_KV.delete("session:" + sid);
     await dropQrApprovals(env, sid);
     if (sess && sess.user_id) {
+      signInOver(env, sess);
       await env.AUTH_KV.delete(`sess_idx:${sess.user_id}:${sid}`);
     }
   }
@@ -5826,6 +5877,7 @@ async function sessionsOf(env, userId) {
 async function dropCodeSessions(env, sessions, userId, codeId, before) {
   const mine = sessions.filter((s) => s.code && s.code.id === codeId && !(Number(s.code.made) >= before));
   await Promise.all(mine.map(async (s) => {
+    signInOver(env, s, userId);
     try {
       await env.AUTH_KV.delete("session:" + s.sid);
       await env.AUTH_KV.delete(`sess_idx:${userId}:${s.sid}`);
@@ -6805,13 +6857,13 @@ const QR_CODES_SCRIPT = `
 
 export default {
   async fetch(request, env, _ctx) {
-    if (!rulesOf(env)) return route(request, env);
     // while there are sign-in rules, what they decide goes to the node's log
-    const notes = [];
-    const res = await route(request, Object.assign({}, env, { RULE_NOTES: notes }));
-    if (!notes.length) return res;
+    const notes = [], ended = [];
+    const res = await route(request, Object.assign({}, env, { ENDED_SIGN_INS: ended }, rulesOf(env) ? { RULE_NOTES: notes } : {}));
+    if (!notes.length && !ended.length) return res;
     const headers = new Headers(res.headers);
-    headers.set("x-fucf-access-note", encodeURIComponent(JSON.stringify(notes.slice(0, 4))));
+    if (notes.length) headers.set("x-fucf-access-note", encodeURIComponent(JSON.stringify(notes.slice(0, 4))));
+    if (ended.length) headers.set("x-fucf-access-ended", encodeURIComponent(JSON.stringify(ended.slice(0, 500))));
     return new Response(res.body, { status: res.status, headers });
   },
 };
@@ -7027,6 +7079,7 @@ async function route(request, env) {
     const targetSess = await env.AUTH_KV.get("session:" + targetSid, { type: "json" });
     if (!targetSess) return jsonResponse({ error: "session_not_found" }, 404);
     if (targetSess.user_id !== session.user.id) return jsonResponse({ error: "forbidden" }, 403);
+    signInOver(env, targetSess);
     await env.AUTH_KV.delete("session:" + targetSid);
     await dropQrApprovals(env, targetSid);
     await env.AUTH_KV.delete(`sess_idx:${session.user.id}:${targetSid}`);

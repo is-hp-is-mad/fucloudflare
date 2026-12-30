@@ -13,9 +13,9 @@ const [panel, token, zone, out] = args.filter(a => a !== "--strict");
 mkdirSync(out, { recursive: true });
 
 const ACCOUNT = ["overview", "zones", "fleet", "steering", "lists", "workers", "kv", "d1", "proxy", "alerts", "challenges",
-  "vulnpatch", "hyperdrive", "authsvc", "access", "tunnels", "account", "users", "system"];
+  "vulnpatch", "hyperdrive", "authsvc", "access", "access/apps", "access/rules", "access/people", "access/methods", "access/log", "access/settings", "tunnels", "account", "users", "system"];
 const ZONE = ["overview", "dns", "ssl", "security", "rules", "network", "caching", "workers", "email", "analytics", "logs", "manage"];
-const views = [...ACCOUNT.map(v => [v, `#/${v}`]), ...ZONE.map(t => [`zone-${t}`, `#/zone/${zone}/${t}`])];
+const views = [...ACCOUNT.map(v => [v.replaceAll("/", "-"), `#/${v}`]), ...ZONE.map(t => [`zone-${t}`, `#/zone/${zone}/${t}`])];
 // forms and boxes opened from a page: [name, page, button]
 const opens = [
   ["leaked-cred-form", `#/zone/${zone}/security`, 'button[data-act="leakedCredEdit"]'],
@@ -29,6 +29,11 @@ const opens = [
   ["dns-record-long-value", `#/zone/${zone}/dns`, 'button[data-act="recMore"]'],
   ["dns-record-long-edit-form", `#/zone/${zone}/dns`, 'tr:has(.clamp) button[data-act="recEdit"]'],
   ["proxy-rule-form", "#/proxy", 'button[data-act="proxyEdit"]'],
+  ["access-rule-form", "#/access/rules", '.ch button[data-act="axRuleEdit"]'],
+  ["access-rule-edit-form", "#/access/rules", 'tr button[data-act="axRuleEdit"]'],
+  ["access-list-form", "#/access/rules", '.ch button[data-act="axGroupEdit"]'],
+  ["access-setup-time-form", "#/access/people", 'button[data-act="axEnroll"]'],
+  ["access-sessions", "#/access/people", 'button[data-act="axSessions"]'],
   ["proxy-import-form", "#/proxy", 'button[data-act="proxyImport"]'],
 ];
 

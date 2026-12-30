@@ -3114,7 +3114,7 @@ fn auth_service_routes() -> Router<Arc<ApiState>> {
 async fn auth_service_call(st: &Arc<ApiState>, body: Value) -> Result<Value, ApiError> {
     use crate::workers::auth_service as svc;
     let snap = st.store.snapshot();
-    let found = st.store.with_data(|d| svc::current(d).and_then(|a| a.script().map(|s| (a.host.clone(), s))));
+    let found = st.store.with_data(|d| svc::current(d).and_then(|a| svc::builtin_script(d).map(|s| (a.host, s))));
     let Some((host, mut script)) = found else {
         return Err(ApiError(StatusCode::CONFLICT, 1000, "the built-in sign-in service is not on".into()));
     };
@@ -3445,7 +3445,7 @@ struct BuiltinAccessBody {
 }
 
 /// The OAuth client Access signs people in with at the built-in provider.
-const ACCESS_CLIENT_ID: &str = "fucf-access";
+use crate::workers::auth_service::ACCESS_CLIENT as ACCESS_CLIENT_ID;
 
 /// Point Access at the fleet's built-in OIDC provider
 /// (crate::workers::auth_service): register the client `fucf-access` there,

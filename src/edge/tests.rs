@@ -299,6 +299,7 @@ async fn setup() -> Env {
     Env { store, edge, zone, port, tls_port, origin_port, hits }
 }
 
+#[derive(Debug)]
 struct Reply {
     status: u16,
     head: String,

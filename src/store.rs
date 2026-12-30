@@ -322,6 +322,9 @@ pub struct Tombstones {
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub auth_services: BTreeMap<String, SyncMeta>,
+    /// (Left out while empty, like alert channels.)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub access_marks: BTreeMap<String, SyncMeta>,
     pub access_apps: BTreeMap<String, SyncMeta>,
     /// (Left out while empty, like alert channels.)
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -449,6 +452,10 @@ pub struct Data {
     /// as a whole; left out while there never were any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_rules: Option<crate::edge::access::rules::AccessRules>,
+    /// What an administrator said of single accounts there (signed out
+    /// everywhere, a time to set up a step); left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub access_marks: Vec<crate::edge::access::rules::Mark>,
     /// What users' accounts may have of the Workers platform, and the CPU
     /// limits of invocations (crate::workers::quota), newest wins as a
     /// whole; left out while unset (the defaults apply).
@@ -631,6 +638,8 @@ pub struct Snapshot {
     /// The issuer of the built-in auth service, while it is on: the only one
     /// whose word on how somebody signed in the rules take.
     pub auth_issuer: Option<String>,
+    /// Sessions of the auth service that ended before their time.
+    pub access_gone: Arc<std::collections::HashSet<String>>,
     /// Tunnels by id (crate::tunnel).
     pub tunnels: HashMap<String, crate::tunnel::Tunnel>,
     /// The vulnerability patches, compiled (crate::vulnpatch::matcher);
@@ -811,7 +820,8 @@ impl Snapshot {
             custom_hostnames,
             access_settings: crate::edge::access::keys::effective(data.access_settings.as_ref()),
             access_keys: Arc::new(crate::edge::access::keys::Keyring::build(data.access_keys.as_ref())),
-            access_rules: data.access_rules.as_ref().filter(|r| !r.idle()).map(|r| Arc::new(r.clone())),
+            access_rules: Some(crate::edge::access::rules::of(data)).filter(|r| !r.idle()).map(Arc::new),
+            access_gone: Arc::new(crate::edge::access::rules::gone(data)),
             auth_issuer: crate::workers::auth_service::current(data).filter(|s| s.enabled && !s.host.is_empty()).map(|s| s.issuer().trim().trim_end_matches('/').to_string()),
             tunnels: data.tunnels.iter().map(|t| (t.id.clone(), t.clone())).collect(),
             vuln_patches: crate::vulnpatch::matcher::compiled(
@@ -1296,6 +1306,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     if let Some(r) = &mut d.access_rules {
         bump(&mut r.sync);
     }
+    for m in &mut d.access_marks {
+        bump(&mut m.sync);
+    }
     if let Some(l) = &mut d.worker_limits {
         bump(&mut l.sync);
     }
@@ -1377,6 +1390,7 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
         workflows,
         workflow_instances,
         auth_services,
+        access_marks,
         access_apps,
         vuln_configs,
         vuln_rule_sets,
@@ -1430,6 +1444,7 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.workflows, durable_ttl_ms);
     prune(&mut d.tombstones.workflow_instances, durable_ttl_ms);
     prune(&mut d.tombstones.auth_services, durable_ttl_ms);
+    prune(&mut d.tombstones.access_marks, durable_ttl_ms);
     prune(&mut d.tombstones.vuln_configs, durable_ttl_ms);
     prune(&mut d.tombstones.vuln_rule_sets, durable_ttl_ms);
     prune(&mut d.tombstones.purges, ephemeral_ttl_ms);
@@ -1518,6 +1533,8 @@ struct ConfigDeltaPayload {
     access_keys: Option<crate::edge::access::keys::AccessKeys>,
     #[serde(skip_serializing_if = "Option::is_none")]
     access_rules: Option<crate::edge::access::rules::AccessRules>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    access_marks: Vec<crate::edge::access::rules::Mark>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worker_limits: Option<crate::workers::quota::WorkerLimits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1544,7 +1561,7 @@ struct ConfigDeltaPayload {
 /// whole truth for each of them: what is not in it was deleted, possibly so
 /// long ago that the sender no longer keeps the tombstone. Telemetry and the
 /// ACME lease are not among them: each is newest-wins by itself.
-const SNAPSHOT_COLLECTIONS: [&str; 37] = [
+const SNAPSHOT_COLLECTIONS: [&str; 38] = [
     "zones",
     "records",
     "firewall_rules",
@@ -1579,6 +1596,7 @@ const SNAPSHOT_COLLECTIONS: [&str; 37] = [
     "workflows",
     "workflow_instances",
     "auth_services",
+    "access_marks",
     "access_apps",
     "vuln_configs",
     "vuln_rule_sets",
@@ -1655,6 +1673,7 @@ fn reconcile_full_snapshot(d: &mut Data, p: &ConfigDeltaPayload) -> bool {
     keep!(workflows, |w| w.name.clone());
     keep!(workflow_instances, crate::workers::workflows::Instance::key);
     keep!(auth_services, |a| a.id.clone());
+    keep!(access_marks, |m| m.id.clone());
     keep!(access_apps, |x| x.meta.id.clone());
     keep!(vuln_configs, |c| c.id.clone());
     keep!(vuln_rule_sets, |v| v.id.clone());
@@ -2160,6 +2179,15 @@ impl Store {
         F: FnOnce(&mut crate::edge::access::rules::AccessRules) -> Result<(), StoreError> + Send + 'static,
     {
         self.mutate_async(move |d, clock, node| crate::edge::access::rules::change(d, clock, node, &by, update)).await
+    }
+
+    /// Sessions of the auth service are over (crate::edge::access::rules::sign_ins_over).
+    pub async fn sign_ins_over(&self, list: Vec<(String, String, u64)>) -> Result<(), StoreError> {
+        self.mutate_async(move |d, clock, node| {
+            crate::edge::access::rules::sign_ins_over(d, clock, node, list);
+            Ok(())
+        })
+        .await
     }
 
     /// The Access signing keys as stored, private keys included.
@@ -4790,6 +4818,7 @@ fn export_since_data_of(d: &Data, since_rev: u64, peer_epoch: Option<&str>, own:
         access_settings: d.access_settings.as_ref().filter(|x| fresh(&x.sync)).cloned(),
         access_keys: d.access_keys.as_ref().filter(|x| fresh(&x.sync)).cloned(),
         access_rules: d.access_rules.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        access_marks: d.access_marks.iter().filter(|x| fresh(&x.sync)).cloned().collect(),
         worker_limits: d.worker_limits.as_ref().filter(|x| fresh(&x.sync)).cloned(),
         fleet_security: d.fleet_security.as_ref().filter(|x| fresh(&x.sync)).cloned(),
         auto_update: d.auto_update.as_ref().filter(|x| fresh(&x.sync)).cloned(),
@@ -4833,6 +4862,7 @@ fn export_since_data_of(d: &Data, since_rev: u64, peer_epoch: Option<&str>, own:
             workflows: filter_tombs(&d.tombstones.workflows, since),
             workflow_instances: filter_tombs(&d.tombstones.workflow_instances, since),
             auth_services: filter_tombs(&d.tombstones.auth_services, since),
+            access_marks: filter_tombs(&d.tombstones.access_marks, since),
             access_apps: filter_tombs(&d.tombstones.access_apps, since),
             vuln_configs: filter_tombs(&d.tombstones.vuln_configs, since),
             vuln_rule_sets: filter_tombs(&d.tombstones.vuln_rule_sets, since),
@@ -5070,6 +5100,7 @@ fn merge_payload_data(
     changed |= merge_collection(&mut rev, clock, &mut d.workflows, &mut d.tombstones.workflows, payload.workflows, payload.tombstones.workflows, |w| w.name.clone(), |w| &w.sync, |w| &mut w.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.workflow_instances, &mut d.tombstones.workflow_instances, payload.workflow_instances, payload.tombstones.workflow_instances, crate::workers::workflows::Instance::key, |i| &i.sync, |i| &mut i.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.auth_services, &mut d.tombstones.auth_services, payload.auth_services, payload.tombstones.auth_services, |a| a.id.clone(), |a| &a.sync, |a| &mut a.sync);
+    changed |= merge_collection(&mut rev, clock, &mut d.access_marks, &mut d.tombstones.access_marks, payload.access_marks, payload.tombstones.access_marks, |a| a.id.clone(), |a| &a.sync, |a| &mut a.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.vuln_configs, &mut d.tombstones.vuln_configs, payload.vuln_configs, payload.tombstones.vuln_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.vuln_rule_sets, &mut d.tombstones.vuln_rule_sets, payload.vuln_rule_sets, payload.tombstones.vuln_rule_sets, |v| v.id.clone(), |v| &v.sync, |v| &mut v.sync);
 
@@ -5151,6 +5182,8 @@ fn merge_payload_data(
             changed = true;
         }
     }
+    // (the auth service came before them, above)
+    changed |= crate::workers::auth_service::settle(d);
     if let Some(mut k) = payload.access_keys {
         observe_meta(clock, &mut k.sync, now_ms);
         if d.access_keys.as_ref().is_none_or(|cur| k.sync.wins_over(&cur.sync)) {

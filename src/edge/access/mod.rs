@@ -268,7 +268,7 @@ fn both(en: &str) -> String {
         "This sign-in is for another site." => "这次登录属于另一个站点。",
         "This sign-in has expired." => "这次登录已过期。",
         "This sign-in names a page on another site." => "这次登录指向了另一个站点的页面。",
-        "This account was signed out everywhere: sign in again." => "这个账号的所有登录都已被结束，请重新登录。",
+        "This sign-in was ended: sign in again." => "这次登录已经结束，请重新登录。",
         "this address is covered by two Access applications" => "这个地址同时属于两个 Access 应用。",
         "nobody may open this address" => "任何人都不能打开这个地址。",
         "this address is not open" => "这个地址不对外开放。",
@@ -326,15 +326,21 @@ pub struct Held {
     facts: Facts,
     /// When the sign-in it stands on was made.
     at: u64,
+    /// When it was given out.
+    iat: u64,
     /// The application it is used for.
     app: String,
     name: String,
 }
 
+/// For how long a session of our own auth service counts that does not say
+/// which sign-in it stands on.
+const NAMELESS_SECS: u64 = 600;
+
 /// What the rules say of a session.
 enum Ruled {
     In,
-    /// Everything this account had open was ended.
+    /// The sign-in it stands on ended, or everything this account had open.
     Over,
     No(Decision),
 }
@@ -348,18 +354,38 @@ impl Held {
         };
         Held {
             at: if sign.at > 0 { sign.at } else { iat },
+            iat,
             facts: Facts { uid: id.sub.clone(), sign, ip: from.ip, country: from.country.to_string() },
             app: app.to_string(),
             name: if id.email.is_empty() { id.name.clone() } else { id.email.clone() },
         }
     }
 
+    /// Is the session of the auth service it stands on over? One of ours
+    /// that does not say which that is could not be ended: it was given out
+    /// by a build from before sessions had names, or with a sign-in that
+    /// went through one while the nodes are updated, and counts for a few
+    /// minutes only ([`NAMELESS_SECS`]; at once would send a browser that
+    /// goes on meeting such a node round in circles).
+    fn sign_in_over(&self, snap: &Snapshot, now: u64) -> bool {
+        let s = &self.facts.sign;
+        if s.sid.is_empty() {
+            let ours = snap.access_settings.as_ref().is_some_and(|a| snap.auth_issuer.as_deref() == Some(a.issuer.trim_end_matches('/')));
+            return ours && self.iat + NAMELESS_SECS < now;
+        }
+        snap.access_gone.contains(&s.sid) || (s.until > 0 && s.until <= now)
+    }
+
     fn ruled(&self, snap: &Snapshot, now: u64) -> Ruled {
+        if self.sign_in_over(snap, now) {
+            return Ruled::Over;
+        }
         let Some(rules) = &snap.access_rules else { return Ruled::In };
         if rules.over(&self.facts.uid, self.at) {
             return Ruled::Over;
         }
-        let client = format!("client:{}", snap.access_settings.as_ref().map(|s| s.client_id.as_str()).unwrap_or_default());
+        // (settings taken away meanwhile: the name fucf gives its own client, as in the script)
+        let client = format!("client:{}", snap.access_settings.as_ref().map(|s| s.client_id.as_str()).filter(|c| !c.is_empty()).unwrap_or(crate::workers::auth_service::ACCESS_CLIENT));
         let app = format!("access:{}", self.app);
         let d = rules::decide(rules, &self.facts, &[&client, &app], now);
         if d.ok() { Ruled::In } else { Ruled::No(d) }
@@ -877,7 +903,7 @@ async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap
     let held = Held::new(&id, sign.as_ref(), now, &app.meta.id, from);
     match held.ruled(&snap, now) {
         Ruled::In => {}
-        Ruled::Over => return clear_flow(refused("This account was signed out everywhere: sign in again.")),
+        Ruled::Over => return clear_flow(refused("This sign-in was ended: sign in again.")),
         Ruled::No(d) => {
             edge.access_log.lock().unwrap().add(held.note("refused", Some(&d), headers));
             return clear_flow(ruled_out(true, &d, Some(&format!("https://{}{}", state.host, state.ret)).filter(|_| d.worth_asking()).map(String::as_str)));
@@ -1134,7 +1160,7 @@ async fn authorized(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderM
     let held = Held::new(&grant.id, grant.sign.as_ref(), grant.iat, &app.meta.id, from);
     match held.ruled(&snap, now) {
         Ruled::In => {}
-        Ruled::Over => return refused("This account was signed out everywhere: sign in again."),
+        Ruled::Over => return refused("This sign-in was ended: sign in again."),
         Ruled::No(d) => {
             edge.access_log.lock().unwrap().add(held.note("refused", Some(&d), headers));
             return ruled_out(true, &d, Some(&grant.ret).filter(|_| d.worth_asking()).map(String::as_str));
@@ -1162,9 +1188,13 @@ async fn authorized(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderM
         let Some(first) = apps.iter().min_by_key(|(_, e)| **e).map(|(k, _)| k.clone()) else { break };
         apps.remove(&first);
     }
-    let secs = app.session_secs();
-    apps.insert(app.meta.id.clone(), now + secs);
-    let exp = apps.values().copied().max().unwrap_or(now + secs);
+    // (not beyond the session of the auth service it stands on)
+    let until = grant.sign.as_ref().map_or(0, |s| s.until);
+    let last = if until > 0 { until } else { u64::MAX };
+    let end = (now + app.session_secs()).min(last);
+    apps.insert(app.meta.id.clone(), end);
+    apps.values_mut().for_each(|e| *e = (*e).min(last));
+    let exp = apps.values().copied().max().unwrap_or(end);
     let session = Session {
         iss: format!("https://{}", settings.team_host),
         aud: apps.keys().cloned().collect(),
@@ -1197,7 +1227,10 @@ fn logout(edge: &Edge) -> Response<Body> {
         let sep = if end.contains('?') { '&' } else { '?' };
         Some(format!("{end}{sep}client_id={}", enc(&s.client_id)))
     });
+    // our own auth service: signing out there ends every site that was opened with it
+    let ours = snap.access_settings.as_ref().map(|s| s.issuer.trim_end_matches('/')).filter(|i| snap.auth_issuer.as_deref() == Some(i));
     let more = match provider {
+        None if ours.is_some() => format!("<p>Other sites stay signed in; signing out at the sign-in service ends them all. · 其他站点还登录着，在登录服务里退出会全部退出。</p><p><a href=\"{}/account\">Go to the sign-in service · 去登录服务</a></p>", esc(ours.unwrap_or_default())),
         Some(url) => format!("<p><a href=\"{}\">Also sign out at the identity provider · 同时退出身份提供方</a></p>", esc(&url)),
         None => String::new(),
     };

@@ -16,7 +16,8 @@ use super::*;
 use crate::edge::access::rules::{self, AccessRules, Decision, Effect, Facts, Group, Rule, Sign, ALLOW, AUTH_PAGES, BLOCK, REQUIRE};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The app the panel signs in with at the auth service.
+/// The app the panel signs in with at the auth service, unless its single
+/// sign-on is set up with another ([`panel_ref`]).
 pub(super) const PANEL_CLIENT: &str = "dashboard-fucloudflare";
 /// Saving was refused for what it would do; `confirm` saves it all the same.
 const NEEDS_CONFIRM: u32 = 1210;
@@ -146,6 +147,12 @@ fn way_in(rules: &AccessRules, p: &Person, first: &str, refs: &[&str], now: u64)
     (what, steps, d.rule)
 }
 
+/// The panel as the rules name it.
+fn panel_ref(st: &ApiState) -> String {
+    let c = st.accounts.oauth_config().client_id;
+    format!("client:{}", if c.trim().is_empty() { PANEL_CLIENT } else { c.trim() })
+}
+
 /// The names an app goes by: an Access application is one of Access's client.
 fn refs_of<'a>(app: &'a str, access: &'a str) -> Vec<&'a str> {
     if app.starts_with("access:") { vec![access, app] } else { vec![app] }
@@ -194,7 +201,12 @@ async fn check(st: &Arc<ApiState>, next: &AccessRules) -> Checked {
         out.problems.push(json!({ "code": "nodes_without_rules", "nodes": old }));
     }
     let people = match all_people(st).await {
-        Ok((p, _)) => p,
+        // (one that ran out of room, or without anybody to run it, is not the list to go by)
+        Ok((p, v)) if v["more"] != true && p.iter().any(|p| p.role == "admin") => p,
+        Ok((p, _)) => {
+            out.problems.push(json!({ "code": "people_unknown" }));
+            p
+        }
         Err(e) => {
             tracing::warn!("access rules: the sign-in service did not list its accounts: {}", e.2);
             out.problems.push(json!({ "code": "people_unknown" }));
@@ -205,7 +217,8 @@ async fn check(st: &Arc<ApiState>, next: &AccessRules) -> Checked {
     let access = access_ref(st);
     let now = crate::edge::access::unix_now();
     let mut apps: BTreeSet<String> = next.scopes().into_iter().filter(|a| a != "client:").collect();
-    apps.insert(format!("client:{PANEL_CLIENT}"));
+    let panel = panel_ref(st);
+    apps.insert(panel.clone());
     for app in &apps {
         let refs = refs_of(app, &access);
         let (mut admins, mut admins_in) = (0, 0);
@@ -215,7 +228,8 @@ async fn check(st: &Arc<ApiState>, next: &AccessRules) -> Checked {
             let mut touched = false;
             for m in p.methods() {
                 let (what, steps, rule) = way_in(next, p, &m, &refs, now);
-                open |= matches!(what, "ok" | "step");
+                // (confirming a code takes a session that meets every rule itself: no way in of its own)
+                open |= matches!(what, "ok" | "step") && !matches!(m.as_str(), "qr:phone" | "qr:code");
                 touched |= what != "ok";
                 ways.push(json!({ "method": m, "what": what, "steps": steps, "rule": rule }));
             }
@@ -232,7 +246,7 @@ async fn check(st: &Arc<ApiState>, next: &AccessRules) -> Checked {
             }
         }
         // the panel's rules can be taken back only by who gets into the panel, or these pages
-        if admins > 0 && admins_in == 0 && (app == AUTH_PAGES || *app == format!("client:{PANEL_CLIENT}")) {
+        if admins > 0 && admins_in == 0 && (app == AUTH_PAGES || *app == panel) {
             out.problems.push(json!({ "code": "no_admin", "app": app }));
         }
     }
@@ -240,7 +254,7 @@ async fn check(st: &Arc<ApiState>, next: &AccessRules) -> Checked {
 }
 
 fn view(st: &ApiState) -> Value {
-    let r = st.store.with_data(|d| d.access_rules.clone()).unwrap_or_default();
+    let r = st.store.with_data(rules::of);
     let svc = st.store.auth_service();
     let on = svc.as_ref().is_some_and(|s| s.enabled);
     let issuer = st.store.snapshot().auth_issuer.clone();
@@ -260,6 +274,7 @@ fn view(st: &ApiState) -> Value {
         // whose sign-ins the rules can tell apart
         "access_uses_it": access.as_ref().is_some_and(|s| same(&s.issuer)),
         "access_client": access_ref(st),
+        "panel_client": panel_ref(st),
         "panel_uses_it": sso.enabled && same(&sso.issuer_url),
         "nodes_without_rules": if r.active() { nodes_without(st) } else { Vec::new() },
     })
@@ -289,7 +304,7 @@ impl RulesBody {
     }
 
     fn over(&self, st: &ApiState) -> AccessRules {
-        AccessRules { rules: self.rules.clone(), groups: self.groups.clone(), ..st.store.with_data(|d| d.access_rules.clone()).unwrap_or_default() }
+        AccessRules { rules: self.rules.clone(), groups: self.groups.clone(), ..st.store.with_data(rules::of) }
     }
 }
 
@@ -364,7 +379,7 @@ struct TestBody {
 /// the app's own settings too. Nobody is signed in and nothing is saved.
 async fn test_rules(State(st): St, bytes: Bytes) -> ApiResult {
     let mut b: TestBody = body(&bytes)?;
-    let mut r = st.store.with_data(|d| d.access_rules.clone()).unwrap_or_default();
+    let mut r = st.store.with_data(rules::of);
     if let Some(list) = b.rules.take() {
         (r.rules, r.groups) = (list, b.groups.take().unwrap_or_default());
         rules::validate(&mut r.rules, &mut r.groups).map_err(bad)?;
@@ -427,7 +442,7 @@ async fn test_rules(State(st): St, bytes: Bytes) -> ApiResult {
 /// in and the steps it has, with what the rules keep of it.
 async fn people(State(st): St) -> ApiResult {
     let (list, mut v) = all_people(&st).await?;
-    let r = st.store.with_data(|d| d.access_rules.clone()).unwrap_or_default();
+    let r = st.store.with_data(rules::of);
     let now = crate::edge::access::unix_now();
     if let Some(items) = v["people"].as_array_mut() {
         for (o, p) in items.iter_mut().zip(&list) {
@@ -543,10 +558,10 @@ pub(crate) fn stops(st: &ApiState, who: &Principal, ip: &str) -> bool {
     let snap = st.store.snapshot();
     let Some(r) = &snap.access_rules else { return false };
     let Some(s) = who.session_id.as_deref().and_then(|id| st.accounts.signed_on(id)) else { return false };
-    let app = format!("client:{PANEL_CLIENT}");
+    let app = panel_ref(st);
     let now = crate::edge::access::unix_now();
     let (uid, sign) = match s.on {
-        Some(on) => (on.sub, on.sign.unwrap_or_default()),
+        Some(on) => (on.sub, on.sign.unwrap_or_else(|| Sign { more: true, ..Default::default() })),
         // one from a build that kept nothing of it: if the panel signs in here,
         // whatever a rule asks cannot be told
         None => {
@@ -665,7 +680,7 @@ mod tests {
             let script = snap.workers.get(crate::workers::auth_service::SCRIPT_NAME).expect("the service is on").clone();
             let body = if body.is_null() { Bytes::new() } else { Bytes::from(body.to_string()) };
             let resp = crate::workers::run(self.st.edge.clone(), snap, script, info, body).await.unwrap();
-            assert!(!resp.headers().contains_key(rules::NOTE_HEADER), "the log's lines are taken off");
+            assert!(!resp.headers().contains_key(rules::NOTE_HEADER) && !resp.headers().contains_key(rules::ENDED_HEADER), "the edge's own lines are taken off");
             for c in resp.headers().get_all("set-cookie") {
                 let (k, v) = c.to_str().unwrap().split(';').next().unwrap().split_once('=').unwrap();
                 self.jar.insert(k.into(), v.into());
@@ -842,5 +857,35 @@ mod tests {
             let (sc, _, _) = call_raw(&mut w.app, m, &format!("/client/v4/access/{p}"), vec![("authorization", &format!("Bearer {t}"))], vec![]).await;
             assert_eq!(sc, StatusCode::FORBIDDEN, "{m} {p}");
         }
+    }
+
+    /// Signing out there is known here before the browser hears that it is
+    /// signed out, whether or not there are rules.
+    #[tokio::test]
+    async fn the_real_service_tells_the_fleet_of_a_sign_out_and_of_a_session_revoked() {
+        let mut w = World::new("signout").await;
+        let uid = w.register("alice").await;
+        let gone = |w: &World| w.st.store.with_data(|d| d.access_marks.iter().map(|m| (m.id.clone(), m.who.clone())).collect::<Vec<_>>());
+        let sid = w.jar["fucf_auth_sid"].clone();
+        let name = |sid: &str| format!("s{}", &sid[..14]);
+        assert!(gone(&w).is_empty());
+        w.auth("GET", "/account", Value::Null).await;
+        let (sc, _, b) = w.auth("POST", "/logout", Value::Null).await;
+        assert!(sc < 400, "{sc} {b}");
+        assert_eq!(gone(&w), [(format!("gone:{}", name(&sid)), uid.clone())]);
+        assert!(w.st.store.snapshot().access_gone.contains(&name(&sid)) && w.st.store.snapshot().access_rules.is_none());
+
+        // one of two browsers revokes the other
+        let sign_in = json!({ "identifier": "alice", "password": "a long password here" });
+        w.jar.clear();
+        w.auth("POST", "/login/password", sign_in.clone()).await;
+        let first = w.jar["fucf_auth_sid"].clone();
+        w.jar.clear();
+        w.auth("POST", "/login/password", sign_in).await;
+        w.auth("GET", "/account", Value::Null).await;
+        let (sc, _, b) = w.auth("POST", "/account/session/revoke", json!({ "sid": first })).await;
+        assert_eq!(sc, 200, "{b}");
+        let snap = w.st.store.snapshot();
+        assert!(snap.access_gone.contains(&name(&first)) && !snap.access_gone.contains(&name(&w.jar["fucf_auth_sid"])));
     }
 }

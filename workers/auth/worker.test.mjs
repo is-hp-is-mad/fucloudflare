@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import worker, { QR_DRAW_SCRIPT, QR_READ_SCRIPT } from "./worker.js";
 import { readFile } from "node:fs/promises";
@@ -3040,7 +3041,9 @@ test("Revoking or renewing a code can end what was signed in with it, everywhere
   assert.deepEqual(await (await w.post(alice, "/account/qr/revoke", { id: three.id })).json(), { ok: true, ended: 0 });
   assert.ok(await whoIs(w, stays.cookies()));
 
-  assert.deepEqual(await (await w.post(alice, "/account/qr/revoke-all", { id: one.id })).json(), { ok: true, ended: 2 });
+  const gone = await w.post(alice, "/account/qr/revoke-all", { id: one.id });
+  assert.deepEqual(await gone.json(), { ok: true, ended: 2 });
+  assert.equal(JSON.parse(decodeURIComponent(gone.headers.get("x-fucf-access-ended"))).length, 2, "the sites behind Access that they opened end too");
   assert.equal((await slow.finish(slow.q.id)).http, 409);
   for (const dev of [a, b]) assert.equal(await whoIs(w, dev.cookies()), null);
   assert.ok((await (await once.call(req.at)).text()).includes('id="btn-qr"'), "the one for a single request is over too");
@@ -3371,7 +3374,7 @@ test("Sign-in rules: refused is refused everywhere, and the page says how to com
 
 test("Sign-in rules: a stolen password sets up no step and no other way in; with a passkey, or while an administrator allows it, one can", async () => {
   const w = await ruledWorld();
-  const alice = await w.reg("alice");
+  let alice = await w.reg("alice");
   const uid = await w.uid("alice");
   await w.env.AUTH_DB.prepare("INSERT INTO user_emails (user_id, email, verified, source, created_at) VALUES (?, 'work@corp.example', 1, 'admin', 1)").bind(uid).run();
   const rule = [{ apps: [PANEL], who: ["user:" + uid], methods: ["password"], steps: ["totp"] }];
@@ -3396,6 +3399,8 @@ test("Sign-in rules: a stolen password sets up no step and no other way in; with
   await viaLinuxdo(w, other, { id: 77, username: "ldother", name: "o", email: "o@linux.do" }).then((c) => assert.ok(c));
   const as = await viaLinuxdo(w, alice, { id: 77, username: "ldother", name: "o", email: "o@linux.do" });
   assert.equal((await w.sessionOf(as)).user_id, await w.uid("other"), "it signed in as whose it is, and linked nothing to alice");
+  assert.equal(await w.env.AUTH_KV.get("session:" + alice.split("=")[1]), null, "alice's session, whose cookie that took, is over");
+  alice = await w.login("alice");
 
   // an administrator opens the time for it
   w.set(rule, { enroll: { [uid]: Math.floor(Date.now() / 1000) + 600 } });
@@ -3543,4 +3548,96 @@ test("Sign-in rules: what fucf asks for its Access pages names kinds and never a
   const s = (await internal({ action: "person-sessions", user_id: p.id })).sessions;
   assert.equal(s.length, 1);
   assert.deepEqual([s[0].first, Object.keys(s[0]).includes("sid")], ["password", false]);
+});
+
+test("Sign-in rules: another place, or these pages shut, is no way to set a step up either", async () => {
+  const w = await ruledWorld();
+  const boss = await w.reg("boss"), alice = await w.reg("alice");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const at = async (country, cookie, path, data = {}) => {
+    const r = await worker.fetch(new Request(w.base + path, { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie, "x-csrf-token": await w.csrf(cookie), "cf-ipcountry": country, "cf-connecting-ip": "198.51.100.7" }, body: JSON.stringify(data) }), w.env, {});
+    return r.status;
+  };
+  const ways = [["/account/totp/setup", {}], ["/register/passkey/begin", {}], ["/account/qr/create", { name: "x", days: 1, uses: 1, auto: true }]];
+  const jp = { from: ["country:JP"], from_outside: true, action: "block" };
+  const code = { methods: ["password"], steps: ["totp"] };
+  // kept out from there by one rule, a step asked for by the next: from neither place
+  w.set([jp, code]);
+  for (const c of ["CN", "JP", ""]) for (const [path, data] of ways) assert.equal(await at(c, alice, path, data), 403, `${c} ${path}`);
+  // let in from there without it: what is set up there would count here
+  w.set([{ from: ["country:CN"], action: "allow" }, code]);
+  for (const c of ["CN", "JP"]) for (const [path, data] of ways) assert.equal(await at(c, alice, path, data), 403, `${c} ${path}`);
+  w.set([Object.assign({ from: ["country:JP"] }, code)]);
+  for (const c of ["CN", "JP"]) for (const [path, data] of ways) assert.equal(await at(c, alice, path, data), 403, `${c} ${path}`);
+  // a rule about a place alone does not stop who is where it lets them be
+  w.set([jp]);
+  assert.equal(await at("JP", alice, "/account/totp/setup"), 200);
+  assert.equal(await at("CN", alice, "/account/totp/setup"), 403);
+
+  // these pages shut: the administration with them; an app shut: not
+  for (const apps of [["auth"], ["*"]]) {
+    w.set([{ apps, action: "block" }]);
+    assert.equal((await w.call("/admin", { headers: { cookie: boss } })).status, 403);
+    assert.equal((await w.ask(boss, "/admin/api", { action: "registration", value: "open" })).http, 403);
+    assert.equal((await w.ask(boss, "/account/totp/setup")).http, 403);
+  }
+  w.set([{ apps: [PANEL], action: "block" }]);
+  assert.equal((await w.call("/admin", { headers: { cookie: boss } })).status, 200);
+  assert.equal((await w.ask(boss, "/account/totp/setup")).http, 200);
+});
+
+test("Sign-in rules: addresses that could not be read are not known, and accounts that could not be listed are an error", async () => {
+  const w = await ruledWorld();
+  const alice = await w.reg("alice");
+  w.set([{ apps: [PANEL], who: ["email:somebody@else.example"], action: "block" }]);
+  assert.ok(w.codeOf(await w.authorize(alice)));
+  const db = w.env.AUTH_DB, prepare = db.prepare.bind(db);
+  let broken = /FROM user_emails WHERE user_id = \? AND verified/;
+  db.prepare = (sql) => { if (broken.test(sql)) throw new Error("no answer"); return prepare(sql); };
+  assert.equal((await w.authorize(alice)).status, 403);
+  broken = /totp_enabled, created_at FROM users/;
+  const key = w.env.FUCF_INTERNAL_KEY = "k".repeat(64);
+  const r = await w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", "x-fucf-internal": key }, body: JSON.stringify({ action: "rules-people" }) }).catch(() => ({ status: 500 }));
+  assert.ok(r.status >= 500, "not an empty list");
+});
+
+test("Signing out here, and every other way a session ends early, is told for the sites behind Access; one for a single request is not", async () => {
+  const w = await ruledWorld();
+  const told = (res) => JSON.parse(decodeURIComponent(res.headers.get("x-fucf-access-ended") || "%5B%5D"));
+  const claimOf = async (res) => JSON.parse(Buffer.from((await w.trade(w.codeOf(res))).id_token.split(".")[1], "base64url").toString()).fucf;
+  const signIn = (name, cookie = "") => w.call("/login/password", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie }, body: JSON.stringify({ identifier: name, password: "a long password here" }) });
+  const known = (cookie) => "s" + cookie.split("=")[1].slice(0, 14);
+  const alice = await w.reg("alice"), uid = await w.uid("alice");
+  await w.reg("bob");
+  const c = await claimOf(await w.authorize(alice)), ends = (await w.sessionOf(alice)).expires_at;
+  assert.deepEqual([c.sid, c.until], [known(alice), ends]);
+  assert.ok(c.sid.length < alice.split("=")[1].length / 2, "nothing one could sign in with");
+
+  // signed in again in the same browser: known by the same name, so that signing out ends both
+  const again = await signIn("alice", alice), now = extractCookie(again, "fucf_auth_sid");
+  assert.deepEqual(told(again), []);
+  assert.notEqual(now, alice);
+  assert.equal((await claimOf(await w.authorize(now))).sid, c.sid);
+  const out = await w.call("/logout", { method: "POST", headers: { cookie: now, origin: w.base } });
+  assert.deepEqual(told(out).map((x) => x.slice(0, 2)), [[c.sid, uid]]);
+  assert.ok(told(out)[0][2] >= ends);
+  // one nobody knows says nothing (or anybody could fill the list)
+  assert.deepEqual(told(await w.call("/logout", { method: "POST", headers: { cookie: "fucf_auth_sid=made-up-by-somebody-else", origin: w.base } })), []);
+  // nor a sign-out refused
+  const one = await w.login("alice"), two = await w.login("alice");
+  assert.deepEqual(told(await w.call("/logout", { method: "POST", headers: { cookie: one, origin: w.base, "x-csrf-token": "wrong" } })), []);
+
+  // revoked from another browser's account page
+  assert.deepEqual(told((await w.ask(one, "/account/session/revoke", { sid: two.split("=")[1] })).res).map((x) => x.slice(0, 2)), [[known(two), uid]]);
+  // another account takes the browser over
+  assert.deepEqual(told(await signIn("bob", one)).map((x) => x.slice(0, 2)), [[known(one), uid]]);
+  // (a QR code revoked with its sessions: in the test of that)
+
+  // for one request alone: it ends as soon as that is answered, and ends nothing else
+  const at = /\/authorize\?pending=([A-Za-z0-9_-]{20,})/.exec(await (await w.authorize("")).text())[0];
+  const once = extractCookie(await onceLogin(w, "alice", at), "fucf_auth_once_" + createHash("sha256").update("once:" + at.split("=")[1]).digest("hex").slice(0, 16));
+  const res = await w.call(at, { headers: { cookie: once } });
+  assert.deepEqual(told(res), []);
+  const alone = await claimOf(res);
+  assert.equal(alone.until, 0, "a day, not the ten minutes of its session here");
 });

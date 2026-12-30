@@ -1431,6 +1431,12 @@ impl RuleNotes {
     }
 }
 
+/// The sessions the auth service says are over, off its header
+/// ([`crate::edge::access::rules::ENDED_HEADER`]).
+fn ended_sign_ins(v: &str) -> Vec<(String, String, u64)> {
+    serde_json::from_str(&percent_encoding::percent_decode_str(v).decode_utf8_lossy()).unwrap_or_default()
+}
+
 /// [`run`] for a Worker that another one reached with `fetch()`, `depth`
 /// Workers down the chain.
 pub async fn run_at(
@@ -1486,6 +1492,13 @@ pub async fn run_at(
         // what the sign-in rules decided is for the log of this node, not for the visitor
         if ours && n.eq_ignore_ascii_case(crate::edge::access::rules::NOTE_HEADER) {
             log.take_notes(v);
+            continue;
+        }
+        // told to the fleet before the visitor hears that they are signed out
+        if ours && n.eq_ignore_ascii_case(crate::edge::access::rules::ENDED_HEADER) {
+            if let Err(e) = log.0.store.sign_ins_over(ended_sign_ins(v)).await {
+                tracing::error!("access: sites opened with a sign-in that ended may stay open until they expire: {}", auth_service::store_message(e));
+            }
             continue;
         }
         // length and framing are recomputed for the body we actually send (an answer

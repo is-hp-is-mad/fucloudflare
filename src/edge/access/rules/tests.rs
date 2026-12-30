@@ -163,7 +163,7 @@ fn what_is_saved_is_checked_and_put_in_order() {
 
 #[test]
 fn a_change_moves_the_switch_of_the_auth_service_where_an_older_build_finds_it_off() {
-    use crate::workers::auth_service::{current, is_on, AuthService, ID};
+    use crate::workers::auth_service::{current, AuthService, ID};
     let clock = crate::sync::clock::HlcClock::new(0, 0);
     let mut d = Data::default();
     d.auth_services.push(AuthService { id: ID.into(), enabled: true, host: "auth.example.com".into(), kv_namespace_id: "k".into(), d1_database_id: "d".into(), ..Default::default() });
@@ -172,15 +172,15 @@ fn a_change_moves_the_switch_of_the_auth_service_where_an_older_build_finds_it_o
     change(&mut d, &clock, "n", "me", |r| { r.rules = vec![block(false)]; Ok(()) }).unwrap();
     assert!(d.auth_services[0].enabled && d.auth_services[0].sync == was, "a rule that is off changes nothing");
     let r = change(&mut d, &clock, "n", "me", |r| { r.rules = vec![block(true)]; Ok(()) }).unwrap();
-    assert_eq!((r.version, r.auth_on, r.modified_by.as_str()), (2, true, "me"));
+    assert_eq!((r.version, r.modified_by.as_str()), (2, "me"));
     assert!(!d.auth_services[0].enabled && d.auth_services[0].sync.wins_over(&was));
-    assert!(is_on(&d) && current(&d).unwrap().enabled);
+    assert!(current(&d).unwrap().enabled);
     let env = crate::workers::auth_service::builtin_script(&d).unwrap().vars;
     assert!(env[RULES_VAR].contains("user:u"));
     // ended sessions are kept without any rule, and the switch goes back with the last one
     change(&mut d, &clock, "n", "me", |r| { r.rules.clear(); r.ended.insert("u".into(), super::super::unix_now()); r.ended.insert("old".into(), 5); Ok(()) }).unwrap();
-    assert!(d.auth_services[0].enabled && !d.access_rules.as_ref().unwrap().auth_on);
-    assert_eq!(d.access_rules.as_ref().unwrap().ended.len(), 1, "one so old that nothing from before it can be open is dropped");
+    assert!(d.auth_services[0].enabled);
+    assert_eq!(of(&d).ended.len(), 1, "one so old that nothing from before it can be open is dropped");
     assert!(crate::workers::auth_service::builtin_script(&d).unwrap().vars.contains_key(RULES_VAR));
 }
 
@@ -193,11 +193,139 @@ fn the_log_keeps_the_newest_and_says_a_refusal_once() {
     log.add(no(1_000 + SAID_FOR_MS + 5_000));
     log.add(Note { at: 2_000_000, what: "in".into(), uid: "v".into(), ..Default::default() });
     log.add(Note { at: 2_000_001, what: "in".into(), uid: "v".into(), ..Default::default() });
-    assert_eq!(log.latest(None, 10).iter().map(|n| n.at).collect::<Vec<_>>(), [2_000_001, 2_000_000, 306_000, 1_000]);
+    log.add(Note { at: 2_070_000, what: "in".into(), uid: "v".into(), ..Default::default() });
+    assert_eq!(log.latest(None, 10).iter().map(|n| n.at).collect::<Vec<_>>(), [2_070_000, 2_000_000, 306_000, 1_000]);
     assert_eq!(log.latest(Some("u"), 10).len(), 2);
     assert!(log.take_unsaved().is_some() && log.take_unsaved().is_none());
     for i in 0..LOG_KEPT as u64 + 10 {
-        log.add(Note { at: 3_000_000 + i, what: "in".into(), ..Default::default() });
+        log.add(Note { at: 3_000_000 + i, what: "in".into(), uid: i.to_string(), ..Default::default() });
     }
     assert_eq!(log.lines.len(), LOG_KEPT);
+}
+
+/// Two nodes that save at the same time, in every order the two hear of each
+/// other: both keep both, and the switch is what was set last.
+#[tokio::test]
+async fn what_two_nodes_save_at_once_both_stay() {
+    use crate::store::Store;
+    use crate::workers::auth_service::{apply_update, Update};
+    let dir = std::env::temp_dir().join(format!("fucf-rules-two-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    fn block() -> Rule {
+        Rule { id: "r".into(), name: "r".into(), enabled: true, apps: vec!["*".into()], who: vec!["user:u".into()], action: BLOCK.into(), ..Default::default() }
+    }
+    let service = async |s: &Store, u: Update| {
+        s.auth_service_async(move |d, clock, node| apply_update(d, clock, node, u, Some(("k".into(), "d".into())), None)).await.unwrap();
+    };
+    let rules = async |s: &Store, on: bool| {
+        s.change_access_rules("me".into(), move |r| { r.rules = if on { vec![block()] } else { vec![] }; Ok(()) }).await.unwrap();
+    };
+    let meet = async |a: &Store, b: &Store| {
+        for (from, to) in [(a, b), (b, a), (a, b)] {
+            to.merge_delta_async(&from.export_since_async(0, None).await.unwrap()).await.unwrap();
+        }
+    };
+    // (what is stored for an older build, what is so, is a rule on)
+    let state = |s: &Store| s.with_data(|d| (d.auth_services[0].enabled, crate::workers::auth_service::current(d).unwrap().enabled, of(d).active()));
+    let now = super::super::unix_now();
+    let mut n = 0;
+    for a_first in [true, false] {
+        let open = |name: &str| Store::open(&dir.join(format!("{n}-{name}.json")), vec![]).unwrap();
+        let (a, b) = (open("a"), open("b"));
+        n += 1;
+        a.create_zone("example.com").unwrap();
+        service(&a, Update { enabled: Some(true), host: Some("auth.example.com".into()), ..Default::default() }).await;
+        meet(&a, &b).await;
+        assert_eq!((state(&a), state(&b)), ((true, true, false), (true, true, false)));
+        let vars = || Update { vars: Some([("X".to_string(), "1".to_string())].into()), ..Default::default() };
+
+        // the first rule here, any other setting of the service there
+        if a_first { rules(&a, true).await; service(&b, vars()).await } else { service(&b, vars()).await; rules(&a, true).await }
+        meet(&a, &b).await;
+        assert_eq!((state(&a), state(&b)), ((false, true, true), (false, true, true)));
+        assert_eq!(b.auth_service().unwrap().vars.len(), 1);
+
+        // a rule here; somebody signed out, and somebody given time, there
+        let more = async |s: &Store| {
+            s.change_access_rules("me".into(), move |r| { r.ended.insert("v".into(), now); r.enroll.insert("w".into(), now + 900); Ok(()) }).await.unwrap();
+        };
+        let second = async |s: &Store| {
+            s.change_access_rules("me".into(), |r| { r.rules.push(Rule { id: "s".into(), ..block() }); Ok(()) }).await.unwrap();
+        };
+        if a_first { second(&a).await; more(&b).await } else { more(&b).await; second(&a).await }
+        meet(&a, &b).await;
+        for s in [&a, &b] {
+            let r = s.with_data(of);
+            assert_eq!((r.rules.len(), r.ended.get("v"), r.enroll.get("w")), (2, Some(&now), Some(&(now + 900))));
+        }
+        // the time taken back there stays taken back
+        b.change_access_rules("me".into(), |r| { r.enroll.clear(); Ok(()) }).await.unwrap();
+        meet(&a, &b).await;
+        assert!(a.with_data(of).enroll.is_empty());
+
+        // the last rule goes here, a setting changes there: the service is on
+        if a_first { rules(&a, false).await; service(&b, Update::default()).await } else { service(&b, Update::default()).await; rules(&a, false).await }
+        meet(&a, &b).await;
+        assert_eq!((state(&a), state(&b)), ((true, true, false), (true, true, false)));
+
+        // a rule here, the service switched off there: off, also once the rule goes
+        if a_first { rules(&a, true).await; service(&b, Update { enabled: Some(false), ..Default::default() }).await } else { service(&b, Update { enabled: Some(false), ..Default::default() }).await; rules(&a, true).await }
+        meet(&a, &b).await;
+        assert_eq!((state(&a), state(&b)), ((false, false, true), (false, false, true)));
+        rules(&b, false).await;
+        meet(&a, &b).await;
+        assert_eq!((state(&a), state(&b)), ((false, false, false), (false, false, false)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ended_sessions_are_known_on_every_node_and_the_list_stays_short() {
+    use crate::store::Store;
+    let dir = std::env::temp_dir().join(format!("fucf-gone-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = |name: &str| Store::open(&dir.join(format!("{name}.json")), vec![]).unwrap();
+    let (a, b) = (open("a"), open("b"));
+    let meet = async || {
+        for (from, to) in [(&a, &b), (&b, &a), (&a, &b)] {
+            to.merge_delta_async(&from.export_since_async(0, None).await.unwrap()).await.unwrap();
+        }
+    };
+    let now = super::super::unix_now();
+    let one = |i: usize, uid: &str, until: u64| (format!("s{i}"), uid.to_string(), until);
+    // one here, one there, at the same time
+    a.sign_ins_over(vec![one(1, "u", now + 86_400)]).await.unwrap();
+    b.sign_ins_over(vec![one(2, "u", now + 86_400), ("no such \u{1F600} name".into(), "u".into(), now + 9)]).await.unwrap();
+    meet().await;
+    for s in [&a, &b] {
+        assert_eq!(s.snapshot().access_gone.len(), 2);
+        assert!(s.snapshot().access_rules.is_none(), "not a rule: old and new sessions stay readable to both builds");
+    }
+    // kept over a restart, and for as long as a cookie could last, not longer
+    drop(open("a"));
+    let kept = a.with_data(|d| d.access_marks[0].at);
+    assert_eq!(kept, now + 87_000);
+    a.sign_ins_over(vec![one(3, "u", u64::MAX)]).await.unwrap();
+    assert!(a.with_data(|d| d.access_marks.iter().all(|m| m.at <= super::super::unix_now() + MAX_STEP_AGE + 600)));
+
+    // one that says nothing any more goes with the next that is written, on every node
+    a.mutate_async(move |d, _, _| { d.access_marks[0].at = now - 1; Ok(()) }).await.unwrap();
+    a.sign_ins_over(vec![one(4, "v", now + 60)]).await.unwrap();
+    meet().await;
+    for s in [&a, &b] {
+        let ids = s.with_data(|d| { let mut v: Vec<String> = d.access_marks.iter().map(|m| m.id.clone()).collect(); v.sort(); v });
+        assert_eq!(ids, ["gone:s2", "gone:s3", "gone:s4"]);
+        assert!(s.with_data(|d| d.tombstones.access_marks.contains_key("gone:s1")));
+    }
+
+    // somebody who signs in and out all day: all of theirs is over, in one line
+    a.sign_ins_over((10..10 + 2 * GONE_KEPT).map(|i| one(i, "u", now + 86_400)).collect()).await.unwrap();
+    meet().await;
+    for s in [&a, &b] {
+        assert!(s.with_data(|d| d.access_marks.len()) <= GONE_KEPT + 2);
+        let r = s.with_data(of);
+        assert!(r.over("u", now - 5) && !r.over("v", now - 5));
+        assert!(s.snapshot().access_rules.is_some());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

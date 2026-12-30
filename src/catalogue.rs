@@ -284,10 +284,10 @@ routes! {
         POST "/access/settings/builtin" "Use the fleet's built-in auth service as the provider: register the client fucf-access there and save the settings";
         GET "/access/keys" "The public keys Access signs sessions with";
         POST "/access/keys/rotate" "A new signing key; the old one stays valid for a grace period";
-        GET "/access/rules" "The account's sign-in rules: what an account that signs in at the built-in auth service in a given way has to pass besides, app by app; with the apps and providers they can name";
-        PUT "/access/rules" "Replace the sign-in rules; refused with what it would do (409) when nobody who runs the fleet would get in, or a node runs a build without rules, until sent with confirm";
+        GET "/access/rules" "The sign-in rules: what an account that signs in in a given way has to pass besides, app by app";
+        PUT "/access/rules" "Replace the sign-in rules; one that would shut every administrator out is refused (409) until sent with confirm";
         POST "/access/rules/check" "What saving these sign-in rules would do, account by account (nothing saved)";
-        POST "/access/rules/test" "What happens when an account signs in to an app in a given way from a given place, and which rule decides (nothing saved)";
+        POST "/access/rules/test" "What happens when an account signs in to an app in a given way, and which rule decides (nothing saved)";
         GET "/access/people" "The accounts of the built-in auth service, with the ways to sign in and the steps each has";
         GET "/access/people/{id}/sessions" "Where an account is signed in at the built-in auth service, and how";
         POST "/access/people/{id}/end" "End everything an account has open: at the auth service, at Access and in the panel";
@@ -719,10 +719,19 @@ mod tests {
     /// not a `get(`/`post(`/... chain takes every method (`ANY`).
     fn routes_in_source() -> BTreeSet<(String, String)> {
         let src = include_str!("api.rs");
+        // (the routes of the sign-in rules are in a file of their own, merged in by its router)
+        assert!(src.contains(".merge(access_rules::routes())"));
+        let mut found = routes_in(include_str!("api/access_rules.rs"), false);
+        found.extend(routes_in(src, true));
+        found
+    }
+
+    fn routes_in(src: &str, cruds: bool) -> BTreeSet<(String, String)> {
         // the tests below the router are not routes
-        let src = &src[..src.find("#[cfg(test)]\nmod tests").or_else(|| src.find("#[cfg(test)]\npub(crate) mod tests")).expect("the tests module of src/api.rs")];
-        let crud_fn = src.find("fn crud<").expect("fn crud");
-        let crud_end = crud_fn + src[crud_fn..].find("\n}\n").expect("end of fn crud");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").or_else(|| src.find("#[cfg(test)]\npub(crate) mod tests")).expect("the tests module")];
+        let crud_fn = src.find("fn crud<").unwrap_or(0);
+        assert_eq!(crud_fn > 0, cruds, "fn crud");
+        let crud_end = if cruds { crud_fn + src[crud_fn..].find("\n}\n").expect("end of fn crud") } else { 0 };
         let mut found = BTreeSet::new();
         let mut at = 0;
         while let Some(off) = src[at..].find(".route(") {

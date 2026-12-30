@@ -843,7 +843,7 @@ async fn as_our_own(env: &Env, p: &Provider) {
     let vars = [("ISSUER".to_string(), p.issuer.clone())].into();
     env.store
         .auth_service_async(move |d, clock, node| {
-            let mut s = crate::workers::auth_service::AuthService { enabled: true, host: "auth.example.com".into(), vars, ..Default::default() };
+            let mut s = crate::workers::auth_service::AuthService { id: crate::workers::auth_service::ID.into(), enabled: true, host: "auth.example.com".into(), vars, ..Default::default() };
             s.sync = clock.stamp(node, false, 1);
             d.auth_services.push(s);
             Ok(())
@@ -874,10 +874,17 @@ fn rule(more: Value) -> Value {
 
 /// A sign-in the auth service says was made so; the session, or the page instead.
 async fn sign_in_so(env: &Env, p: &Provider, email: &str, first: &str, steps: &[&str], at: u64) -> Result<String, Reply> {
+    sign_in_with(env, p, email, first, steps, at, "", 0).await
+}
+
+/// ... with the session of the auth service `sid`, that ends at `until`.
+#[allow(clippy::too_many_arguments)]
+async fn sign_in_with(env: &Env, p: &Provider, email: &str, first: &str, steps: &[&str], at: u64, sid: &str, until: u64) -> Result<String, Reply> {
     let (authorize, flow) = start(env, "example.com", "/admin").await;
     let mut claims = p.claims(&query_of(&authorize, "nonce"), email);
     let steps: serde_json::Map<String, Value> = steps.iter().map(|s| (s.to_string(), json!(at))).collect();
-    claims["fucf"] = json!({ "first": first, "steps": steps, "at": at, "role": "user", "emails": [email] });
+    claims["sub"] = json!(format!("u-{}", email.split('@').next().unwrap()));
+    claims["fucf"] = json!({ "first": first, "steps": steps, "at": at, "role": "user", "emails": [email], "sid": sid, "until": until });
     let r = finish(env, p, &authorize, &flow, json!({ "access_token": "at", "id_token": p.id_token(&claims) })).await;
     let Some(to) = r.header("location").map(str::to_string) else { return Err(r) };
     let r = get(env, "example.com", &split_url(&to).1).await;
@@ -939,7 +946,7 @@ async fn a_new_rule_reaches_open_sessions_with_their_next_request() {
     // refused: this account, this place, this way
     for (r, want) in [
         (json!({ "action": "block", "who": ["email:alice@example.com"] }), 403),
-        (json!({ "action": "block", "who": ["user:sub-alice@example.com"] }), 403),
+        (json!({ "action": "block", "who": ["user:u-alice"] }), 403),
         (json!({ "action": "block", "who": ["email:bob@example.com"] }), 200),
         (json!({ "action": "block", "from": ["ip:127.0.0.0/8"] }), 403),
         (json!({ "action": "block", "from": ["ip:127.0.0.0/8"], "from_outside": true }), 200),
@@ -971,14 +978,14 @@ async fn a_new_rule_reaches_open_sessions_with_their_next_request() {
     env.store
         .change_access_rules("test".into(), move |r| {
             r.rules.clear();
-            r.ended.insert("sub-alice@example.com".into(), t + 1);
+            r.ended.insert("u-alice".into(), t + 1);
             Ok(())
         })
         .await
         .unwrap();
     assert_eq!(page(&strong, HTML).await.status, 302);
     assert_eq!(page(&strong, api).await.status, 401);
-    assert_eq!(sign_in_so(&env, &p, "alice@example.com", "password", &[], t).await.unwrap_err().status, 403, "the same old sign-in brought again");
+    assert_eq!(sign_in_so(&env, &p, "alice@example.com", "password", &[], t).await.unwrap_err().status, 400, "the same old sign-in brought again");
     let fresh = sign_in_so(&env, &p, "alice@example.com", "password", &[], t + 2).await.unwrap();
     assert_eq!(page(&fresh, api).await.status, 200);
 
@@ -1030,54 +1037,118 @@ async fn a_rule_holds_for_workers_fetches_websockets_and_accelerate_nodes() {
     assert!(!needed(&session));
 
     // a WebSocket through the gate
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = l.accept().await {
-            tokio::spawn(async move {
-                let mut b = [0u8; 4096];
-                let _ = s.read(&mut b).await;
-                let _ = s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: x\r\n\r\nhello").await;
-                while matches!(s.read(&mut b).await, Ok(n) if n > 0) {
-                    let _ = s.write_all(b"again").await;
-                }
-            });
-        }
-    });
+    use super::websocket::{echo, read_frame, ws_origin};
+    let (port, _) = ws_origin().await;
     env.store.save_item::<OriginRule>(&env.zone, None, json!({ "expression": "http.request.uri.path eq \"/admin/ws\"", "origin_port": port, "priority": 1 }), true).unwrap();
     let ws = async || {
         let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
         let head = format!("GET /admin/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nCookie: fucf_access={session}\r\n\r\n");
         s.write_all(head.as_bytes()).await.unwrap();
-        let mut got = Vec::new();
-        let mut b = [0u8; 4096];
-        while !String::from_utf8_lossy(&got).contains("hello") {
-            match tokio::time::timeout(Duration::from_secs(5), s.read(&mut b)).await {
-                Ok(Ok(n)) if n > 0 => got.extend_from_slice(&b[..n]),
-                _ => break,
-            }
+        let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+        while !head.ends_with(b"\r\n\r\n") && tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut byte)).await.expect("a head").is_ok() {
+            head.push(byte[0]);
         }
-        (s, String::from_utf8_lossy(&got).into_owned())
+        (s, String::from_utf8_lossy(&head).into_owned())
     };
     let (mut open, head) = ws().await;
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    echo(&mut open, &[b"in"]).await;
 
     // a rule it meets: all stays as it is
     rules_are(&env, asks("password", "totp")).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    open.write_all(b"x").await.unwrap();
-    let mut b = [0u8; 64];
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), open.read(&mut b)).await.unwrap().unwrap(), 5, "still open");
+    echo(&mut open, &[b"still", b"open"]).await;
     assert_eq!((fetch().await, needed(&session)), (200, false));
 
     // one it does not: the open connection breaks, the next is refused
     rules_are(&env, asks("password", "passkey")).await;
-    let end = tokio::time::timeout(Duration::from_secs(5), open.read(&mut b)).await.expect("cut");
-    assert!(matches!(end, Ok(0) | Err(_)), "{end:?}");
+    let end = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut open)).await.expect("cut");
+    assert!(end.is_none_or(|(op, _, _)| op == 0x8), "nothing but its end");
     assert!(ws().await.1.starts_with("HTTP/1.1 401"));
     assert_eq!((fetch().await, needed(&session)), (401, true));
     // refused for good: nothing a full node's sign-in could change
     rules_are(&env, rule(json!({ "action": "block" }))).await;
     assert!(ws().await.1.starts_with("HTTP/1.1 403"));
     assert_eq!((fetch().await, needed(&session)), (403, false));
+}
+
+/// The user's report of 2026-12-30: signed out at the auth service, the
+/// sites behind Access stayed open.
+#[tokio::test]
+async fn signing_out_at_our_own_auth_service_ends_what_was_opened_with_that_sign_in() {
+    let (env, p, _) = setup_access(admin_app()).await;
+    as_our_own(&env, &p).await;
+    let t = crate::edge::access::unix_now();
+    let here = sign_in_with(&env, &p, "alice@example.com", "password", &[], t, "s-here", t + 86_400).await.unwrap();
+    let there = sign_in_with(&env, &p, "alice@example.com", "password", &[], t, "s-there", t + 86_400).await.unwrap();
+    let get = async |s: &str, kind: &str| send(&env, "GET", "example.com", "/admin", &format!("Cookie: fucf_access={s}\r\n{kind}"), "").await;
+    let api = "Accept: application/json\r\n";
+    let over = async |sid: &str| env.store.sign_ins_over(vec![(sid.into(), "u-alice".into(), t + 86_400)]).await.unwrap();
+    let needed = |s: &str| {
+        let snap = env.store.snapshot();
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("cookie", format!("fucf_access={s}").parse().unwrap());
+        h.insert("accept", "text/html".parse().unwrap());
+        let from = crate::edge::access::From { ip: Some("127.0.0.1".parse().unwrap()), country: "" };
+        crate::edge::access::sign_in_needed(&snap, snap.edge_zone("example.com").unwrap(), "example.com", "/admin", &axum::http::Method::GET, &h, from)
+    };
+
+    use super::websocket::{echo, read_frame, ws_origin};
+    let (port, _) = ws_origin().await;
+    env.store.save_item::<OriginRule>(&env.zone, None, json!({ "expression": "http.request.uri.path eq \"/admin/ws\"", "origin_port": port, "priority": 1 }), true).unwrap();
+    let ws = async |session: &str| {
+        let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
+        let head = format!("GET /admin/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nCookie: fucf_access={session}\r\n\r\n");
+        s.write_all(head.as_bytes()).await.unwrap();
+        let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+        while !head.ends_with(b"\r\n\r\n") && s.read_exact(&mut byte).await.is_ok() {
+            head.push(byte[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
+        echo(&mut s, &[b"in"]).await;
+        s
+    };
+    let (mut mine, mut other) = (ws(&here).await, ws(&there).await);
+    assert_eq!((get(&here, HTML).await.status, needed(&here)), (200, false));
+
+    // signed out in this browser: here, on a page, a script's request, an open
+    // connection and at an accelerate node; no rule is needed for it
+    over("s-here").await;
+    assert!(env.store.snapshot().access_rules.is_none());
+    let end = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut mine)).await.expect("cut");
+    assert!(end.is_none_or(|(op, _, _)| op == 0x8));
+    let r = get(&here, HTML).await;
+    assert!(r.status == 302 && r.header("location").unwrap().contains("/cdn-cgi/access/login?"), "{}", r.head);
+    assert_eq!((get(&here, api).await.status, needed(&here)), (401, true));
+    // the other device stays as it is
+    echo(&mut other, &[b"still"]).await;
+    assert_eq!((get(&there, HTML).await.status, needed(&there)), (200, false));
+    // a code of that session still under way opens nothing any more
+    let late = sign_in_with(&env, &p, "alice@example.com", "password", &["totp"], t, "s-here", t + 86_400).await.unwrap_err();
+    assert!(late.header("location").is_none() && late.body.contains("重新登录"), "{} {}", late.head, late.body);
+    // a new sign-in is a new session
+    let again = sign_in_with(&env, &p, "alice@example.com", "password", &[], t, "s-again", t + 86_400).await.unwrap();
+    assert_eq!(get(&again, api).await.status, 200);
+
+    // it does not outlive the session it stands on
+    let short = sign_in_with(&env, &p, "alice@example.com", "password", &[], t, "s-short", t + 100).await.unwrap();
+    assert_eq!(claims_of(&short)["exp"], t + 100);
+    assert!(claims_of(&again)["exp"].as_u64().unwrap() <= t + 86_400);
+
+    // one of ours that names no session: from an older build, over after some minutes
+    let nameless = sign_in_so(&env, &p, "alice@example.com", "password", &[], t).await.unwrap();
+    assert_eq!(get(&nameless, api).await.status, 200, "one an older node just gave out, while the nodes are updated");
+    let mut old: crate::edge::access::Session = serde_json::from_value(claims_of(&nameless)).unwrap();
+    for (sign, iat, issuer, want) in [(true, t - 700, true, 401), (false, t - 700, true, 401), (false, t - 60, true, 200), (false, t - 700, false, 200)] {
+        if !sign {
+            old.fucf = None;
+        }
+        old.iat = iat;
+        if !issuer {
+            // another provider: it tells us of no sessions, so nothing changes for it
+            env.store.auth_service_async(|d, _, _| { d.auth_services[0].vars.clear(); Ok(()) }).await.unwrap();
+        }
+        let token = env.store.snapshot().access_keys.sign_jws(&serde_json::to_value(&old).unwrap()).unwrap();
+        assert_eq!(get(&token, api).await.status, want, "{sign} {iat} {issuer}");
+    }
 }

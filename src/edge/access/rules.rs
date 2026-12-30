@@ -27,7 +27,7 @@
 //! A build that does not know the rules would let everybody through. So they
 //! are not saved while a node runs one, and while rules are on, the auth
 //! service is stored as switched off, with the switch as it really is kept
-//! here ([`AccessRules::auth_on`]): a node put back to such a build serves no
+//! beside it (`on`, crate::workers::auth_service::settle): a node put back to such a build serves no
 //! sign-ins until somebody turns the service on there by hand.
 
 use super::app::parse_duration;
@@ -55,6 +55,14 @@ pub const AUTH_PAGES: &str = "auth";
 pub const RULES_VAR: &str = "FUCF_ACCESS_RULES";
 /// The header its answers tell the decision log in; the edge takes it off.
 pub const NOTE_HEADER: &str = "x-fucf-access-note";
+
+/// The header the auth service tells of sessions of its own in that ended
+/// before their time (`[[name, user id, when it would have ended], ...]`,
+/// percent-encoded JSON); the edge takes it off and ends what they opened.
+pub const ENDED_HEADER: &str = "x-fucf-access-ended";
+/// So many ended sessions of one account are told apart; one more, and all
+/// it had open up to then is over. Keeps the list short whatever somebody does.
+const GONE_KEPT: usize = 50;
 
 pub const ALLOW: &str = "allow";
 pub const REQUIRE: &str = "require";
@@ -138,20 +146,86 @@ pub struct AccessRules {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
     /// By user id: whatever was opened up to then (unix seconds) is over.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    /// (These two are replicated person by person, as [`Mark`]s, so that a
+    /// rule saved on one node and a person signed out on another both stay.)
+    #[serde(skip)]
     pub ended: BTreeMap<String, u64>,
     /// By user id: until then the account may set up a step a rule asks for
     /// and it does not have.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip)]
     pub enroll: BTreeMap<String, u64>,
-    /// Whether the auth service is on, while its own setting says it is not
-    /// (see the module notes).
-    #[serde(skip_serializing_if = "is_false")]
-    pub auth_on: bool,
     pub modified_on: String,
     pub modified_by: String,
     #[serde(skip_serializing_if = "SyncMeta::is_unset")]
     pub sync: SyncMeta,
+}
+
+/// What an administrator said of one account: `ended:<user id>`, everything
+/// it had open up to `at` is over, or `enroll:<user id>`, until `at` it may
+/// set up a step; or a session of the auth service that ended early,
+/// `gone:<its name>` (`who`: whose), and nothing it opened can last beyond
+/// `at` (unix seconds). Newest wins, each by itself; one that says nothing
+/// any more is deleted like any other thing of the configuration.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    pub id: String,
+    pub at: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub who: String,
+    #[serde(skip_serializing_if = "SyncMeta::is_unset")]
+    pub sync: SyncMeta,
+}
+
+impl Mark {
+    /// Does it still say something?
+    fn counts(&self, now: u64) -> bool {
+        if self.id.starts_with("ended:") { self.at + ENDED_KEPT_SECS > now } else { self.at > now }
+    }
+}
+
+/// Write a mark, or take it away (`None`), and with it those that say nothing any more.
+fn mark(d: &mut Data, clock: &crate::sync::clock::HlcClock, node: &str, id: String, to: Option<(u64, String)>) {
+    let now = super::unix_now();
+    let out: Vec<String> = d.access_marks.iter().filter(|m| !m.counts(now) || (to.is_none() && m.id == id)).map(|m| m.id.clone()).collect();
+    for id in out {
+        d.local_rev = d.local_rev.saturating_add(1);
+        let gone = clock.stamp(node, true, d.local_rev);
+        d.access_marks.retain(|m| m.id != id);
+        d.tombstones.access_marks.insert(id, gone);
+    }
+    let Some((at, who)) = to else { return };
+    d.local_rev = d.local_rev.saturating_add(1);
+    let m = Mark { id, at, who, sync: clock.stamp(node, false, d.local_rev) };
+    d.tombstones.access_marks.remove(&m.id);
+    match d.access_marks.iter_mut().find(|x| x.id == m.id) {
+        Some(x) => *x = m,
+        None => d.access_marks.push(m),
+    }
+}
+
+/// Sessions of the auth service ended before their time: whatever they
+/// opened on sites behind Access is over, on every node that hears of it.
+pub fn sign_ins_over(d: &mut Data, clock: &crate::sync::clock::HlcClock, node: &str, list: Vec<(String, String, u64)>) {
+    let now = super::unix_now();
+    for (sid, uid, until) in list {
+        if !id_ok(&sid) || !id_ok(&uid) || d.access_marks.iter().any(|m| m.id == format!("ended:{uid}") && m.at >= now) {
+            continue;
+        }
+        if d.access_marks.iter().filter(|m| m.who == uid && m.counts(now)).count() < GONE_KEPT {
+            // (a little longer than the cookies, for clocks that are apart)
+            mark(d, clock, node, format!("gone:{sid}"), Some((until.min(now + MAX_STEP_AGE) + 600, uid)));
+            continue;
+        }
+        mark(d, clock, node, format!("ended:{uid}"), Some((now, String::new())));
+        let theirs: Vec<String> = d.access_marks.iter().filter(|m| m.who == uid).map(|m| m.id.clone()).collect();
+        theirs.into_iter().for_each(|id| mark(d, clock, node, id, None));
+    }
+}
+
+/// The names of the sessions that ended early.
+pub fn gone(d: &Data) -> std::collections::HashSet<String> {
+    d.access_marks.iter().filter_map(|m| m.id.strip_prefix("gone:")).map(str::to_string).collect()
 }
 
 /// What is known of somebody who signed in at the auth service. The part a
@@ -175,6 +249,12 @@ pub struct Sign {
     /// The steps passed since, with when.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub steps: BTreeMap<String, u64>,
+    /// What the auth service knows the session by that it stands on, and
+    /// when that ends at the latest (0: no end of its own). See [`gone`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sid: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub until: u64,
     /// When it was opened; 0: not known.
     #[serde(skip_serializing_if = "is_zero")]
     pub at: u64,
@@ -445,11 +525,21 @@ impl AccessRules {
         .to_string()
     }
 
-    /// Drop what no longer says anything.
-    fn tidy(&mut self, now: u64) {
-        self.ended.retain(|_, at| *at + ENDED_KEPT_SECS > now);
-        self.enroll.retain(|_, until| *until > now);
+}
+
+/// The rules of a configuration, with what its marks say of people (without
+/// those that say nothing any more).
+pub fn of(d: &Data) -> AccessRules {
+    let now = super::unix_now();
+    let mut r = d.access_rules.clone().unwrap_or_default();
+    for m in d.access_marks.iter().filter(|m| m.counts(now)) {
+        match m.id.split_once(':') {
+            Some(("ended", uid)) => r.ended.insert(uid.to_string(), m.at),
+            Some(("enroll", uid)) => r.enroll.insert(uid.to_string(), m.at),
+            _ => None,
+        };
     }
+    r
 }
 
 // ------------------------------------------------------- what is saved ----
@@ -503,6 +593,8 @@ fn person(sel: &str, groups: Option<&[Group]>) -> Result<String, String> {
 fn place(sel: &str) -> Result<String, String> {
     match sel.trim().split_once(':').map(|(k, v)| (k, v.trim())) {
         Some(("country", cc)) if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_alphabetic()) => Ok(format!("country:{}", cc.to_ascii_uppercase())),
+        // (an IPv4 visitor is looked at as one: a network written as IPv6 would fit nobody)
+        Some(("ip", net)) if net.to_ascii_lowercase().starts_with("::ffff:") => invalid(format!("'{net}': write an IPv4 network as such, like 192.0.2.0/24")),
         Some(("ip", net)) => {
             let (ip, bits) = crate::items::parse_net(net).ok_or_else(|| format!("'{net}' is not an address or network"))?;
             let masked: IpAddr = match ip {
@@ -636,28 +728,30 @@ pub fn seconds(v: &Value) -> Option<u64> {
 
 // -------------------------------------------------- the configuration ----
 
-/// Change the rules in the configuration, in one write with what hangs on
-/// them: the stored switch of the auth service (see the module notes).
+/// Change the rules, or what is said of people, in the configuration, in one
+/// write with what hangs on them: the stored switch of the auth service (see
+/// the module notes). Only what `f` changed is written.
 pub fn change(d: &mut Data, clock: &crate::sync::clock::HlcClock, node: &str, by: &str, f: impl FnOnce(&mut AccessRules) -> Result<(), StoreError>) -> Result<AccessRules, StoreError> {
-    let mut rules = d.access_rules.clone().unwrap_or_default();
-    let auth_on = crate::workers::auth_service::is_on(d);
-    f(&mut rules)?;
-    rules.tidy(super::unix_now());
-    rules.version += 1;
-    rules.modified_on = crate::store::now();
-    rules.modified_by = by.to_string();
-    Ok(put(d, clock, node, rules, auth_on))
-}
-
-/// Write the rules and, with them, whether the auth service is on.
-pub fn put(d: &mut Data, clock: &crate::sync::clock::HlcClock, node: &str, mut rules: AccessRules, auth_on: bool) -> AccessRules {
-    let hidden = auth_on && rules.active();
-    rules.auth_on = hidden;
-    d.local_rev = d.local_rev.saturating_add(1);
-    rules.sync = clock.stamp(node, false, d.local_rev);
-    d.access_rules = Some(rules.clone());
-    crate::workers::auth_service::store_switch(d, clock, node, auth_on && !hidden);
-    rules
+    let had = of(d);
+    let mut next = had.clone();
+    f(&mut next)?;
+    for (kind, old, new) in [("ended", &had.ended, &next.ended), ("enroll", &had.enroll, &next.enroll)] {
+        for uid in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+            if old.get(uid) != new.get(uid) {
+                mark(d, clock, node, format!("{kind}:{uid}"), new.get(uid).map(|at| (*at, String::new())));
+            }
+        }
+    }
+    if (&next.rules, &next.groups) != (&had.rules, &had.groups) {
+        next.version = had.version + 1;
+        next.modified_on = crate::store::now();
+        next.modified_by = by.to_string();
+        d.local_rev = d.local_rev.saturating_add(1);
+        next.sync = clock.stamp(node, false, d.local_rev);
+        d.access_rules = Some(AccessRules { ended: BTreeMap::new(), enroll: BTreeMap::new(), ..next });
+        crate::workers::auth_service::switch(d, clock, node);
+    }
+    Ok(of(d))
 }
 
 // ------------------------------------------------------ the decision log ----
@@ -696,6 +790,8 @@ pub const LOG_KEPT: usize = 2000;
 pub const LOG_ANSWER: usize = 500;
 /// The same refusal of the same visitor is told once in this time.
 const SAID_FOR_MS: u64 = 5 * 60_000;
+/// And the same one let in.
+const LET_IN_FOR_MS: u64 = 60_000;
 
 /// What this node decided lately, newest last.
 #[derive(Default)]
@@ -709,11 +805,11 @@ impl Log {
         n.at = if n.at == 0 { crate::sync::clock::unix_ms() } else { n.at };
         n.ua = n.ua.chars().take(200).collect();
         n.name = n.name.chars().take(100).collect();
-        if n.what != "in" && n.what != "passed" {
-            let same = |o: &Note| (&o.what, &o.uid, &o.app, &o.rule, &o.why, &o.ip, &o.first) == (&n.what, &n.uid, &n.app, &n.rule, &n.why, &n.ip, &n.first);
-            if self.lines.iter().rev().take_while(|o| o.at + SAID_FOR_MS > n.at).any(same) {
-                return;
-            }
+        // (one browser going round and round does not push everybody else out)
+        let told = if n.what == "in" || n.what == "passed" { LET_IN_FOR_MS } else { SAID_FOR_MS };
+        let same = |o: &Note| (&o.what, &o.uid, &o.app, &o.rule, &o.why, &o.ip, &o.first, &o.steps) == (&n.what, &n.uid, &n.app, &n.rule, &n.why, &n.ip, &n.first, &n.steps);
+        if self.lines.iter().rev().take_while(|o| o.at + told > n.at).any(same) {
+            return;
         }
         if self.lines.len() >= LOG_KEPT {
             self.lines.pop_front();

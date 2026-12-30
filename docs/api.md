@@ -2906,12 +2906,12 @@ to "this account, with a password, to this app: an authenticator code first". Pa
 登录规则.
 
 ```
-GET    /access/rules             {"version", "active", "rules", "groups", "enroll", "apps", "providers", ...}
+GET    /access/rules             {"version", "active", "rules", "groups", "enroll", "ended", "nodes_without_rules", ...}
 PUT    /access/rules             {"version", "rules", "groups", "confirm"}: replaces the list
 POST   /access/rules/check       {"rules", "groups"}: who would be affected how; nothing is saved
 POST   /access/rules/test        {"user_id", "app", "method", "steps", "ip", "country", "rules"?, "groups"?}:
                                  {"effect", "rule", "missing", "lack", "rules", ...}; nothing is saved
-GET    /access/people            the auth service's accounts, with what each can show
+GET    /access/people            the auth service's accounts, with what each can show, and its providers
 GET    /access/people/{id}/sessions
 POST   /access/people/{id}/end      ends everything the account has open
 POST   /access/people/{id}/enroll   {"seconds": 3600} (or "1h"; 0 closes it; at most 7 days)
@@ -2951,9 +2951,11 @@ GET    /access/log               the latest decisions: ?fleet=1 of every node, ?
   in again settles the latter.
 - **A step the account does not have**: refused, and it cannot be set up on the way in with a
   password alone, so a stolen password opens nothing. It can be set up by an account that signed
-  in with a passkey or passed another step, or while an administrator's `enroll` lasts.
+  in with a passkey or passed another step, or while an administrator's `enroll` lasts. The same
+  goes for a passkey, a QR code or a linked account: every step a rule asks this account for, for
+  any app and in any place, is to be passed before one is added.
 - **Not locking yourself out**: `PUT` answers 409 (code 1210) with `result.problems` when no
-  administrator could sign in any more (`no_admin`), when the accounts could not be read
+  administrator could sign in any more (`no_admin`), when the accounts could not all be read
   (`people_unknown`) or when nodes run a build without rules (`nodes_without_rules`), and saves
   with `"confirm": true`. The way back in is under no rule: the panel's own e-mail and password
   sign-in, and the node's API token (`FUCF_API_TOKEN`) with
@@ -2963,10 +2965,14 @@ GET    /access/log               the latest decisions: ?fleet=1 of every node, ?
   holds at its next sign-in or refresh); an answer already on its way. `step_max_age` is asked when a
   WebSocket connects, not while it is open. With another identity provider in the Access settings
   only `who` by address, `from` and `apps` can be told.
+  A panel session opened by a build from before there were rules, through single sign-on *and* the
+  panel's own second step, counts as one of the panel's own until it ends; sign that account out
+  under Account to end it now.
 - **Rolling back**: a build without rules would let everybody through, so while a rule is on, the
   auth service is stored as switched off for such a build: a node put back to one serves no
   sign-ins at the auth service (and accepts no Access session made since) until it is updated or
-  somebody switches the service on there. Remove the rules first when a rollback is to keep
+  somebody switches the service on there. Panel sessions that are open already it does accept, as
+  it did before. Remove the rules first when a rollback is to keep
   sign-ins going.
 
 #### Applications (per zone)

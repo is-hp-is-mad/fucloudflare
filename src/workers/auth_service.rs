@@ -59,6 +59,9 @@ pub const ID: &str = "auth";
 /// database, as the KV and D1 lists show them.
 pub const STORAGE_TITLE: &str = "fucf-auth (built-in)";
 
+/// The client Access signs in with, as fucf itself registers it.
+pub const ACCESS_CLIENT: &str = "fucf-access";
+
 /// The binding names the provider reads its storage from.
 pub const KV_BINDING: &str = "AUTH_KV";
 pub const D1_BINDING: &str = "AUTH_DB";
@@ -90,6 +93,11 @@ pub struct AuthService {
     /// Always [`ID`].
     pub id: String,
     pub enabled: bool,
+    /// The switch as it was set. `enabled` is what is stored for a build
+    /// that knows no sign-in rules: "off" while there are any ([`settle`]).
+    /// `None`: last saved by such a build, whose `enabled` is the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
     /// Lower case, no trailing dot; in one of the fleet's zones.
     pub host: String,
     /// Plain-text variables, shown by the API.
@@ -174,21 +182,36 @@ pub const INTERNAL_VAR: &str = "FUCF_INTERNAL_KEY";
 /// sign-in rules are on, it is kept with them and the settings say "off"
 /// (crate::edge::access::rules).
 pub fn current(d: &Data) -> Option<AuthService> {
-    d.auth_services.iter().find(|a| a.id == ID).map(|a| AuthService { enabled: is_on(d), ..a.clone() })
+    d.auth_services.iter().find(|a| a.id == ID).map(|a| AuthService { enabled: a.on.unwrap_or(a.enabled), on: None, ..a.clone() })
 }
 
-/// Whether the service is on, whichever of the two places says so.
-pub fn is_on(d: &Data) -> bool {
-    d.auth_services.iter().any(|a| a.id == ID && (a.enabled || d.access_rules.as_ref().is_some_and(|r| r.auth_on && r.active())))
+/// Make the stored switch what it has to be with the rules there are: worked
+/// out from the two of them wherever they come together, so that it is the
+/// same on every node in whatever order they were saved. Whether it changed.
+pub fn settle(d: &mut Data) -> bool {
+    let ruled = d.access_rules.as_ref().is_some_and(|r| r.active());
+    let mut changed = false;
+    for a in d.auth_services.iter_mut().filter(|a| a.id == ID) {
+        // (an "off" from a build that knows no rules is taken as one)
+        let on = a.on.unwrap_or(a.enabled);
+        if a.on.is_none() && !(ruled && on) {
+            continue;
+        }
+        let stored = on && !ruled;
+        changed |= a.enabled != stored;
+        (a.on, a.enabled) = (Some(on), stored);
+    }
+    changed
 }
 
-/// Write what the settings themselves say of the switch.
-pub fn store_switch(d: &mut Data, clock: &HlcClock, node: &str, enabled: bool) {
-    if d.auth_services.iter().any(|a| a.id == ID && a.enabled != enabled) {
+/// [`settle`] after the rules changed here, and told to the other nodes:
+/// those with a build from before there were rules go by it.
+pub fn switch(d: &mut Data, clock: &HlcClock, node: &str) {
+    if settle(d) {
         d.local_rev = d.local_rev.saturating_add(1);
         let sync = clock.stamp(node, false, d.local_rev);
         for a in d.auth_services.iter_mut().filter(|a| a.id == ID) {
-            (a.enabled, a.sync) = (enabled, sync.clone());
+            a.sync = sync.clone();
         }
     }
 }
@@ -200,7 +223,8 @@ pub fn builtin_script(d: &Data) -> Option<WorkerScript> {
     if !d.deployment.as_ref().is_some_and(|dep| dep.sign_in_check_off) {
         script.vars.insert(CHECK_VAR.to_string(), "on".to_string());
     }
-    if let Some(rules) = d.access_rules.as_ref().filter(|r| !r.idle()) {
+    let rules = crate::edge::access::rules::of(d);
+    if !rules.idle() {
         script.vars.insert(RULES_VAR.to_string(), rules.for_the_script(d.access_settings.as_ref().map(|s| s.client_id.as_str()).unwrap_or_default()));
     }
     Some(script)
@@ -402,16 +426,12 @@ fn save(d: &mut Data, clock: &HlcClock, node: &str, mut s: AuthService) -> AuthS
     d.local_rev = d.local_rev.saturating_add(1);
     s.sync = clock.stamp(node, false, d.local_rev);
     d.tombstones.auth_services.remove(ID);
-    // (while sign-in rules are on, the switch is theirs to keep)
-    let ruled = d.access_rules.clone().filter(|r| r.active());
-    let stored = AuthService { enabled: s.enabled && ruled.is_none(), ..s.clone() };
+    let stored = AuthService { on: Some(s.enabled), ..s.clone() };
     match d.auth_services.iter_mut().find(|a| a.id == ID) {
         Some(slot) => *slot = stored,
         None => d.auth_services.push(stored),
     }
-    if let Some(rules) = ruled.filter(|r| r.auth_on != s.enabled) {
-        crate::edge::access::rules::put(d, clock, node, rules, s.enabled);
-    }
+    settle(d);
     s
 }
 
