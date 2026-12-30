@@ -445,6 +445,10 @@ pub struct Data {
     /// whole; left out while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_keys: Option<crate::edge::access::keys::AccessKeys>,
+    /// The account's sign-in rules (crate::edge::access::rules), newest wins
+    /// as a whole; left out while there never were any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_rules: Option<crate::edge::access::rules::AccessRules>,
     /// What users' accounts may have of the Workers platform, and the CPU
     /// limits of invocations (crate::workers::quota), newest wins as a
     /// whole; left out while unset (the defaults apply).
@@ -622,6 +626,11 @@ pub struct Snapshot {
     pub access_settings: Option<crate::edge::access::keys::Effective>,
     /// The Access signing keys, parsed.
     pub access_keys: Arc<crate::edge::access::keys::Keyring>,
+    /// The sign-in rules; `None` when nothing in them holds anybody back.
+    pub access_rules: Option<Arc<crate::edge::access::rules::AccessRules>>,
+    /// The issuer of the built-in auth service, while it is on: the only one
+    /// whose word on how somebody signed in the rules take.
+    pub auth_issuer: Option<String>,
     /// Tunnels by id (crate::tunnel).
     pub tunnels: HashMap<String, crate::tunnel::Tunnel>,
     /// The vulnerability patches, compiled (crate::vulnpatch::matcher);
@@ -802,6 +811,8 @@ impl Snapshot {
             custom_hostnames,
             access_settings: crate::edge::access::keys::effective(data.access_settings.as_ref()),
             access_keys: Arc::new(crate::edge::access::keys::Keyring::build(data.access_keys.as_ref())),
+            access_rules: data.access_rules.as_ref().filter(|r| !r.idle()).map(|r| Arc::new(r.clone())),
+            auth_issuer: crate::workers::auth_service::current(data).filter(|s| s.enabled && !s.host.is_empty()).map(|s| s.issuer().trim().trim_end_matches('/').to_string()),
             tunnels: data.tunnels.iter().map(|t| (t.id.clone(), t.clone())).collect(),
             vuln_patches: crate::vulnpatch::matcher::compiled(
                 data.vuln_configs.iter().find(|c| c.id == crate::vulnpatch::CONFIG_ID),
@@ -1282,6 +1293,9 @@ fn normalize_loaded_data(d: &mut Data, clock: &HlcClock) {
     if let Some(k) = &mut d.access_keys {
         bump(&mut k.sync);
     }
+    if let Some(r) = &mut d.access_rules {
+        bump(&mut r.sync);
+    }
     if let Some(l) = &mut d.worker_limits {
         bump(&mut l.sync);
     }
@@ -1502,6 +1516,8 @@ struct ConfigDeltaPayload {
     access_settings: Option<crate::edge::access::keys::AccessSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     access_keys: Option<crate::edge::access::keys::AccessKeys>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_rules: Option<crate::edge::access::rules::AccessRules>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worker_limits: Option<crate::workers::quota::WorkerLimits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2135,6 +2151,15 @@ impl Store {
             Ok(s)
         })
         .await
+    }
+
+    /// Change the sign-in rules (crate::edge::access::rules::change), in the
+    /// name of `by`.
+    pub async fn change_access_rules<F>(&self, by: String, update: F) -> Result<crate::edge::access::rules::AccessRules, StoreError>
+    where
+        F: FnOnce(&mut crate::edge::access::rules::AccessRules) -> Result<(), StoreError> + Send + 'static,
+    {
+        self.mutate_async(move |d, clock, node| crate::edge::access::rules::change(d, clock, node, &by, update)).await
     }
 
     /// The Access signing keys as stored, private keys included.
@@ -3424,7 +3449,7 @@ impl Store {
     /// The built-in OAuth provider's settings (crate::workers::auth_service), if
     /// it was ever set up.
     pub fn auth_service(&self) -> Option<crate::workers::auth_service::AuthService> {
-        self.data.lock().unwrap().auth_services.iter().find(|a| a.id == crate::workers::auth_service::ID).cloned()
+        crate::workers::auth_service::current(&self.data.lock().unwrap())
     }
 
     /// The account's settings of the vulnerability patches (the defaults
@@ -4764,6 +4789,7 @@ fn export_since_data_of(d: &Data, since_rev: u64, peer_epoch: Option<&str>, own:
         access_apps: d.access_apps.iter().filter(|x| fresh(&x.meta.sync)).cloned().collect(),
         access_settings: d.access_settings.as_ref().filter(|x| fresh(&x.sync)).cloned(),
         access_keys: d.access_keys.as_ref().filter(|x| fresh(&x.sync)).cloned(),
+        access_rules: d.access_rules.as_ref().filter(|x| fresh(&x.sync)).cloned(),
         worker_limits: d.worker_limits.as_ref().filter(|x| fresh(&x.sync)).cloned(),
         fleet_security: d.fleet_security.as_ref().filter(|x| fresh(&x.sync)).cloned(),
         auto_update: d.auto_update.as_ref().filter(|x| fresh(&x.sync)).cloned(),
@@ -5113,6 +5139,15 @@ fn merge_payload_data(
             rev = rev.saturating_add(1);
             s.sync.local_rev = rev;
             d.access_settings = Some(s);
+            changed = true;
+        }
+    }
+    if let Some(mut r) = payload.access_rules {
+        observe_meta(clock, &mut r.sync, now_ms);
+        if d.access_rules.as_ref().is_none_or(|cur| r.sync.wins_over(&cur.sync)) {
+            rev = rev.saturating_add(1);
+            r.sync.local_rev = rev;
+            d.access_rules = Some(r);
             changed = true;
         }
     }

@@ -25,6 +25,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) mod access_rules;
+
 pub struct ApiState {
     pub store: Arc<Store>,
     pub token: String,
@@ -336,6 +338,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .merge(hyperdrive_routes())
         .merge(auth_service_routes())
         .merge(access_routes())
+        .merge(access_rules::routes())
         .merge(tunnel_routes())
         .merge(analytics_engine_routes())
         .merge(vuln_patch_routes())
@@ -966,6 +969,13 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         return crate::mcp_auth::unauthorized(req.headers(), st.panel_host.as_deref());
     }
     let who = match who {
+        // one that came through single sign-on is under the sign-in rules at every
+        // request; how it is told is as for a session that ended, with why
+        Ok(Some(who)) if who.via == Via::Session && path != "/account/logout" && access_rules::stops(&st, &who, &from.ip) => {
+            let mut resp = ApiError(StatusCode::UNAUTHORIZED, 10000, "Authentication error".into()).into_response();
+            resp.headers_mut().insert("fucf-session", HeaderValue::from_static("rule"));
+            return resp;
+        }
         Ok(Some(who)) => who,
         Ok(None) => {
             let mut resp = ApiError(StatusCode::UNAUTHORIZED, 10000, "Authentication error".into()).into_response();
@@ -1379,8 +1389,13 @@ async fn oauth_callback(
     let Some(email) = email else {
         return oauth_error_redirect("userinfo_missing_email", true);
     };
+    // our own auth service says how they signed in, for the rules (crate::edge::access::rules)
+    let ours = st.store.snapshot().auth_issuer.as_deref() == Some(cfg.issuer_url.trim().trim_end_matches('/'));
+    let on = tok_json["id_token"].as_str().filter(|_| ours).and_then(|t| crate::oauth::id_token_claims(t, &nonce)).and_then(|c| {
+        Some(crate::auth::SignOn { sub: c["sub"].as_str().filter(|s| !s.is_empty())?.to_string(), sign: serde_json::from_value(c["fucf"].clone()).ok() })
+    });
 
-    let handoff = match accounts_blocking(&st, move |accounts| Ok(accounts.oauth_handoff(&email, &from)?)).await {
+    let handoff = match accounts_blocking(&st, move |accounts| Ok(accounts.oauth_handoff(&email, on, &from)?)).await {
         Ok(code) => code,
         Err(e) => {
             let why = match e.1 {
@@ -5865,6 +5880,7 @@ async fn local_view(st: &Arc<ApiState>, kind: crate::fleetview::Kind, q: &HashMa
             v
         }
         Kind::Launch => launch_view(st),
+        Kind::AccessLog => access_rules::own_log(st, q),
         Kind::CacheAnalysis => crate::edge::cacheanalysis::view(&st.edge.reqlog, &zone()?),
         Kind::Scraping => {
             let zone = st.store.get_zone(&zone()?)?;

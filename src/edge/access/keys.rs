@@ -426,7 +426,11 @@ pub struct Session {
     pub aud: Vec<String>,
     #[serde(flatten)]
     pub identity: Identity,
-    /// The application the latest sign-in was for.
+    /// The application the latest sign-in was for. Left out while there are
+    /// sign-in rules (super::rules): a build that does not know them cannot
+    /// read a session without it, and so lets nobody past them, while
+    /// whoever checks the token themselves goes by `aud`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub app: String,
     /// The end of each application's session (Unix seconds), by app id.
     #[serde(default)]
@@ -438,6 +442,10 @@ pub struct Session {
     pub exp: u64,
     #[serde(default)]
     pub typ: String,
+    /// What the auth service said of the sign-in, for the rules
+    /// (super::rules); a session from before there were any has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fucf: Option<super::rules::Sign>,
 }
 
 /// The `typ` of an app's session token (other things this key signs carry another).

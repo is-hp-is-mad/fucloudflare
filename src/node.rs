@@ -50,6 +50,8 @@ impl NodeInfo {
         json!({
             "build": env!("CARGO_PKG_VERSION"),
             "exe": self.updater.own(),
+            // this build holds sign-ins to the rules (crate::edge::access::rules)
+            "access_rules": 1,
             "started_at": self.started_at,
             "uptime_seconds": self.started.elapsed().as_secs(),
             "pid": std::process::id(),

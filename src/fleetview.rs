@@ -68,10 +68,12 @@ pub enum Kind {
     /// Fetching URLs of a zone into its cache (crate::edge::prefetch): not a
     /// look, but asked of every node the same way.
     CachePrefetch,
+    /// What the sign-in rules decided there lately (crate::edge::access::rules).
+    AccessLog,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [Kind::DnsAnalytics, Kind::OriginHealth, Kind::LeakedPasswords, Kind::AnalyticsEngine, Kind::AnalyticsEngineSql, Kind::Mail, Kind::Launch, Kind::CacheAnalysis, Kind::Scraping, Kind::CachePrefetch];
+    pub const ALL: [Kind; 11] = [Kind::DnsAnalytics, Kind::OriginHealth, Kind::LeakedPasswords, Kind::AnalyticsEngine, Kind::AnalyticsEngineSql, Kind::Mail, Kind::Launch, Kind::CacheAnalysis, Kind::Scraping, Kind::CachePrefetch, Kind::AccessLog];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -85,6 +87,7 @@ impl Kind {
             Kind::CacheAnalysis => "cache_analysis",
             Kind::Scraping => "scraping",
             Kind::CachePrefetch => "cache_prefetch",
+            Kind::AccessLog => "access_log",
         }
     }
 

@@ -8,6 +8,8 @@
 //! - [`keys`]: the account's settings, the replicated signing keys, the
 //!   `fucf_access` session cookie and the sealed values a sign-in passes on;
 //! - [`oidc`]: the identity provider's discovery document, keys and ID token;
+//! - [`rules`]: the account's sign-in rules, asked here for every request
+//!   with a session, besides what the application itself says;
 //! - this module: the gate in the request pipeline ([`gate`], [`to_origin`])
 //!   and the edge's own endpoints under `/cdn-cgi/access/` ([`serve`]).
 //!
@@ -48,9 +50,11 @@
 pub mod app;
 pub mod keys;
 pub mod oidc;
+pub mod rules;
 
 use self::app::{AccessApp, Identity, Pick, ALLOW, BYPASS, DENY};
 use self::keys::{Keyring, Session, SESSION_TYP};
+use self::rules::{Decision, Effect, Facts, Note, Sign};
 use super::{cookie_values as cookies, escape as esc, full, Body, Edge};
 use crate::store::{Snapshot, ZoneSnap};
 use bytes::Bytes;
@@ -59,6 +63,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// The session cookie on an application's host.
@@ -139,6 +144,9 @@ pub(crate) struct Grant {
     pub(crate) host: String,
     pub(crate) ret: String,
     pub(crate) id: Identity,
+    /// What the auth service said of the sign-in (see [`sign_of`]).
+    #[serde(default)]
+    pub(crate) sign: Option<Sign>,
     pub(crate) iat: u64,
     pub(crate) exp: u64,
     pub(crate) jti: String,
@@ -260,6 +268,7 @@ fn both(en: &str) -> String {
         "This sign-in is for another site." => "这次登录属于另一个站点。",
         "This sign-in has expired." => "这次登录已过期。",
         "This sign-in names a page on another site." => "这次登录指向了另一个站点的页面。",
+        "This account was signed out everywhere: sign in again." => "这个账号的所有登录都已被结束，请重新登录。",
         "this address is covered by two Access applications" => "这个地址同时属于两个 Access 应用。",
         "nobody may open this address" => "任何人都不能打开这个地址。",
         "this address is not open" => "这个地址不对外开放。",
@@ -300,6 +309,153 @@ async fn keyring(edge: &Edge) -> Option<Arc<Keyring>> {
     ring.current().is_some().then_some(ring)
 }
 
+// --------------------------------------------------------------- rules ----
+
+/// Where a request comes from, as the rules ask.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct From<'a> {
+    pub ip: Option<IpAddr>,
+    /// Two letters; empty: not known.
+    pub country: &'a str,
+}
+
+/// A session as the sign-in rules look at it ([`rules::decide`]), whenever
+/// they are asked: at a request, and again for a WebSocket when they change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    facts: Facts,
+    /// When the sign-in it stands on was made.
+    at: u64,
+    /// The application it is used for.
+    app: String,
+    name: String,
+}
+
+/// What the rules say of a session.
+enum Ruled {
+    In,
+    /// Everything this account had open was ended.
+    Over,
+    No(Decision),
+}
+
+impl Held {
+    fn new(id: &Identity, sign: Option<&Sign>, iat: u64, app: &str, from: From<'_>) -> Held {
+        let sign = match sign {
+            Some(s) => s.clone(),
+            // from before there were rules: nobody knows how it was opened
+            None => Sign { emails: if id.email.is_empty() { Vec::new() } else { vec![id.email.clone()] }, more: true, ..Default::default() },
+        };
+        Held {
+            at: if sign.at > 0 { sign.at } else { iat },
+            facts: Facts { uid: id.sub.clone(), sign, ip: from.ip, country: from.country.to_string() },
+            app: app.to_string(),
+            name: if id.email.is_empty() { id.name.clone() } else { id.email.clone() },
+        }
+    }
+
+    fn ruled(&self, snap: &Snapshot, now: u64) -> Ruled {
+        let Some(rules) = &snap.access_rules else { return Ruled::In };
+        if rules.over(&self.facts.uid, self.at) {
+            return Ruled::Over;
+        }
+        let client = format!("client:{}", snap.access_settings.as_ref().map(|s| s.client_id.as_str()).unwrap_or_default());
+        let app = format!("access:{}", self.app);
+        let d = rules::decide(rules, &self.facts, &[&client, &app], now);
+        if d.ok() { Ruled::In } else { Ruled::No(d) }
+    }
+
+    /// A line for the decision log.
+    fn note(&self, what: &str, d: Option<&Decision>, headers: &HeaderMap) -> Note {
+        let why = match d {
+            None => String::new(),
+            Some(d) if d.effect == Effect::Unknown => format!("unknown:{}", d.lacking),
+            Some(d) => d.effect.as_str().to_string(),
+        };
+        Note {
+            what: what.into(),
+            uid: self.facts.uid.clone(),
+            name: self.name.clone(),
+            app: format!("access:{}", self.app),
+            first: self.facts.sign.first.clone(),
+            steps: self.facts.sign.steps.keys().cloned().collect(),
+            rule: d.map(|d| d.rule.clone()).unwrap_or_default(),
+            why,
+            ip: self.facts.ip.map(|ip| ip.to_string()).unwrap_or_default(),
+            country: self.facts.country.clone(),
+            ua: headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Keep the visitor's end of a WebSocket only while the rules let the
+/// session that opened it in: asked again at every change of the
+/// configuration, and the connection breaks when they no longer do (the
+/// next one is refused at the door like any request).
+pub fn hold(edge: &Arc<Edge>, client: super::websocket::ClientSide, who: &Signed) -> super::websocket::ClientSide {
+    let (edge, held) = (Arc::downgrade(edge), who.held.clone());
+    let Some(mut changes) = edge.upgrade().map(|e| e.store.subscribe()) else { return client };
+    let cut = async move {
+        loop {
+            match edge.upgrade() {
+                Some(e) => {
+                    if let Ruled::Over | Ruled::No(_) = held.ruled(&e.store.snapshot(), unix_now()) {
+                        e.access_log.lock().unwrap().add(Note { why: "cut".into(), ..held.note("refused", None, &HeaderMap::new()) });
+                        return;
+                    }
+                }
+                None => return,
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    };
+    super::websocket::ClientSide::Until(Box::new(client), Box::pin(cut))
+}
+
+/// What the provider says of how somebody signed in: the built-in auth
+/// service's claim `fucf`; of another provider's accounts only the address
+/// is known.
+fn sign_of(claims: &Value, id: &Identity, ours: bool) -> Option<Sign> {
+    if ours {
+        return serde_json::from_value(claims["fucf"].clone()).ok();
+    }
+    Some(Sign { emails: if id.email.is_empty() { Vec::new() } else { vec![id.email.clone()] }, more: id.email.is_empty(), ..Default::default() })
+}
+
+/// A step's name, in both languages.
+fn step_name(step: &str) -> (String, String) {
+    match step {
+        "totp" => ("an authenticator code".into(), "身份验证器验证码".into()),
+        "passkey" => ("a passkey".into(), "通行密钥".into()),
+        "password" => ("the password".into(), "密码".into()),
+        "oauth" => ("a linked account".into(), "已关联的第三方账号".into()),
+        s => (format!("the linked {} account", s.trim_start_matches("oauth:")), format!("已关联的 {} 账号", s.trim_start_matches("oauth:"))),
+    }
+}
+
+/// The answer to a session the rules do not let in and signing in again
+/// would not help, or did not. `back`: the page to try once more.
+fn ruled_out(nav: bool, d: &Decision, back: Option<&str>) -> Response<Body> {
+    let (en, zh) = match d.effect {
+        Effect::Step => {
+            let (en, zh): (Vec<_>, Vec<_>) = d.missing.iter().map(|s| step_name(s)).unzip();
+            (format!("One more check is needed to open this site: {}.", en.join(", ")), format!("打开此站点还需要通过一项验证：{}。", zh.join("、")))
+        }
+        Effect::Unknown if d.lacking == "from" => ("A sign-in rule of this site depends on where you are, and that could not be told.".into(), "此站点的登录规则要看你所在的位置，而你的位置无法确定。".into()),
+        Effect::Unknown => ("A sign-in rule of this site depends on how you signed in, and that could not be told. Sign out and sign in again.".into(), "此站点的登录规则要看你的登录方式，而它无法确定，请退出后重新登录。".into()),
+        _ => ("The sign-in rules do not let this account in this way.".to_string(), "登录规则不允许此账号以这种方式进入。".to_string()),
+    };
+    if !nav {
+        let (status, error) = if d.worth_asking() { (401, "access_step_required") } else { (403, "access_denied") };
+        return json_answer(status, &json!({ "success": false, "error": error, "message": en, "steps": d.missing }));
+    }
+    let again = back.map(|b| format!("<p><a href=\"{}\">Try again · 重试</a></p>", esc(b))).unwrap_or_default();
+    page(403, "Access denied · 拒绝访问", &format!("<p>{} · {}</p>{again}<p><a href=\"/cdn-cgi/access/logout\">Sign out · 退出登录</a></p>", esc(&en), esc(&zh)))
+}
+
 // ---------------------------------------------------------------- gate ----
 
 /// A request as the gate sees it.
@@ -312,6 +468,7 @@ pub struct Asked<'a> {
     pub query: &'a str,
     pub method: &'a Method,
     pub headers: &'a HeaderMap,
+    pub from: From<'a>,
 }
 
 /// A signed-in visitor, as the origin is told.
@@ -320,6 +477,8 @@ pub struct Signed {
     pub email: String,
     /// The cookie's JWS, for `Cf-Access-Jwt-Assertion`.
     pub token: String,
+    /// For the rules, should they change while a WebSocket is open.
+    pub held: Held,
 }
 
 /// What the gate says about a request.
@@ -354,14 +513,27 @@ pub async fn gate(edge: &Arc<Edge>, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate 
     let now = unix_now();
     let ring = &snap.access_keys;
     let session = cookies(asked.headers, COOKIE).find_map(|token| keys::check_session(ring, token, &app.meta.id, asked.host, now).map(|s| (s, token)));
+    let nav = is_navigation(asked.method, asked.headers);
     if let Some((session, token)) = session {
         // the policy as it is now, against what the cookie says
-        if app.admits(&session.identity) {
-            return Gate::Signed(Signed { email: session.identity.email.clone(), token: token.to_string() });
+        if !app.admits(&session.identity) {
+            return Gate::Stop(not_admitted(nav, &session.identity, "/cdn-cgi/access/logout"));
         }
-        return Gate::Stop(not_admitted(is_navigation(asked.method, asked.headers), &session.identity, "/cdn-cgi/access/logout"));
+        let held = Held::new(&session.identity, session.fucf.as_ref(), session.iat, &app.meta.id, asked.from);
+        match held.ruled(&snap, now) {
+            Ruled::In => return Gate::Signed(Signed { email: session.identity.email.clone(), token: token.to_string(), held }),
+            // (a page load goes to the sign-in, which asks for what is missing)
+            Ruled::No(d) => {
+                let asks = d.worth_asking();
+                edge.access_log.lock().unwrap().add(held.note(if asks { "step" } else { "refused" }, Some(&d), asked.headers));
+                if !nav || !asks {
+                    return Gate::Stop(ruled_out(nav, &d, None));
+                }
+            }
+            Ruled::Over => {}
+        }
     }
-    if !is_navigation(asked.method, asked.headers) {
+    if !nav {
         return Gate::Stop(json_answer(401, &json!({ "success": false, "error": "access_required", "message": "sign in to this site first" })));
     }
     let Some(settings) = snap.access_settings.clone() else {
@@ -388,7 +560,8 @@ pub async fn gate(edge: &Arc<Edge>, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate 
 /// the gate gave the Worker, in the request the Worker makes or in the one
 /// it was run for (`parent`). A session holds for its application and host
 /// only, so a Worker reaches what its visitor may reach and nothing more.
-pub fn gate_subrequest(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, headers: &HeaderMap, parent: &HeaderMap) -> Gate {
+/// The rules hold as for the visitor (`from`: where that one is).
+pub fn gate_subrequest(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, headers: &HeaderMap, parent: &HeaderMap, from: From<'_>) -> Gate {
     if zone.access.is_empty() {
         return Gate::Open;
     }
@@ -413,7 +586,14 @@ pub fn gate_subrequest(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str,
     let tokens = carried(headers).into_iter().chain(carried(parent));
     let session = tokens.filter_map(|t| keys::check_session(ring, &t, &app.meta.id, host, now).map(|s| (s, t))).next();
     match session {
-        Some((session, token)) if app.admits(&session.identity) => Gate::Signed(Signed { email: session.identity.email.clone(), token }),
+        Some((session, token)) if app.admits(&session.identity) => {
+            let held = Held::new(&session.identity, session.fucf.as_ref(), session.iat, &app.meta.id, from);
+            match held.ruled(snap, now) {
+                Ruled::In => Gate::Signed(Signed { email: session.identity.email.clone(), token, held }),
+                Ruled::Over => refused(401, "access_required", "sign in to this site first"),
+                Ruled::No(d) => Gate::Stop(ruled_out(false, &d, None)),
+            }
+        }
         Some(_) => refused(403, "access_denied", "the account signed in here may not open this address"),
         None => refused(401, "access_required", "sign in to this site first"),
     }
@@ -431,15 +611,20 @@ pub fn guards(zone: &ZoneSnap, host: &str, path: &str) -> bool {
 
 /// Whether [`gate`] would send this request to a sign-in, which seals with
 /// the private keys: an application that lets only some through, no session
-/// for it, a page load. A node the private keys were withheld from
+/// for it (or one the rules want more of), a page load. A node the private keys were withheld from
 /// (crate::withheld) hands such a request to a full node.
-pub fn sign_in_needed(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, method: &Method, headers: &HeaderMap) -> bool {
+pub fn sign_in_needed(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, method: &Method, headers: &HeaderMap, from: From<'_>) -> bool {
     let Pick::App(app) = app::pick(&zone.access, host, path) else { return false };
     if app.decision != ALLOW || !is_navigation(method, headers) {
         return false;
     }
     let now = unix_now();
-    !cookies(headers, COOKIE).any(|t| keys::check_session(&snap.access_keys, t, &app.meta.id, host, now).is_some())
+    let Some(session) = cookies(headers, COOKIE).find_map(|t| keys::check_session(&snap.access_keys, t, &app.meta.id, host, now)) else { return true };
+    match Held::new(&session.identity, session.fucf.as_ref(), session.iat, &app.meta.id, from).ruled(snap, now) {
+        Ruled::In => false,
+        Ruled::Over => true,
+        Ruled::No(d) => d.worth_asking(),
+    }
 }
 
 /// The endpoints of [`handles`] that sign or seal with the private keys.
@@ -515,15 +700,15 @@ pub fn handles(endpoint: &str) -> bool {
 }
 
 /// Answer `/cdn-cgi/access/<name>`, on any host.
-pub async fn serve(edge: Arc<Edge>, endpoint: String, req: Request<Body>, host: String) -> Response<Body> {
+pub async fn serve(edge: Arc<Edge>, endpoint: String, req: Request<Body>, host: String, from: From<'_>) -> Response<Body> {
     let name = endpoint.strip_prefix("access/").unwrap_or_default();
     let query = req.uri().query().unwrap_or("").to_string();
     let (parts, _) = req.into_parts();
     let headers = parts.headers;
     let mut resp = match name {
         "login" => login(&edge, &host, &query).await,
-        "callback" => callback(&edge, &host, &query, &headers).await,
-        "authorized" => authorized(&edge, &host, &query, &headers).await,
+        "callback" => callback(&edge, &host, &query, &headers, from).await,
+        "authorized" => authorized(&edge, &host, &query, &headers, from).await,
         "logout" => logout(&edge),
         "get-identity" => identity(&edge, &host, &headers),
         "certs" => {
@@ -584,6 +769,9 @@ async fn login(edge: &Arc<Edge>, host: &str, query: &str) -> Response<Body> {
         return page(503, "Sign-in unavailable · 无法登录", TRY_LATER);
     };
     let challenge = keys::b64(ring::digest::digest(&ring::digest::SHA256, v.as_bytes()).as_ref());
+    // our own auth service asks for what its rules want for this application
+    // (a hint: the answer is checked here again, whatever becomes of it)
+    let hint = if snap.auth_issuer.as_deref() == Some(settings.issuer.trim_end_matches('/')) { format!("&fucf_app={}", enc(&start.app)) } else { String::new() };
     let state = State { s: s.clone(), app: start.app, host: start.host, ret: start.ret, exp: now + FLOW_SECS };
     let flow = Flow { s: s.clone(), v, n: n.clone(), exp: now + FLOW_SECS };
     let (Some(state), Some(flow)) = (ring.seal(STATE, &state), ring.seal(FLOW, &flow)) else {
@@ -591,7 +779,7 @@ async fn login(edge: &Arc<Edge>, host: &str, query: &str) -> Response<Body> {
     };
     let sep = if disc.authorization_endpoint.contains('?') { '&' } else { '?' };
     let url = format!(
-        "{}{sep}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+        "{}{sep}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256{hint}",
         disc.authorization_endpoint,
         enc(&settings.client_id),
         enc(&settings.redirect_uri()),
@@ -611,7 +799,7 @@ fn tag(s: &str) -> String {
 }
 
 /// `callback?code=&state=`: the provider sent the visitor back.
-async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap) -> Response<Body> {
+async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap, from: From<'_>) -> Response<Body> {
     let snap = edge.store.snapshot();
     let settings = match on_team_host(&snap, host) {
         Ok(s) => s,
@@ -683,9 +871,21 @@ async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap
         // (a callback is always a page load)
         return clear_flow(not_admitted(true, &id, "/cdn-cgi/access/logout"));
     }
+    // the rules, asked now that everything about the sign-in is known: a page
+    // that says what is missing, never another round to the provider
+    let sign = sign_of(claims, &id, snap.auth_issuer.as_deref() == Some(settings.issuer.trim_end_matches('/')));
+    let held = Held::new(&id, sign.as_ref(), now, &app.meta.id, from);
+    match held.ruled(&snap, now) {
+        Ruled::In => {}
+        Ruled::Over => return clear_flow(refused("This account was signed out everywhere: sign in again.")),
+        Ruled::No(d) => {
+            edge.access_log.lock().unwrap().add(held.note("refused", Some(&d), headers));
+            return clear_flow(ruled_out(true, &d, Some(&format!("https://{}{}", state.host, state.ret)).filter(|_| d.worth_asking()).map(String::as_str)));
+        }
+    }
     id.groups = cookie_groups(&id.groups, &[app]);
     let Some(jti) = keys::random(16) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", TRY_LATER)) };
-    let grant = Grant { app: app.meta.id.clone(), host: state.host.clone(), ret: state.ret.clone(), id, iat: now, exp: now + GRANT_SECS, jti };
+    let grant = Grant { app: app.meta.id.clone(), host: state.host.clone(), ret: state.ret.clone(), id, sign, iat: now, exp: now + GRANT_SECS, jti };
     let Some(sealed) = ring.seal(GRANT, &grant) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", TRY_LATER)) };
     clear_flow(redirect(&format!("https://{}/cdn-cgi/access/authorized?grant={}", state.host, enc(&sealed))))
 }
@@ -911,7 +1111,7 @@ fn cookie_groups(all: &[String], apps: &[&AccessApp]) -> Vec<String> {
 }
 
 /// `authorized?grant=`: the session cookie on the application's host.
-async fn authorized(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap) -> Response<Body> {
+async fn authorized(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap, from: From<'_>) -> Response<Body> {
     let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", TRY_LATER) };
     let snap = edge.store.snapshot();
     let now = unix_now();
@@ -930,6 +1130,15 @@ async fn authorized(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderM
     let Some(app) = signing_into(&snap, &grant.app, host) else { return refused("This sign-in is for a site that no longer asks for one.") };
     if !app.admits(&grant.id) {
         return not_admitted(true, &grant.id, "/cdn-cgi/access/logout");
+    }
+    let held = Held::new(&grant.id, grant.sign.as_ref(), grant.iat, &app.meta.id, from);
+    match held.ruled(&snap, now) {
+        Ruled::In => {}
+        Ruled::Over => return refused("This account was signed out everywhere: sign in again."),
+        Ruled::No(d) => {
+            edge.access_log.lock().unwrap().add(held.note("refused", Some(&d), headers));
+            return ruled_out(true, &d, Some(&grant.ret).filter(|_| d.worth_asking()).map(String::as_str));
+        }
     }
     if !first_use(&grant.jti, grant.exp, now) {
         // Asked for again (a reload while the page was slow to come): the
@@ -960,16 +1169,20 @@ async fn authorized(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderM
         iss: format!("https://{}", settings.team_host),
         aud: apps.keys().cloned().collect(),
         identity: grant.id.clone(),
-        app: app.meta.id.clone(),
+        app: if snap.access_rules.is_some() { String::new() } else { app.meta.id.clone() },
         apps,
         host: host.to_string(),
         iat: now,
         exp,
         typ: SESSION_TYP.into(),
+        fucf: grant.sign.clone(),
     };
     let Some(token) = serde_json::to_value(&session).ok().and_then(|claims| ring.sign_jws(&claims)) else {
         return page(503, "Sign-in unavailable · 无法登录", TRY_LATER);
     };
+    if snap.access_rules.is_some() {
+        edge.access_log.lock().unwrap().add(held.note("in", None, headers));
+    }
     let mut resp = redirect(&grant.ret);
     set_cookie(&mut resp, &session_cookie(&token, exp - now));
     resp
@@ -1086,7 +1299,8 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("cf-access-authenticated-user-email", HeaderValue::from_static("root@example.com"));
         h.insert(header::COOKIE, HeaderValue::from_static("fucf_access=tok"));
-        to_origin(&mut h, Some(&Signed { email: "alice@example.com".into(), token: "jws".into() }));
+        let alice = Identity { sub: "u".into(), email: "alice@example.com".into(), ..Default::default() };
+        to_origin(&mut h, Some(&Signed { email: alice.email.clone(), token: "jws".into(), held: Held::new(&alice, None, 1, "a", From::default()) }));
         assert_eq!(h.get("cf-access-authenticated-user-email").unwrap(), "alice@example.com");
         assert_eq!(h.get("cf-access-jwt-assertion").unwrap(), "jws");
         assert!(h.get(header::COOKIE).is_none(), "nothing but our cookie: no Cookie header at all");

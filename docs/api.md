@@ -2860,7 +2860,7 @@ curl -s -X PATCH $BASE/zones/$ZONE/signed_urls/keys/$KEY -H "Authorization: Bear
 Hosts and paths that only signed-in visitors reach, the way Cloudflare Access does it. The edge
 runs the OpenID Connect authorization code flow itself (PKCE, `state`, `nonce`) against the
 account's own identity provider, applies the application's rules to whoever signed in, and
-tells the origin who it is. Panel: Account → Access 设置 (administrators); zone → 安全 → Access 应用.
+tells the origin who it is. Panel: Access (administrators); zone → 安全 → Access 应用.
 
 #### Settings (administrators only)
 
@@ -2898,6 +2898,76 @@ POST   /access/keys/rotate       {"grace_seconds": 86400}: a new current key; th
   values of a sign-in. Its public keys are at `/cdn-cgi/access/certs` on any proxied host.
 - Token permissions: Access: Organizations, Identity Providers, and Groups Read / Write
   (account scope). Editors and viewers get 403 on all of these.
+
+#### Sign-in rules (administrators only)
+
+What somebody who signs in at the built-in auth service in a given way has to pass besides, down
+to "this account, with a password, to this app: an authenticator code first". Panel: Access →
+登录规则.
+
+```
+GET    /access/rules             {"version", "active", "rules", "groups", "enroll", "apps", "providers", ...}
+PUT    /access/rules             {"version", "rules", "groups", "confirm"}: replaces the list
+POST   /access/rules/check       {"rules", "groups"}: who would be affected how; nothing is saved
+POST   /access/rules/test        {"user_id", "app", "method", "steps", "ip", "country", "rules"?, "groups"?}:
+                                 {"effect", "rule", "missing", "lack", "rules", ...}; nothing is saved
+GET    /access/people            the auth service's accounts, with what each can show
+GET    /access/people/{id}/sessions
+POST   /access/people/{id}/end      ends everything the account has open
+POST   /access/people/{id}/enroll   {"seconds": 3600} (or "1h"; 0 closes it; at most 7 days)
+GET    /access/log               the latest decisions: ?fleet=1 of every node, ?node=NAME, ?uid=, ?limit= (at most 500)
+```
+
+```json
+{ "rules": [
+  { "name": "alice needs a code after a password", "apps": ["client:dashboard-fucloudflare"],
+    "who": ["user:5b0c..."], "methods": ["password"], "action": "require", "steps": ["totp"] },
+  { "name": "only from here", "apps": ["*"], "who": ["group:family"], "from": ["country:JP", "ip:203.0.113.0/24"],
+    "from_outside": true, "action": "block" } ],
+  "groups": [ { "id": "family", "name": "family", "members": ["email:bob@example.com", "domain:example.com"] } ] }
+```
+
+- The first enabled rule that fits decides (`apps`, `who` without `except`, `methods` and `from`
+  all fit; within a list any one does). Where none fits, nothing changes: an app's own sign-in
+  settings and an Access application's own policy hold besides, always.
+- `apps`: `*`, `client:<client_id>` (an app of the auth service; `client:fucf-access` is all of
+  Access), `access:<application id>`, `auth` (the auth service's own account and admin pages).
+- `who`, `except`: `everyone`, `user:<id>`, `email:<address>` (verified ones), `domain:<name>`,
+  `role:admin`, `role:user`, `group:<id>`.
+- `methods`: `password`, `passkey`, `oauth` (any provider), `oauth:<provider>`, `qr` (any code),
+  `qr:phone` (a code confirmed on a phone), `qr:code` (a fixed code), `qr:auto` (a fixed code that
+  asks nothing). Left out: whatever way.
+- `from`: `country:<CC>`, `ip:<address or network>`; `from_outside`: anywhere but there.
+- `action`: `allow`, `block`, or `require` with `steps` (`totp`, `passkey`, `password`, `oauth`,
+  `oauth:<provider>`), one of them or with `steps_all` all; `step_max_age` (seconds): how long a
+  passed step counts. What the sign-in itself was made with is no step, except a passkey.
+- **Asked where**: at the sign-in to an app, when its code or refresh token is traded and when its
+  access token is shown; for the auth service's own pages; at every request with an Access session
+  (page, API call, a Worker's fetch) on every node; for open WebSockets when the rules change; at
+  every request of a panel session that came through single sign-on. A new rule reaches whoever is
+  signed in already with their next request.
+- **Not knowing is no**: a rule that asks for something nobody can tell (the country of an address
+  no database has, how a session from before there were rules was opened) lets nobody in; signing
+  in again settles the latter.
+- **A step the account does not have**: refused, and it cannot be set up on the way in with a
+  password alone, so a stolen password opens nothing. It can be set up by an account that signed
+  in with a passkey or passed another step, or while an administrator's `enroll` lasts.
+- **Not locking yourself out**: `PUT` answers 409 (code 1210) with `result.problems` when no
+  administrator could sign in any more (`no_admin`), when the accounts could not be read
+  (`people_unknown`) or when nodes run a build without rules (`nodes_without_rules`), and saves
+  with `"confirm": true`. The way back in is under no rule: the panel's own e-mail and password
+  sign-in, and the node's API token (`FUCF_API_TOKEN`) with
+  `PUT /access/rules {"rules": [], "confirm": true}`. 409 with code 1211: the list was changed
+  since `version`.
+- **Not covered**: API tokens and MCP grants; what a third-party app keeps open by itself (the rule
+  holds at its next sign-in or refresh); an answer already on its way. `step_max_age` is asked when a
+  WebSocket connects, not while it is open. With another identity provider in the Access settings
+  only `who` by address, `from` and `apps` can be told.
+- **Rolling back**: a build without rules would let everybody through, so while a rule is on, the
+  auth service is stored as switched off for such a build: a node put back to one serves no
+  sign-ins at the auth service (and accepts no Access session made since) until it is updated or
+  somebody switches the service on there. Remove the rules first when a rollback is to keep
+  sign-ins going.
 
 #### Applications (per zone)
 

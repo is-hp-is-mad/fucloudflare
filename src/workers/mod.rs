@@ -1417,6 +1417,20 @@ fn request_cf(edge: &Edge, info: &ReqInfo) -> serde_json::Value {
     cf
 }
 
+/// Where the built-in auth service's lines for the decision log go
+/// (crate::edge::access::rules).
+struct RuleNotes(Arc<Edge>);
+
+impl RuleNotes {
+    /// `v`: a list of them in percent-encoded JSON.
+    fn take_notes(&self, v: &str) {
+        let text = percent_encoding::percent_decode_str(v).decode_utf8_lossy();
+        for note in serde_json::from_str::<Vec<crate::edge::access::rules::Note>>(&text).unwrap_or_default() {
+            self.0.access_log.lock().unwrap().add(note);
+        }
+    }
+}
+
 /// [`run`] for a Worker that another one reached with `fetch()`, `depth`
 /// Workers down the chain.
 pub async fn run_at(
@@ -1441,6 +1455,7 @@ pub async fn run_at(
     let name = script.name.clone();
     let head = info.method == "HEAD";
     let origin = (edge.clone(), snap.clone(), info.clone(), body.clone());
+    let log = RuleNotes(edge.clone());
     let mut state = State::new(edge, snap, &script, info, vec![ops::HostBody::Whole(body, None)]);
     state.depth = depth;
     let failed = |why: String| {
@@ -1466,7 +1481,13 @@ pub async fn run_at(
     let bodyless = head || matches!(out.status, 304);
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(out.status).map_err(|_| failed("invalid status".into()))?;
+    let ours = name == auth_service::SCRIPT_NAME;
     for (n, v) in &out.headers {
+        // what the sign-in rules decided is for the log of this node, not for the visitor
+        if ours && n.eq_ignore_ascii_case(crate::edge::access::rules::NOTE_HEADER) {
+            log.take_notes(v);
+            continue;
+        }
         // length and framing are recomputed for the body we actually send (an answer
         // to a HEAD has none: what it says is the length the page would have)
         let framing = n.eq_ignore_ascii_case("content-length") && !bodyless;

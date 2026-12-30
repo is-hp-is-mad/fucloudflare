@@ -293,6 +293,11 @@ pub fn email_verified(claims: &Value) -> bool {
 /// Its `nonce` must be the one this sign-in sent (3.1.3.7, item 11), so an
 /// ID token from another sign-in is not taken for this one.
 pub fn id_token_email(id_token: &str, nonce: &str, trust: bool) -> Option<String> {
+    verified_email(&id_token_claims(id_token, nonce)?, trust)
+}
+
+/// All its claims, on the same terms.
+pub fn id_token_claims(id_token: &str, nonce: &str) -> Option<Value> {
     use base64::Engine;
     let payload = id_token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
@@ -301,7 +306,7 @@ pub fn id_token_email(id_token: &str, nonce: &str, trust: bool) -> Option<String
         tracing::warn!("oauth: the ID token does not carry this sign-in's nonce");
         return None;
     }
-    verified_email(&claims, trust)
+    Some(claims)
 }
 
 #[cfg(test)]

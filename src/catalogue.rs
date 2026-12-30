@@ -284,6 +284,15 @@ routes! {
         POST "/access/settings/builtin" "Use the fleet's built-in auth service as the provider: register the client fucf-access there and save the settings";
         GET "/access/keys" "The public keys Access signs sessions with";
         POST "/access/keys/rotate" "A new signing key; the old one stays valid for a grace period";
+        GET "/access/rules" "The account's sign-in rules: what an account that signs in at the built-in auth service in a given way has to pass besides, app by app; with the apps and providers they can name";
+        PUT "/access/rules" "Replace the sign-in rules; refused with what it would do (409) when nobody who runs the fleet would get in, or a node runs a build without rules, until sent with confirm";
+        POST "/access/rules/check" "What saving these sign-in rules would do, account by account (nothing saved)";
+        POST "/access/rules/test" "What happens when an account signs in to an app in a given way from a given place, and which rule decides (nothing saved)";
+        GET "/access/people" "The accounts of the built-in auth service, with the ways to sign in and the steps each has";
+        GET "/access/people/{id}/sessions" "Where an account is signed in at the built-in auth service, and how";
+        POST "/access/people/{id}/end" "End everything an account has open: at the auth service, at Access and in the panel";
+        POST "/access/people/{id}/enroll" "Let an account set up a step it lacks for a while, though a rule asks for it";
+        GET "/access/log" "The latest decisions on sign-ins (fleet=1: of every node)";
         GET "/zones/{zone_id}/access/apps" "List the zone's Access applications (hosts and paths that need a sign-in)";
         POST "/zones/{zone_id}/access/apps" "Create an Access application";
         GET "/zones/{zone_id}/access/apps/{item_id}" "One Access application";
