@@ -34,6 +34,19 @@ if (db) {
   if (db.name === "shop") add("d1-table", "d1", db.id, "tables", "orders");
 }
 if (hd) add("hyperdrive-config", "hyperdrive", hd.id);
+// the parts of a zone's tabs, by the panel's own list of them (a function there says who sees that part: an administrator does)
+const source = await (await fetch(panel)).text(), at = source.indexOf("const ZPARTS = {");
+const ZPARTS = new Function("me", "notCert", source.slice(at, source.indexOf("\n};", at) + 3) + " return ZPARTS;")({ role: "admin" }, () => true);
+for (const [t, parts] of Object.entries(ZPARTS)) for (const [k] of parts.slice(1)) add(`zone-${t}-${k}`, "zone", zone, t, k);
+// and those of the account's pages, with the page of one node, user, list, rule, tunnel and widget (ci.yml puts them there)
+for (const [v, parts] of [["fleet", ["~map", "~releases"]], ["steering", ["~test", "~measured"]], ["users", ["~audit"]], ["account", ["~sessions", "~tokens"]], ["system", ["~nameservers", "~launch"]], ["vulnpatch", ["~source", "~skipped"]]]) for (const k of parts) add(`${v}-${k.slice(1)}`, v, k);
+const [node, user, ipList, proxyRule, tunnel, widget] = await Promise.all(["/fleet", "/users", "/rules/lists", "/proxy/rules", "/cfd_tunnel", "/challenges/widgets"].map(async p => { const r = await api(p); return (r.nodes || r)[0]; }));
+if (node) add("fleet-node", "fleet", node.name);
+if (user) add("user", "users", user.id);
+if (ipList) add("ip-list", "lists", ipList.id);
+if (proxyRule) add("proxy-rule", "proxy", proxyRule.id);
+if (tunnel) for (const t of ["overview", "routes", "connections", "settings"]) add("tunnel-" + t, "tunnels", tunnel.id, t);
+if (widget) add("widget", "challenges", widget.id);
 if (wf) {
   for (const t of ["instances", "settings"]) add("workflow-" + t, "workflows", wf.name, t);
   const run = (await api(`/workflows/${wf.name}/instances`))[0];
@@ -42,9 +55,9 @@ if (wf) {
 add("analytics-engine-query", "analytics-engine", "query");
 // forms and boxes opened from a page: [name, page, button]
 const opens = [
-  ["leaked-cred-form", `#/zone/${zone}/security`, 'button[data-act="leakedCredEdit"]'],
-  ["signed-url-paths-form", `#/zone/${zone}/security`, 'button[data-act="signedUrlPaths"]'],
-  ["token-form", "#/account", 'button[data-act="tokAdd"]'],
+  ["leaked-cred-form", `#/zone/${zone}/security/api`, 'button[data-act="leakedCredEdit"]'],
+  ["signed-url-paths-form", `#/zone/${zone}/security/api`, 'button[data-act="signedUrlPaths"]'],
+  ["token-form", "#/account/~tokens", 'button[data-act="tokAdd"]'],
   ["dns-record-ids", `#/zone/${zone}/dns`, 'button[data-act="recIds"]'],
   ["dns-record-edit-form", `#/zone/${zone}/dns`, 'button[data-act="recEdit"][data-id]'],
   ["dns-record-add-form", `#/zone/${zone}/dns`, '.ph button[data-act="recEdit"]'],
@@ -67,6 +80,12 @@ const opens = [
   ["access-list-form", "#/access/rules", '.ch button[data-act="axGroupEdit"]'],
   ["access-setup-time-form", "#/access/people", 'button[data-act="axEnroll"]'],
   ["access-sessions", "#/access/people", 'button[data-act="axSessions"]'],
+  ...(node ? [["node-form", `#/fleet/${node.name}`, '.ph button[data-act="nodeEdit"]'], ["node-list-form", "#/fleet", 'td button[data-act="nodeEdit"]']] : []),
+  ...(user ? [["user-form", `#/users/${user.id}`, '.ph button[data-act="userEdit"]']] : []),
+  ...(ipList ? [["ip-list-add-form", `#/lists/${ipList.id}`, 'button[data-act="ipItemsAdd"]'], ["ip-list-delete-ask", `#/lists/${ipList.id}`, 'button[data-act="ipListDel"]']] : []),
+  ...(tunnel ? [["tunnel-routes-form", `#/tunnels/${tunnel.id}/routes`, 'button[data-act="tunRules"]']] : []),
+  ...(widget ? [["widget-form", `#/challenges/${widget.id}`, '.ph button[data-act="widgetEdit"]']] : []),
+  ["firewall-rule-form", `#/zone/${zone}/security/rules`, 'button[data-act="ruleEdit"][data-key="firewall"]'],
   ["proxy-import-form", "#/proxy", 'button[data-act="proxyImport"]'],
 ];
 

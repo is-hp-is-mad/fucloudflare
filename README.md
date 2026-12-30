@@ -115,7 +115,7 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 - 已有域名的 NS 不会自动改：新建的域名用新列表；"用到所有域名"（`POST /system/settings/apply_name_servers`）一次把所有域名改过来（SOA 序列号随之增加，辅 DNS 会重新传送）。注册商那里的 NS 和 glue 要自己去改成一致。
 - 没设过名称服务器时，各节点照旧用自己启动时的 `--ns`；"改回启动参数"就回到这个状态。旧版本节点不认识这些设置，照旧按自己的 `--ns` 回答，所以混跑期间先别改名称服务器。
 
-每个节点自己的启动参数（节点名、CNAME 基础域名、面板主机名、边缘 IP）在同一页只读显示，它们要在各节点的 `fucf.env` 里改。
+每个节点自己的启动参数（节点名、CNAME 基础域名、面板主机名、边缘 IP）在"启动参数"那一页只读显示，它们要在各节点的 `fucf.env` 里改。
 
 ## 新域名先验证名称服务器
 
@@ -276,32 +276,32 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 | `browser_cache_ttl` | 秒（默认 0） | 边缘会缓存的内容，浏览器缓存时间不足该值时提到该值；0 表示不改源站的 `Cache-Control` |
 | `hsts_max_age` / `hsts_include_subdomains` | 秒（默认 0）/ bool | HTTPS 响应带 `Strict-Transport-Security`；0 表示不发 |
 | `grpc` | bool（默认开） | 代理 gRPC：经 HTTP/2 或 HTTP/3 到达、`Content-Type` 为 `application/grpc` 的请求以 HTTP/2 回源 |
-| `origin_check_path` / `origin_check_interval` | 路径（默认空，最长 256 字节）/ 秒（默认 30，10–3600） | 源站主动健康检查：每个节点按这个间隔向域名里已代理的 A/AAAA 记录的每个地址发 GET 请求这个路径（按访客访问该名字的方式连过去，5 秒超时，User-Agent `fucf-health/<版本>`；回源规则改送别处的地址、通配符名字和暂停的域名不查）。2xx/3xx 算通过，连续两次失败（无应答或别的状态码）的地址排到最后，通过一次就恢复；`GET /zones/{id}/origins/health` 查看本节点的检查结果（`name`、`address`、`healthy`、`failures`、`checked_at`、`detail`；面板：域名 → SSL/TLS → 源站健康） |
-| `non_secret_request_headers` | 请求头名数组（默认空，最多 64 个，不分大小写、不能重复） | 这个域名的改写规则设的请求头里哪些的值不是密钥：用加速凭据启动的加速节点照样收到这些值，只设了这些头的域名不再需要完整节点，见"加速节点收不到的密钥"（面板：域名 → 缓存 → 加速节点） |
-| `cache_tier_node` | 节点名（默认空） | 分层缓存：其他节点的 GET/HEAD 请求经这个节点回源（HTTPS，按访客的方式请求它），它的缓存供全机群共用，源站只被它请求；该节点刚失败过时改为直接回源。建议选离源站近的节点。保存时不检查节点是否存在：写的不是机群里的节点、在它自己身上、或请求已被回源规则或记录的 `origin.node` 送去别处时，不分层（面板：域名 → 缓存 → 分层缓存） |
-| `cache_chunking` | 字节（默认 0） | 大文件分片缓存：不小于这个大小的对象按 512 KiB 一片存进边缘缓存，Range 请求只读涉及的片；0 为关闭，否则 524288 到 33554432（见"缓存"里的"大文件分片"；面板：域名 → 缓存 → 大文件分片） |
-| `cache_stream_miss` | bool（默认关） | 边收边发：缓存里没有的文件（声明了长度、256 KiB 到 32 MiB）从源站边收边发给访客，同时存进缓存；这期间来要同一个文件的人接着同一次下载。源站中途断开时访客看到的是下载中断而不是错误页，什么也不会存下（面板：域名 → 缓存 → 大文件分片） |
+| `origin_check_path` / `origin_check_interval` | 路径（默认空，最长 256 字节）/ 秒（默认 30，10–3600） | 源站主动健康检查：每个节点按这个间隔向域名里已代理的 A/AAAA 记录的每个地址发 GET 请求这个路径（按访客访问该名字的方式连过去，5 秒超时，User-Agent `fucf-health/<版本>`；回源规则改送别处的地址、通配符名字和暂停的域名不查）。2xx/3xx 算通过，连续两次失败（无应答或别的状态码）的地址排到最后，通过一次就恢复；`GET /zones/{id}/origins/health` 查看本节点的检查结果（`name`、`address`、`healthy`、`failures`、`checked_at`、`detail`；面板：域名 → SSL/TLS → 源站 → 源站健康） |
+| `non_secret_request_headers` | 请求头名数组（默认空，最多 64 个，不分大小写、不能重复） | 这个域名的改写规则设的请求头里哪些的值不是密钥：用加速凭据启动的加速节点照样收到这些值，只设了这些头的域名不再需要完整节点，见"加速节点收不到的密钥"（面板：域名 → 缓存 → 缓存设置 → 加速节点） |
+| `cache_tier_node` | 节点名（默认空） | 分层缓存：其他节点的 GET/HEAD 请求经这个节点回源（HTTPS，按访客的方式请求它），它的缓存供全机群共用，源站只被它请求；该节点刚失败过时改为直接回源。建议选离源站近的节点。保存时不检查节点是否存在：写的不是机群里的节点、在它自己身上、或请求已被回源规则或记录的 `origin.node` 送去别处时，不分层（面板：域名 → 缓存 → 缓存设置 → 分层缓存） |
+| `cache_chunking` | 字节（默认 0） | 大文件分片缓存：不小于这个大小的对象按 512 KiB 一片存进边缘缓存，Range 请求只读涉及的片；0 为关闭，否则 524288 到 33554432（见"缓存"里的"大文件分片"；面板：域名 → 缓存 → 缓存设置 → 大文件分片） |
+| `cache_stream_miss` | bool（默认关） | 边收边发：缓存里没有的文件（声明了长度、256 KiB 到 32 MiB）从源站边收边发给访客，同时存进缓存；这期间来要同一个文件的人接着同一次下载。源站中途断开时访客看到的是下载中断而不是错误页，什么也不会存下（面板：域名 → 缓存 → 缓存设置 → 大文件分片） |
 | `origin_preconnect` | bool（默认关） | 提早连接源站：访客的 TLS 握手一开始就去连源站（含源站的 TLS 握手），请求到了直接用；已有可用的连接时不多连，5 秒没用上就关掉。源站同时只能处理一条连接的不要开（面板：域名 → SSL/TLS → 加密） |
-| `cache_reserve` | `off`（默认）/ `on` | Cache Reserve：节点磁盘层淘汰的这个域名的对象移进节点的 Cache Reserve 目录，再有人访问时从那里读回、放回上层，见"缓存"里的"Cache Reserve"（面板：域名 → 缓存 → Cache Reserve） |
+| `cache_reserve` | `off`（默认）/ `on` | Cache Reserve：节点磁盘层淘汰的这个域名的对象移进节点的 Cache Reserve 目录，再有人访问时从那里读回、放回上层，见"缓存"里的"Cache Reserve"（面板：域名 → 缓存 → 缓存设置 → Cache Reserve） |
 | `cache_deception_armor` | `on`（默认）/ `off` | 缓存欺骗防护（Cloudflare 的 Cache Deception Armor）：只凭路径扩展名缓存的应答（源站没给 `public` / `s-maxage`、也没有缓存规则），是 HTML 或 JSON 时不缓存；路径最后一段 `;` 后面的部分不算扩展名，带编码分隔符（`%2f`、`%5c`、`%3b`、`%3f`、`%23`、`%00`）的路径不按扩展名缓存。防的是 `/account/x.css`、`/account;x.css` 这种源站当作 `/account` 应答、却被当成静态文件存下来给下一个访客的路径。`off` 和以前一样 |
 | `cache_ignore_tracking_params` | bool（默认关） | 缓存键去掉跟踪参数（`utm_*`、`fbclid`、`gclid`、`dclid`、`msclkid`、`yclid`、`mc_eid`、`_ga`、`igshid`、`spm`）：不同推广链接共用一份副本。回源时照样带着这些参数，源站要是把它们写进页面，第一个访客链接里的值就会给所有人，所以默认不去掉 |
-| `cache_vary_headers` | 请求头名数组（默认空，最多 8 个，不分大小写） | 源站的应答在 `Vary` 里写了这些请求头时，每个取值各存一份（同一地址最多 16 份，先存的先走），没列出的照旧不缓存。给别的网站用的字体、脚本、图片填 `origin`：每个网站各有一份，带着给它的跨域响应头；像 S3 那样只在请求带 `Origin` 时才给跨域响应头的源站也能正确缓存。带 `Access-Control-Allow-Credentials: true` 的，要源站写明公开或有缓存规则才存。`Cookie`、`Authorization`、`User-Agent` 这类能认出访客的不能填（面板：域名 → 缓存 → 缓存键） |
-| `early_hints_links` | 字符串数组（默认空，最多 16 条） | 预加载提示：给这个域名的 HTML 页面（200 应答）加上 `Link` 头，见"预加载提示（代替 Early Hints）"（面板：域名 → 缓存 → 预加载提示） |
-| `image_resizing` | bool（默认关） | 图片缩放：`/cdn-cgi/image/<参数>/<路径>` 返回本站图片缩放、转换格式后的结果，见"图片缩放"（面板：域名 → 缓存 → 图片缩放） |
+| `cache_vary_headers` | 请求头名数组（默认空，最多 8 个，不分大小写） | 源站的应答在 `Vary` 里写了这些请求头时，每个取值各存一份（同一地址最多 16 份，先存的先走），没列出的照旧不缓存。给别的网站用的字体、脚本、图片填 `origin`：每个网站各有一份，带着给它的跨域响应头；像 S3 那样只在请求带 `Origin` 时才给跨域响应头的源站也能正确缓存。带 `Access-Control-Allow-Credentials: true` 的，要源站写明公开或有缓存规则才存。`Cookie`、`Authorization`、`User-Agent` 这类能认出访客的不能填（面板：域名 → 缓存 → 缓存设置 → 缓存键） |
+| `early_hints_links` | 字符串数组（默认空，最多 16 条） | 预加载提示：给这个域名的 HTML 页面（200 应答）加上 `Link` 头，见"预加载提示（代替 Early Hints）"（面板：域名 → 缓存 → 预加载与图片 → 预加载提示） |
+| `image_resizing` | bool（默认关） | 图片缩放：`/cdn-cgi/image/<参数>/<路径>` 返回本站图片缩放、转换格式后的结果，见"图片缩放"（面板：域名 → 缓存 → 预加载与图片 → 图片缩放） |
 | `api_shield_schema_action` / `api_shield_fallthrough_action` | `none`(默认) / `log` / `block` | 请求体不符合接口的 schema、请求不匹配任何登记的接口时怎么处理，见"API Shield" |
 | `session_affinity` | bool（默认关） | 会话保持：同一个访客地址总是从同一个源站地址开始（同名的地址不变时）；该地址检查失败或刚拒绝过连接时照常换下一个。各地址分到的比例由记录的 `origin.weight` 决定（见"高级回源"） |
-| `dns_transfer_to` | 地址或网段数组（默认空，最多 16 个） | 允许做区域传送（AXFR）的辅助名称服务器，如 `["192.0.2.53", "2001:db8:53::/48"]`，见"DNS：更多记录类型、辅助名称服务器、查询统计"（面板：域名 → DNS 记录 → 区域传送） |
+| `dns_transfer_to` | 地址或网段数组（默认空，最多 16 个） | 允许做区域传送（AXFR）的辅助名称服务器，如 `["192.0.2.53", "2001:db8:53::/48"]`，见"DNS：更多记录类型、辅助名称服务器、查询统计"（面板：域名 → DNS 记录 → DNSSEC 与区域传送 → 区域传送） |
 | `email_routing` | bool（默认关） | 启用该域名的电子邮件路由（需配合开启 `--smtp-listen` 的节点与 MX 记录） |
 | `decoy_subdomains` | bool（默认关） | 伪装子域：没有记录的名字也能解析，但边缘不应答（见"伪装子域"） |
 | `auto_firewall` 及 `auto_firewall_*` | 见"自动防火墙" | 按近期安全事件自动封禁地址、网络，或切到受攻击模式 |
 | `auto_level_restore` / `auto_level_until` | 字符串（默认空）/ unix 秒（默认 0） | 自动防火墙把域名切到受攻击模式期间自己记下的：恢复成哪个级别、到什么时候；不用手动设置 |
 | `error_pages` | 对象（默认 `{}`） | 自定义错误页：键为 `5xx` / `block` / `ratelimit` / `1xxx`，值为 HTML（见"自定义错误页"） |
-| `page_shield` | 对象（默认关） | 脚本监控：`{"enabled", "mode", "policy", "alerts"}`，见"Page Shield 脚本监控"（面板：域名 → 安全 → Page Shield 脚本监控） |
-| `managed_headers` | 数组（默认空） | 开着的托管改写的 id，见"托管改写（Managed Transforms）"（面板：域名 → 规则 → 托管改写） |
-| `hotlink_protection` / `hotlink_allowlist` | `off`(默认) / `on`；主机名数组（默认空，最多 32 个） | 防盗链：别的网站的页面引用这个域名的图片时回 403；白名单里的网站除外，见"Scrape Shield"（面板：域名 → 安全 → Scrape Shield） |
+| `page_shield` | 对象（默认关） | 脚本监控：`{"enabled", "mode", "policy", "alerts"}`，见"Page Shield 脚本监控"（面板：域名 → 安全 → 页面防护 → Page Shield 脚本监控） |
+| `managed_headers` | 数组（默认空） | 开着的托管改写的 id，见"托管改写（Managed Transforms）"（面板：域名 → 规则 → 改写 → 托管改写） |
+| `hotlink_protection` / `hotlink_allowlist` | `off`(默认) / `on`；主机名数组（默认空，最多 32 个） | 防盗链：别的网站的页面引用这个域名的图片时回 403；白名单里的网站除外，见"Scrape Shield"（面板：域名 → 安全 → 人机验证与机器人 → Scrape Shield） |
 | `email_obfuscation` | `off`(默认) / `on` | 邮箱地址混淆：HTML 页面里的邮箱地址改写成要由脚本还原的形式，见"Scrape Shield" |
 | `server_side_exclude` | `off`(默认) / `on` | 服务端排除：页面里 `<!--sse-->` 和 `<!--/sse-->` 之间的内容不发给可疑的访客，见"Scrape Shield" |
-| `ai_bots_protection` | `disabled`(默认) / `block` | 拦截名单里的 AI 爬虫（403），见"AI 爬虫控制"（面板：域名 → 安全 → AI 爬虫） |
+| `ai_bots_protection` | `disabled`(默认) / `block` | 拦截名单里的 AI 爬虫（403），见"AI 爬虫控制"（面板：域名 → 安全 → 人机验证与机器人 → AI 爬虫） |
 | `ai_bots_scope` | `all`(默认) / `training` | 拦截和 robots.txt 条目管全部 AI 爬虫，还是只管收集训练数据的（自有设置） |
 | `is_robots_txt_managed` | `false`(默认) / `true` | 托管 robots.txt：在源站的文件后面追加 AI 爬虫的禁止条目，源站没有就生成一份 |
 | `web_analytics` | `off`(默认) / `on` | 网页分析：HTML 页面加一行本站自带的统计脚本，按天汇总页面浏览，见"网页分析（Web Analytics）"（面板：域名 → 分析 → 网页分析） |
@@ -338,6 +338,8 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 ## 面板、节点与调度
 
 面板在管理 API 的根路径（`http://127.0.0.1:8787/`），设置了 `--panel-host` 时也可经边缘的 HTTPS 访问；用 API 令牌登录。
+
+面板里每个域名的每一类设置、每个节点、用户、列表、代理规则、隧道和人机验证组件都有自己的一页和自己的地址（`#/zone/{id}/security/bots`、`#/fleet/{节点名}`），刷新、收藏和发给别人都回到同一页；拆分以前的地址打开那一类的第一页。
 
 面板有中文和英文两种语言：默认跟随浏览器的语言（`zh` 开头为中文，其他为英文），顶栏和登录页的语言按钮可以切换，选择记在浏览器里（`localStorage` 的 `fucf_lang`）。面板以中文写成，英文词典在 `src/panel.html` 末尾的 `I18N_EN`；改了面板的中文文字后，运行 `node scripts/ui/panel-i18n.mjs` 列出缺英文的片段，`node --test scripts/ui/panel-i18n.test.mjs` 检查词典覆盖了全部文字。
 
@@ -378,7 +380,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
   | `URI` | `优先级 权重 "目标"` |
 
   `data` 写法仍只用于 SRV 和 CAA。已代理的名字上，HTTPS 查询由边缘回答自己的记录（通告 HTTP/3、HTTP/2），域名里填的 HTTPS 记录不会出现。
-- 域名设置 `dns_transfer_to`：允许做区域传送的辅助名称服务器地址或网段（`地址/前缀`），最多 16 个；面板：域名 → DNS 记录 → 区域传送（逗号分隔，留空为不允许）。
+- 域名设置 `dns_transfer_to`：允许做区域传送的辅助名称服务器地址或网段（`地址/前缀`），最多 16 个；面板：域名 → DNS 记录 → DNSSEC 与区域传送 → 区域传送（逗号分隔，留空为不允许）。
   - 只有 TCP 上的 AXFR（每个节点的 `--dns-listen`），没有 IXFR，也没有 TSIG：地址是唯一的凭据，所以尽量写辅助服务器的具体地址，别写大网段。
     不在列表里的地址、开启了 DNSSEC 的域名（签名是按查询在线做的，没有现成的签名可传）一律回答 `REFUSED`。
   - 传给辅助服务器的内容同样隐藏源站：代理的名字（域名没暂停时）不给它的 A/AAAA/CNAME，而是给出全部非加速节点的地址（TTL 300），因为辅助服务器上没有按访客调度。
@@ -404,7 +406,7 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
 域名设置 `mtls` 为 `on` 时，没有经验证的客户端证书的请求一律 403，在域名的 `/cdn-cgi/`、各种规则和回源之前就拒绝。明文 HTTP、HTTP/3 前置以及其他看不到证书的入口都按没有证书算，
 所以没配 `--mtls-ca` 的节点上这种域名拒绝所有人。面板自己的主机名和机群 ACME HTTP-01 质询的应答不受影响。
 不管这个设置开没开，规则里都能用 `cf.tls_client_auth.cert_verified`（或 `fcf.client_cert_verified`）判断；`/cdn-cgi/fucf-trace` 的 `client_cert=` 显示 `verified` 或 `none`。
-CA 是节点级的，不是域名级的：它签发的证书能通过所有开了 `mtls` 的域名。面板：域名 → SSL/TLS → 访客客户端证书。
+CA 是节点级的，不是域名级的：它签发的证书能通过所有开了 `mtls` 的域名。面板：域名 → SSL/TLS → 加密 → 访客客户端证书。
 
 ### 源站 CA
 
@@ -415,7 +417,7 @@ CA 有效期 20 年，名称约束在本域名，只签服务器证书（扩展�
 `POST /zones/{id}/origin_ca/sign` 签发：`hostnames`（或 `names`）1–50 个名字，必须是域名本身或其下的名字，通配符只能写在最前面（`*.example.com`），不能是 IP；
 `days`（或 `requested_validity`，必填）1–5475 天，到期时间超过 CA 的不签。返回 `certificate`、`private_key`（为这张证书新生成，平台不保存，只显示这一次）、`ca_certificate`、
 `hostnames`、`requested_validity` 和 `expires_on`。源站装上后，回源用 `ssl` = `full`；`strict` 只认公共 CA。API 令牌需要 SSL and Certificates 读/写权限。
-面板：域名 → SSL/TLS → 源站 CA。
+面板：域名 → SSL/TLS → 源站 → 源站 CA。
 
 ### TLS 指纹（JA4）
 
@@ -474,7 +476,7 @@ TLS 1.3 下按访客客户端的偏好选：支持它的浏览器就用它，TLS
 
 ### 自动质询可疑请求，和老实的程序
 
-`bot_fight_mode`（面板“安全”页的“自动质询可疑请求”，源码 `src/edge/botfight.rs`）不用写规则，按档位处理看起来不对劲的请求：
+`bot_fight_mode`（面板：域名 → 安全 → 人机验证与机器人 → 自动质询可疑请求，源码 `src/edge/botfight.rs`）不用写规则，按档位处理看起来不对劲的请求：
 
 | 档位 | 处理谁 |
 |------|--------|
@@ -497,7 +499,7 @@ User-Agent 谁都能写，所以这不是防爬手段：大量抓页面的交给
 
 ### 抓取限制
 
-`scrape_limit`（`off` 默认 / `log` 仅记录 / `on`；面板“安全”页的“抓取限制”，源码 `src/edge/scrapelimit.rs`）：谁读的页面远远超过这个站的正常访客，就先停它一会儿。
+`scrape_limit`（`off` 默认 / `log` 仅记录 / `on`；面板：域名 → 安全 → 人机验证与机器人 → 抓取限制，源码 `src/edge/scrapelimit.rs`）：谁读的页面远远超过这个站的正常访客，就先停它一会儿。
 没有要填的数字，每个节点按自己看到的流量随时算：
 
 - 只数网页：`GET` 得到 HTML（2xx）的才算，数的是 5 分钟里读了多少个它没看过的页面，一小时内看过的再看不算。接口的 JSON、WebSocket、POST、文件都不算，所以探针、webhook、API 客户端、反复看同一批页面的监控不在里面。
@@ -515,7 +517,7 @@ User-Agent 谁都能写，所以这不是防爬手段：大量抓页面的交给
 
 ### 反 AI 渗透保护
 
-`pentest_guard`（默认 `on`；面板“安全”页的“反 AI 渗透保护”，源码 `src/edge/pentestguard.rs`）：在网页里放一段中英文声明，说明站点的主人没有授权任何人对本站和它背后的程序做渗透测试，正在做的请立即停止。
+`pentest_guard`（默认 `on`；面板：域名 → 安全 → 人机验证与机器人 → 反 AI 渗透保护，源码 `src/edge/pentestguard.rs`）：在网页里放一段中英文声明，说明站点的主人没有授权任何人对本站和它背后的程序做渗透测试，正在做的请立即停止。
 
 - 默认看不到，读网页的 AI 能读到（读屏软件在页面最后也会读到）；`pentest_guard_visible` 开启后以一行小字出现在网页底部。
 - 只加在 `GET` 得到的完整 HTML 网页里，包括错误页、拦截页、验证页和管理面板。JSON、文件、WebSocket、HTML 片段、页面脚本发出的请求、iframe 里的页面、要保存成文件的页面（`Content-Disposition: attachment`）、`Cache-Control: no-transform` 的应答、2 MiB 以上的和 2 秒内没传完的页面（边生成边发的）不变；缓存里存的还是源站的原样。
@@ -771,7 +773,7 @@ ACME 账户密钥只保存在下单节点自己的数据目录里，不同步。
   全部节点都升到带这些字段的版本之后再用：旧版本读到规则时会丢掉它不认识的字段。
 - 为什么没缓存：请求日志的每条带 `cache_reason`（如 `not_static`、`private`、`set_cookie`，全部代码见 docs/api.md 的 Cache 一节）；`GET /zones/{id}/cache/analysis?fleet=1` 按原因和地址汇总
   （面板：域名 → 缓存 → 缓存分析）。数据就是各节点内存里的请求日志，看的时候才拉，平时不多记也不同步。
-- 预热：`POST /zones/{id}/cache/prefetch`（`{"files": [URL…]}`，一次最多 30 个；面板：域名 → 缓存 → 预热）让服务这个域名的每个节点先把这些地址取回来存好，回答每个节点存下没有、为什么没存。
+- 预热：`POST /zones/{id}/cache/prefetch`（`{"files": [URL…]}`，一次最多 30 个；面板：域名 → 缓存 → 清除与预热 → 预热）让服务这个域名的每个节点先把这些地址取回来存好，回答每个节点存下没有、为什么没存。
   只有照规则能缓存的才会存；不受防火墙、限速、人机验证和等候室影响，不进统计；要登录（Access）、客户端证书或签名才能看的取不到，也不会进缓存。刚做过清除时先等清除到了各节点再取。
 - 清除途中的请求：清除之前就开始回源的、被这次清除点到的应答不再存进缓存（内存和磁盘都是），不会把刚清掉的旧内容又存回去。
 - 源站应答带 `Age` 时，缓存时间扣掉它已经在别的缓存里待过的时间（`Age` 比缓存时间还长的照旧按缓存时间算）；续期的 `304` 改口说 `private` / `no-store` 时旧副本作废；事件流（`text/event-stream`）一律边收边发、不缓存。
@@ -1010,7 +1012,7 @@ API 令牌照旧可用（运维脚本、节点间同步、应急），拥有全�
 - **备用验证码**：只是两步验证的替补，没开两步验证就没有。开启时发 10 个，用一个失效一个；可随时重新生成（要密码），旧的全部作废。只存摘要，只显示一次。
 - **通行密钥（WebAuthn）**：可添加多个。两种用法：登录页"用通行密钥登录"（不输密码，要求密钥自己验证用户：指纹 / 面容 / PIN）；或输完密码后代替验证码。
   支持 ES256、RS256、EdDSA，校验来源、挑战、签名和计数器。只能在面板自己的 HTTPS 域名（`--panel-host`）或 `localhost` 下使用。
-- **会话**：30 天，令牌只存摘要；"账户与安全"里能看到每个会话的设备、IP、登录方式，并逐个下线。
+- **会话**：30 天，令牌只存摘要；"账户与安全 → 登录会话"里能看到每个会话的设备、IP、登录方式，并逐个下线。
 - **审计**：登录成败、改密码、两步验证和通行密钥的增删、用户管理、节点操作都有记录（最近 300 条，管理员可见）。
 - 管理员可以给别人重置密码、清除两步验证（对方丢了手机时）。
 - **域名归属（多租户）**：域名属于创建它的用户。不是管理员的用户（editor 和 viewer）只能看到、修改自己的域名，别人的域名在所有 `/zones/{id}/…` 接口上都按"域名不存在"返回 404，域名列表和总览统计也只算自己的。
@@ -1022,7 +1024,7 @@ API 令牌照旧可用（运维脚本、节点间同步、应急），拥有全�
 
 ## 机群与节点
 
-面板的"机群与节点"页（`GET /fleet`）把机群运维与边缘节点调度配置合为一页，逐台列出节点的详情：角色、IPv4/IPv6、负责大洲、分档限流配置与本周期用量/状态、程序版本和二进制摘要、是否支持滚动发布 / 是否在试运行、配置版本与同步状态、运行时长、最近报到时间、进程内存、主机内存、负载、边缘缓存占用、HTTP/3 前置及其证书到期时间、主机名 / 内核 / PID、监听地址。
+面板的"机群与节点"页（`GET /fleet`）管机群运维与边缘节点调度：先是所有节点的列表，点名字打开那台节点自己的页面；“调度画布”和“版本与更新”各是单独一页。节点的页面上有：角色、IPv4/IPv6、负责大洲、分档限流配置与本周期用量/状态、程序版本和二进制摘要、是否支持滚动发布 / 是否在试运行、配置版本与同步状态、运行时长、最近报到时间、进程内存、主机内存、负载、边缘缓存占用、HTTP/3 前置及其证书到期时间、主机名 / 内核 / PID、监听地址。
 每个节点大约每分钟把自身状态随上报带给其他对等节点。
 
 管理员可以在同一页添加 / 删除节点、编辑节点的调度大洲与三档流量限制（摘除 DNS / 开始限速 / 停服及周期与重置日），对节点下指令（`POST /fleet/{节点}/actions {"action": "restart" | "purge_cache"}`：本机立即执行，副本在 5 秒内取走执行），以及发布新版本、撤回并回退或仅忘掉当前发布，见下节。
@@ -1263,7 +1265,7 @@ Cursor（`~/.cursor/mcp.json` 或项目里的 `.cursor/mcp.json`）可以直接�
 
 ## API Shield
 
-登记一个域名的 API 接口，按接口检查请求（面板：域名 → 安全 → API Shield，接口 `/zones/{id}/api_gateway/...`，路径仿照 Cloudflare）。一个接口是一个方法、一个主机名和一个路径模板，如 `GET api.example.com /users/{id}`，可以带请求体的 JSON schema。
+登记一个域名的 API 接口，按接口检查请求（面板：域名 → 安全 → 接口与登录 → API Shield，接口 `/zones/{id}/api_gateway/...`，路径仿照 Cloudflare）。一个接口是一个方法、一个主机名和一个路径模板，如 `GET api.example.com /users/{id}`，可以带请求体的 JSON schema。
 
 - 匹配按主机名和方法分开。`{名字}` 必须占整段，匹配一段非空路径；其他段只匹配自己（区分大小写）。几个模板都能匹配时，最先出现不同的那一段是固定段的胜出：`/users/me` 先于 `/users/{id}`。请求路径先解码，去掉空段和 `.`，`..` 吃掉前一段，所以 `/api//users/`、`/%61pi/users` 都算 `/api/users`。匹配同一批请求的两个接口（`/u/{id}` 和 `/u/{name}`）不能同时存在。
 - 登记了接口的主机名，请求不匹配任何接口就是"未匹配"（规则字段 `cf.api_gateway.fallthrough_detected`）；没登记接口的主机名不受影响，`/cdn-cgi/` 和证书验证路径也不算。
@@ -1276,7 +1278,7 @@ Cursor（`~/.cursor/mcp.json` 或项目里的 `.cursor/mcp.json`）可以直接�
 
 ## 托管规则集
 
-域名设置 `waf`（面板：域名 → 安全 → 托管 WAF 规则集）开启时，每个请求按字段打分，而不是整段原文去匹配正则：
+域名设置 `waf`（面板：域名 → 安全 → 托管规则 → 托管 WAF 规则集）开启时，每个请求按字段打分，而不是整段原文去匹配正则：
 真实攻击照拦，正文里本来就满是 shell 命令、SQL、HTML 的请求（AI 接口的提示词、工具调用和输出）照常通过。
 
 - 拆字段：路径、每个查询参数（名和值）、请求头，正文按 `Content-Type` 拆：urlencoded 和 multipart 表单的每个字段
@@ -1351,7 +1353,7 @@ OAuth 跳回 localhost、带撇号的表单、CMS 文章、webhook、上传、XM
 
 ## 漏洞虚拟补丁
 
-按公开漏洞自动更新的防火墙规则（面板：账户主页 → 漏洞虚拟补丁；域名 → 安全 → 托管 WAF 规则集里可以单独关闭）。
+按公开漏洞自动更新的防火墙规则（面板：账户主页 → 漏洞虚拟补丁；域名 → 安全 → 托管规则 → 托管 WAF 规则集里可以单独关闭）。
 机群里同一时间只有一个节点（在线对等节点里的领头者，和 ACME、Workers Cron 是同一个）每 `interval_minutes` 分钟（默认 15）检查一次：
 
 - CISA 的 [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) 目录（JSON；美国政府作品，公有领域）：哪些 CVE 正在被在野利用，从什么时候开始；
@@ -1560,7 +1562,7 @@ WantedBy=multi-user.target
   就当公网 443 在前置手里，发 443；否则发本节点监听的端口。在线通告的 SNI 是面板的主机名（HAProxy 按 SNI 分流时一定会交给 fucf），转发的 SNI 是访客的主机名。
   以前一律发本节点监听的端口，HAProxy 后面的节点会去连别的节点的 18443，通告和转发都到不了：面板只看得到面板节点自己身上的连接，别的节点上的访客得到 530。
 - 节点记下每个隧道的客户端在自己这里最近一次连接尝试和最近一次失败（令牌能认出是哪个隧道时），保留 24 小时，随在线通告带给其他节点：
-  面板“隧道”页离线的隧道下面一行写最近一次的结果，“连接记录”列出每个节点的；API 在隧道的 `attempts` 字段（每个节点一项，`last` 和 `last_failure`）。
+  面板“隧道”页离线的隧道下面一行写最近一次的结果，隧道自己的页面里“连接记录”列出每个节点的；API 在隧道的 `attempts` 字段（每个节点一项，`last` 和 `last_failure`）。
 
 ### 排错：面板显示离线
 
@@ -1699,13 +1701,13 @@ WantedBy=multi-user.target
 
 ## 伪装子域
 
-域名设置 `decoy_subdomains`（面板：域名 → 安全 → 伪装子域）：开启后该域名下任何没有记录的名字都能解析——指向没有流量限制、其次流量配额最大的健康节点
+域名设置 `decoy_subdomains`（面板：域名 → 安全 → 页面防护 → 伪装子域）：开启后该域名下任何没有记录的名字都能解析——指向没有流量限制、其次流量配额最大的健康节点
 （不用仅加速节点），每个地址族一个地址——但都无法访问：HTTPS 握手失败，HTTP 直接断开。靠解析枚举子域就没有意义了。
 已有记录、通配记录、空非终端、子域委派和 Spectrum 应用不受影响。
 
 ## 自定义错误页
 
-域名设置 `error_pages`（面板：域名 → 安全 → 自定义错误页）：用自己的 HTML 替换边缘自己写的错误页。值是一个对象，键只能是下面四个，
+域名设置 `error_pages`（面板：域名 → 安全 → 页面防护 → 自定义错误页）：用自己的 HTML 替换边缘自己写的错误页。值是一个对象，键只能是下面四个，
 每个 HTML 最多 64 KiB（65536 字节，按 UTF-8 字节数算）；写成空字符串等于没设，用默认页。整个对象一次替换，`{}` 清空全部。
 
 | 键 | 替换哪种页面 |
@@ -1738,7 +1740,7 @@ curl -s -X PATCH "http://127.0.0.1:8787/client/v4/zones/$ZONE/settings/error_pag
 
 ## Page Shield 脚本监控
 
-域名设置 `page_shield`（面板：域名 → 安全 → Page Shield 脚本监控）：看这个域名的页面都加载了哪些脚本，新出现的第三方脚本能及时发现。
+域名设置 `page_shield`（面板：域名 → 安全 → 页面防护 → Page Shield 脚本监控）：看这个域名的页面都加载了哪些脚本，新出现的第三方脚本能及时发现。
 开启后，边缘给这个域名的每个 HTML 响应（`text/html`，不论状态码）加一条 CSP 头，浏览器把页面加载的外部脚本报告回本域名的
 `/cdn-cgi/script_monitor/report`，这里按脚本地址汇总，记下第一次、最近一次出现的时间和报告次数。
 
@@ -1882,7 +1884,7 @@ curl -s "$BASE/zones/$ZONE/web_analytics/summary?since=2026-01-01&until=2026-01-
 
 登录请求的密码做 SHA-1，和节点本地的泄露密码哈希表比对，结果只作为规则字段 `cf.waf.credential_check.password_leaked` 给规则用；
 边缘自己什么都不做，拦截、质询还是加个请求头让源站提醒用户改密码，由域名自己的规则决定。请求路径上不联网查询。
-面板：域名 → 安全 → 泄露凭据检测；接口 `/zones/{id}/leaked-credential-checks`（路径照 Cloudflare）。
+面板：域名 → 安全 → 接口与登录 → 泄露凭据检测；接口 `/zones/{id}/leaked-credential-checks`（路径照 Cloudflare）。
 
 ```
 GET    /zones/{id}/leaked-credential-checks     {"enabled", "paths", "username_fields", "password_fields", "table_entries"}
@@ -1925,7 +1927,7 @@ curl -s -X POST "http://127.0.0.1:8787/client/v4/zones/$ZONE/transform_rules" -H
 
 链接带上签名后，只对签名时的路径、在签名方定的时间之前有效：`https://example.com/private/report.pdf?verify=<过期时间>-<签名>`。
 密钥存在域名里，网站自己的程序用它生成链接，边缘检查这个域名的每个请求；没签名的请求怎么处理由规则决定，也可以列出必须签名的路径。
-面板：域名 → 安全 → 签名 URL；接口 `/zones/{id}/signed_urls`。
+面板：域名 → 安全 → 接口与登录 → 签名 URL；接口 `/zones/{id}/signed_urls`。
 
 ```
 GET    /zones/{id}/signed_urls                  {"param": "verify", "paths", "keys", "active_keys", "max_keys"}
@@ -2090,7 +2092,7 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
 
 ## 托管改写（Managed Transforms）
 
-一组固定的请求头 / 响应头改动，逐个开关，接口和 id 照 Cloudflare 的 Managed Transforms。面板：域名 → 规则 → 托管改写；
+一组固定的请求头 / 响应头改动，逐个开关，接口和 id 照 Cloudflare 的 Managed Transforms。面板：域名 → 规则 → 改写 → 托管改写；
 接口 `/zones/{id}/managed_headers`，存成域名设置 `managed_headers`（开着的 id 列表）。
 
 ```
