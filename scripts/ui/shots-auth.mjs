@@ -2,6 +2,7 @@
 //   node scripts/ui/shots-auth.mjs <origin e.g. http://auth.example.com:18080> <session cookie "name=value"> <out-dir>
 import { chromium } from "playwright";
 import { mkdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { readQr } from "../../workers/auth/read-qr.mjs";
 import { QR_DRAW_SCRIPT } from "../../workers/auth/worker.js";
 
@@ -249,7 +250,7 @@ console.log("this site only: ok");
       const [u, v] = [x - w / 2, y - h / 2], c = Math.floor((u * Math.cos(a) + v * Math.sin(a)) / k + m.length / 2), r = Math.floor((v * Math.cos(a) - u * Math.sin(a)) / k + m.length / 2);
       grey[y * w + x] = m[r] && m[r][c] ? 40 : Math.max(Math.abs(r - m.length / 2), Math.abs(c - m.length / 2)) < m.length / 2 + 4 ? 220 : 120;
     }
-    const film = `${out}/camera.y4m`;
+    const film = resolve(out, "camera.y4m"); // (Chromium opens no path with .. in it)
     writeFileSync(film, Buffer.concat([Buffer.from(`YUV4MPEG2 W${w} H${h} F10:1 Ip A1:1 C420jpeg\n`), ...[1, 2, 3].flatMap(() => [Buffer.from("FRAME\n"), grey])]));
     // (the full browser: the small headless one has no camera, nor the last switch)
     const seeing = await chromium.launch({ channel: "chromium", args: [`--host-resolver-rules=MAP ${host} 127.0.0.1:${new URL(origin).port || 80}`, "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-video-capture=${film}`,
