@@ -3384,18 +3384,23 @@ const work = {
   splice: [2000, (n) => { const a = []; for (let i = 0; i < n; i++) a.unshift({}); while (a.length) a.splice(0, 1); return a.length; }],
   oldest: [4000, (n) => { const m = new Map(); for (let i = 0; i < 2 * n; i++) { m.set(i, i); if (i >= n) m.delete(m.keys().next().value); } return m.size; }],
 };
-export default { fetch() {
-  const slow = [];
-  for (const [name, [n, f]] of Object.entries(work)) {
-    // (the best of a few: something else may run on this machine)
-    const time = (n) => { let best = Infinity; for (let i = 0; i < 4; i++) { const at = performance.now(); f(n); best = Math.min(best, performance.now() - at); } return best; };
-    const [one, four] = [time(n), time(4 * n)];
-    if (four > 10 * one + 5) slow.push(`${name}: ${one} ms, then ${four} ms`);
-  }
-  return Response.json(slow);
+export default { fetch(request) {
+  const name = new URL(request.url).pathname.slice(1);
+  if (!name) return Response.json(Object.keys(work));
+  const [n, f] = work[name];
+  // (the best of a few: something else may run on this machine)
+  const time = (n) => { let best = Infinity; for (let i = 0; i < 4; i++) { const at = performance.now(); f(n); best = Math.min(best, performance.now() - at); } return best; };
+  const [one, four] = [time(n), time(4 * n)];
+  return new Response(four > 10 * one + 5 ? `${one} ms, then ${four} ms` : "in proportion");
 } };"#;
-        let (status, _, body) = get(&rt, &edge, &store, &script_named("proportion", src), "https://p.example/");
-        assert_eq!((status, body.as_str()), (200, "[]"));
+        // each in a run of its own: all in one could use up a run's CPU time on a slow, busy machine
+        let script = script_named("proportion", src);
+        let names: Vec<String> = serde_json::from_str(&get(&rt, &edge, &store, &script, "https://p.example/").2).unwrap();
+        assert_eq!(names.len(), 8);
+        for name in names {
+            let (status, _, body) = get(&rt, &edge, &store, &script, &format!("https://p.example/{name}"));
+            assert_eq!((status, body.as_str()), (200, "in proportion"), "{name}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

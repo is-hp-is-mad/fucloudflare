@@ -5728,7 +5728,7 @@ async function viewAnalyticsEngine() {
       card("各节点的存储", "", fleetMiss(st.nodes) + table([
         { label: "节点", fmt: n => esc(n.node) },
         { label: "状态", fmt: n => (n.enabled ? '<span class="st ok">保存数据点</span>' : '<span class="st" title="加速节点不保存数据点，Worker 写的点会被丢弃">不保存</span>') },
-        { label: "已用", fmt: n => (n.enabled ? `${bytes(n.used_bytes)}<span class="sub">容量上限 ${bytes(n.max_bytes)}</span>` : '<span class="hint">—</span>') },
+        { label: "已用", fmt: n => (n.enabled ? `${bytes(n.used_bytes)}<span class="sub">容量上限 ${bytes(n.max_bytes)}</span>` : '<span class="hint">—</span>'), cls: "nw" },
         { label: "保留", fmt: n => (n.enabled ? `${esc(n.retention_days)} 天` : '<span class="hint">—</span>') },
         { label: "写入", fmt: n => num((n.counters || {}).written), cls: "num" },
         { label: "截断", fmt: n => num((n.counters || {}).truncated), cls: "num" },
