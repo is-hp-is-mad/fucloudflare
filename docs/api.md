@@ -3809,8 +3809,8 @@ discovery need only the issuer, `https://<host>`.
 
 Every app registered with the provider (an OAuth client, the panel's own
 `dashboard-fucloudflare` among them) has a sign-in policy. Administrators of
-the provider set it on its admin page (`admin_url`, the "Sign-in policy"
-button of each app), or with that page's own API: `POST https://<host>/admin/api`
+the provider set it on its admin pages (`admin_url`, "应用 / Apps", the page
+of each app), or with those pages' own API: `POST https://<host>/admin/api`
 with the page's session cookie, the same `Origin` and its `x-csrf-token`.
 The fleet's administrators also read and change it through the fleet's API
 (and so MCP: `fucf_auth_clients_list`, `fucf_auth_client_update`,
@@ -3845,8 +3845,8 @@ PKCE S256. The answer is the app as `GET` lists it, with `client_id` and
 this once; the old one stops working at once. The apps whose secret fucf
 itself keeps (`dashboard-fucloudflare`, the panel's single sign-on, and
 `fucf-access`) answer 403, a public app 409, an unknown one 404. The admin
-page has the same as its "重新生成密钥 / New secret" button on each
-confidential app.
+pages have the same as the "重新生成密钥 / New secret" button on each
+confidential app's page.
 
 `PATCH /auth_service/clients/{client_id}` changes the redirect URIs of an app
 that is there, as when it moves to another host: `redirect_uris` is the whole
@@ -3858,10 +3858,34 @@ The app keeps its id, its secret and its policy. The two apps fucf signs in with
 itself (`dashboard-fucloudflare`, `fucf-access`) can be given more addresses but
 keep those they have: a list without one of them answers 403. The answer is the
 app as `GET` lists it; 404 for an unknown one, 400 for an address that will not
-do. The admin page has the same as its "回调地址 / Redirect URIs" button on each
-app.
+do. The admin pages have the same as "回调地址 / Redirect URIs" on each app's
+page.
 
-The admin page's own API takes:
+The admin pages, for administrators only, each have an address of their own:
+
+```
+/admin, /admin/users          users: q, role=admin|user, way=password|passkey|oauth|oauth:<provider>|qr|none,
+                              mfa=on|off, email=verified|unverified|none, seen=yes|no (has a session),
+                              since=1|7|30|90|365 (joined in so many days),
+                              sort=new|old|name|name-z|email|email-z|seen|seen-z
+/admin/users/<user id>        one user: role, addresses, ways to sign in, two-step, sessions
+/admin/apps                   apps: q, kind=secret|public, who=all|list, mfa=off|if_present|required,
+                              consent=ask|always|skip, sort=old|new|name|name-z; ?add=1 adds one
+/admin/apps/<client_id>       one app: redirect URIs, secret, access & sign-in, remembered approvals
+/admin/providers              sign-in providers; ?add=linuxdo|github|google| adds one
+/admin/providers/<id>         one provider
+/admin/qr-codes               everybody's fixed sign-in codes: q, state=live|over, auto=yes|no, user=<user id>,
+                              sort=new|old|used|used-z
+/admin/registration           whether new accounts can be made
+```
+
+The lists take `per` (10, 25, 50 or 100; 25 when not given) and `page`; the
+database narrows and sorts them, so a page holds only the rows it shows. A
+value they do not know counts as not given. "Last sign-in" is read off the
+sessions that are still open (a session lasts 7 days). No page holds a hash, a
+secret or a session's id.
+
+Their own API takes:
 
 ```
 {"action": "client-policy", "id": "<client_id>",
@@ -3881,6 +3905,7 @@ The admin page's own API takes:
 {"action": "email-verify", "id": "<user id>", "email": "a@example.com", "verified": true}
 {"action": "email-add",    "id": "<user id>", "email": "a@example.com"}
 {"action": "email-remove", "id": "<user id>", "email": "a@example.com"}
+{"action": "qr-code-revoke", "id": "<code id>", "sessions": true}   anybody's fixed sign-in code; `sessions` also ends what it opened
 ```
 
 Every field may be left out (it keeps its value); an unknown method or

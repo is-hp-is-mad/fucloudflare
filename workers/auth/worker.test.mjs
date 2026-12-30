@@ -31,12 +31,12 @@ function makeKv() {
     async delete(key) {
       store.delete(String(key));
     },
-    async list({ prefix = "" } = {}) {
-      const keys = [];
-      for (const k of store.keys()) {
-        if (k.startsWith(prefix)) keys.push({ name: k });
-      }
-      return { keys, list_complete: true };
+    // as fucf lists: by name, at most 1000 at a time, each with when it ends
+    async list({ prefix = "", limit = 1000, cursor = "" } = {}) {
+      const now = Date.now() / 1000;
+      const names = [...store.keys()].filter((k) => k.startsWith(prefix) && k > cursor && !(store.get(k).exp <= now && store.get(k).exp)).sort();
+      const keys = names.slice(0, limit).map((k) => Object.assign({ name: k }, store.get(k).exp ? { expiration: Math.floor(store.get(k).exp) } : {}));
+      return names.length > limit ? { keys, list_complete: false, cursor: keys.at(-1).name } : { keys, list_complete: true };
     },
   };
 }
@@ -1229,7 +1229,7 @@ test("Apps: everybody by default, a list kept here, the app's own list behind an
   const listed = await admin({ action: "client-policy", allow_all: false, allow_list: ["ALICE"] });
   assert.equal(listed.status, 200);
   assert.equal((await listed.json()).warning, "admins_not_listed", "told that no administrator is on it");
-  assert.ok((await (await w.call("/admin", { headers: { cookie: boss } })).text()).includes("名单里没有管理员"));
+  for (const at of ["/admin/apps", "/admin/apps/dashboard-fucloudflare"]) assert.ok((await (await w.call(at, { headers: { cookie: boss } })).text()).includes("名单里没有管理员"), at);
   assert.ok(w.codeOf(await w.authorize(boss)), "administrators are not kept out by the list");
   assert.ok(w.codeOf(await w.authorize(alice)), "on the list (names match whatever their case)");
   const no = await w.authorize(carol);
@@ -1252,8 +1252,9 @@ test("Apps: everybody by default, a list kept here, the app's own list behind an
     assert.equal((await admin({ action: "client-policy", allow_url: "https://lists.example/allow", allow_url_auth: "Bearer s3cret" })).status, 200);
     assert.ok(w.codeOf(await w.authorize(carol)), "on the app's list");
     assert.deepEqual(seen.at(-1), ["https://lists.example/allow", "Bearer s3cret"]);
-    const page = await (await w.call("/admin", { headers: { cookie: boss } })).text();
-    assert.ok(!page.includes("s3cret") && page.includes('"has_auth":true'));
+    for (const at of ["/admin/apps", "/admin/apps/dashboard-fucloudflare"]) assert.ok(!(await (await w.call(at, { headers: { cookie: boss } })).text()).includes("s3cret"), at);
+    const page = await (await w.call("/admin/apps/dashboard-fucloudflare", { headers: { cookie: boss } })).text();
+    assert.match(page, /<label for="pol-auth">.*>已设置</);
     // what it serves is kept for a minute; a change of the settings drops it
     const calls = seen.length;
     assert.ok(w.codeOf(await w.authorize(carol)));
@@ -1273,7 +1274,7 @@ test("Apps: everybody by default, a list kept here, the app's own list behind an
   // taken off the list: the refresh token stops working
   const withBoss = await admin({ action: "client-policy", allow_list: ["boss"], allow_url: "" });
   assert.equal((await withBoss.json()).warning, undefined, "an administrator is on it now");
-  assert.ok(!(await (await w.call("/admin", { headers: { cookie: boss } })).text()).includes("名单里没有管理员"));
+  for (const at of ["/admin/apps", "/admin/apps/dashboard-fucloudflare"]) assert.ok(!(await (await w.call(at, { headers: { cookie: boss } })).text()).includes("名单里没有管理员"), at);
   const rt = await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: "dashboard-fucloudflare" }).toString() });
   assert.equal(rt.status, 400);
   assert.equal((await rt.json()).error_description, "access_revoked");
@@ -1550,7 +1551,7 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   assert.equal((await adminApi({ action: "provider-trust-email", id: "linuxdo", trust: true }, "")).status, 403, "the CSRF token is required");
   assert.equal((await adminApi({ action: "provider-trust-email", id: "Not An Id", trust: true })).status, 400);
   assert.equal((await adminApi({ action: "provider-trust-email", id: "linuxdo", trust: true })).status, 200);
-  assert.ok((await (await w.call("/admin", { headers: { cookie: boss } })).text()).includes("Email trusted"));
+  for (const at of ["/admin/providers", "/admin/providers/linuxdo"]) assert.ok((await (await w.call(at, { headers: { cookie: boss } })).text()).includes("Email trusted"), at);
   await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol.trusted@example.com" });
   assert.equal((await emailsOf(w, "carol"))["carol.trusted@example.com"][0], 1, "trusted: verified");
   assert.equal((await adminApi({ action: "provider-trust-email", id: "linuxdo", trust: false })).status, 200);
@@ -1582,10 +1583,11 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   assert.equal(dc.email, "dave.alt@example.com");
   assert.equal(dc.email_verified, true);
 
-  // the admin page lists each user's addresses and says what a list matches
-  const page = await (await w.call("/admin", { headers: { cookie: boss } })).text();
-  assert.ok(page.includes("dave.alt@example.com") && page.includes("added by an administrator") && page.includes("Mark verified"));
-  assert.ok(page.includes("verified email address") && page.includes("matches nothing"));
+  // a user's page lists their addresses, an app's says what its list matches
+  const page = await (await w.call("/admin/users/" + ids.dave, { headers: { cookie: boss } })).text();
+  assert.ok(page.includes("dave.alt@example.com") && page.includes("added by an administrator") && page.includes("Mark not verified"));
+  const appPage = await (await w.call("/admin/apps/dashboard-fucloudflare", { headers: { cookie: boss } })).text();
+  assert.ok(appPage.includes("verified email address") && appPage.includes("matches nothing"));
   // a provider's verified address signs in to the one account that has it verified, never to one
   // that only gave it at sign-up (whoever typed it there would get the account)
   await w.reg("eve");
@@ -1673,9 +1675,9 @@ test("Apps: an administrator turns the consent screen on and off for an existing
   // the panel's own app starts without a consent screen, and the form shows that
   assert.equal(await trustedOf(), 1);
   assert.ok(w.codeOf(await w.authorize(alice)));
-  const page = await (await w.call("/admin", { headers: { cookie: boss } })).text();
-  assert.ok(page.includes('name="pol-consent"') && page.includes("每次授权都问"));
-  assert.match(page, /"dashboard-fucloudflare":\{[^}]*"trusted":true,"consent":"skip","builtin":true/);
+  const page = await (await w.call("/admin/apps/dashboard-fucloudflare", { headers: { cookie: boss } })).text();
+  assert.ok(page.includes("每次授权都问") && page.includes("这是面板自己的应用"));
+  assert.match(page, /name="pol-consent" value="skip" autocomplete="off" checked/);
 
   // other changes leave it as it is
   assert.equal((await admin({ action: "client-policy", allow_all: true })).status, 200);
@@ -1788,9 +1790,9 @@ test("Consent screen: asked on every authorization by default; \"remember in thi
   // the admin page counts them per app and clears them all
   const again = (await answer(alice, await at(alice), { remember: "1" })).headers.get("set-cookie").split(";")[0];
   assert.ok(codeIn(await at(alice + "; " + again)));
-  const page = await (await w.call("/admin", { headers: { cookie: boss } })).text();
+  const page = await (await w.call("/admin/apps/" + app.client_id, { headers: { cookie: boss } })).text();
   assert.ok(page.includes('data-act="client-skips-clear"') && page.includes("清除记住的授权（1）"));
-  assert.ok(page.includes('name="pol-consent"') && page.includes(`"consent":"ask"`));
+  assert.match(page, /name="pol-consent" value="ask" autocomplete="off" checked/);
   const cleared = await admin({ action: "client-skips-clear", id: app.client_id });
   assert.equal((await cleared.json()).cleared, 1);
   assert.ok(await isPage(await at(alice + "; " + again)));
@@ -2060,10 +2062,11 @@ test("OpenID Connect: an app made by fucf, signed in to the way Komari's generic
 
   // the admin page offers a new secret for the confidential app only
   await env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE id = ?").bind(kim.id).run();
-  const page = await (await worker.fetch(new Request(base + "/admin", { headers: { cookie } }), env, {})).text();
-  assert.ok(page.includes(`data-act="client-secret-reset" data-id="${app.client_id}"`));
-  assert.ok(!page.includes(`data-act="client-secret-reset" data-id="${pub2.client_id}"`));
-  assert.ok(!page.includes(`data-act="client-secret-reset" data-id="dashboard-fucloudflare"`));
+  for (const [id, offered] of [[app.client_id, true], [pub2.client_id, false], ["dashboard-fucloudflare", false]]) {
+    const page = await worker.fetch(new Request(base + "/admin/apps/" + id, { headers: { cookie } }), env, {});
+    assert.equal(page.status, 200);
+    assert.equal((await page.text()).includes(`data-act="client-secret-reset" data-id="${id}"`), offered, id);
+  }
 });
 
 test("an app's redirect URIs can be changed: the old address is refused at once, waiting requests included; fucf's own apps only gain some", async () => {
@@ -2132,10 +2135,14 @@ test("an app's redirect URIs can be changed: the old address is refused at once,
     assert.deepEqual([more.status, (await more.json()).client.redirect_uris], [200, ["https://other.example/cb", own]], id);
   }
 
-  // the admin page: the button on each app, and only an administrator with the page's token may
+  // the admin page: the addresses on each app's page, and only an administrator with the page's token may
   await env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'kim'").run();
-  const page = await (await worker.fetch(new Request(base + "/admin", { headers: { cookie } }), env, {})).text();
-  for (const id of [app.client_id, "dashboard-fucloudflare", "fucf-access"]) assert.ok(page.includes(`data-act="uris-edit" data-id="${id}"`), id);
+  let page = "";
+  for (const id of [app.client_id, "dashboard-fucloudflare", "fucf-access"]) {
+    page = await (await worker.fetch(new Request(base + "/admin/apps/" + id, { headers: { cookie } }), env, {})).text();
+    assert.ok(page.includes(`data-form="client-update" data-id="${id}"`), id);
+    assert.equal(page.includes("面板或 Access 的登录要用到现有的地址"), id !== app.client_id, id);
+  }
   const csrf = /csrfToken = "([^"]+)"/.exec(page)[1];
   const post = (headers) => worker.fetch(new Request(base + "/admin/api", {
     method: "POST", headers: Object.assign({ "content-type": "application/json", origin: base, cookie }, headers),
@@ -3225,4 +3232,205 @@ test("A session opened with a code that links a provider stays one of that code;
     assert.equal(await whoIs(w, links.cookies()), null);
     assert.ok(await whoIs(w, own.cookies()));
   } finally { globalThis.fetch = real; }
+});
+
+// ---- The administrators' pages: a page for each tab, user, app and provider ----
+
+const ADMIN_PAGES = ["/admin", "/admin/", "/admin/users", "/admin/apps", "/admin/apps?add=1", "/admin/apps/dashboard-fucloudflare", "/admin/providers", "/admin/providers?add=github",
+  "/admin/providers?add=", "/admin/qr-codes", "/admin/registration", "/admin/users/nobody", "/admin/nothing", "/admin/users/a/b", "/admin/users/%E0%A4%A"];
+
+// A service with some thousand accounts, and beside it the same as plain objects.
+async function crowd(n = 3000) {
+  const w = policyWorld();
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const bossId = (await w.env.AUTH_DB.prepare("SELECT id FROM users").first()).id;
+  const now = Math.floor(Date.now() / 1000), db = w.env.AUTH_DB, all = [];
+  let seed = 7;
+  const dice = (k) => (seed = (seed * 48271) % 2147483647) % k;
+  const put = [];
+  for (let i = 0; i < n; i++) {
+    const u = { id: "u" + String(i).padStart(5, "0"), name: dice(5) ? `${["Ann", "bob", "陈", "Eve", "zoe"][dice(5)]} ${i}` : null, username: `user_${i}`, email: dice(10) ? `p${i}@${["one", "two"][dice(2)]}.example` : null,
+      role: dice(50) ? "user" : "admin", created_at: now - dice(400) * 86400 - 5, totp: dice(4) ? 0 : 1, password: !!dice(3), passkey: !dice(5), linked: [], extra: dice(20) ? "" : `other${i}@three.example`, verified: !dice(2), at: 0 };
+    if (!dice(4)) u.linked.push("linuxdo");
+    if (!dice(6)) u.linked.push("github");
+    put.push(db.prepare("INSERT INTO users (id, email, username, name, role, password_hash, totp_secret, totp_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(u.id, u.email, u.username, u.name, u.role, u.password ? "HASH-" + i : null, u.totp ? "TOTPSECRET" + i : null, u.totp, u.created_at, now));
+    if (u.email) put.push(db.prepare("INSERT INTO user_emails (user_id, email, verified, source, created_at) VALUES (?, ?, ?, 'register', ?)").bind(u.id, u.email, u.verified ? 1 : 0, now));
+    if (u.extra) put.push(db.prepare("INSERT INTO user_emails (user_id, email, verified, source, created_at) VALUES (?, ?, 1, 'admin', ?)").bind(u.id, u.extra, now));
+    if (u.passkey) put.push(db.prepare("INSERT INTO passkeys (id, user_id, public_key_b64, created_at) VALUES (?, ?, 'KEY', ?)").bind("pk" + i, u.id, now));
+    for (const p of u.linked) put.push(db.prepare("INSERT INTO federated_identities (id, user_id, provider, provider_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)").bind(p + i, u.id, p, String(i), now, now));
+    if (!dice(3)) for (const ago of [dice(600000), dice(600000)]) {
+      const sid = `SID${i}x${ago}`;
+      u.at = Math.max(u.at, now - ago);
+      await w.env.AUTH_KV.put(`sess_idx:${u.id}:${sid}`, JSON.stringify({ sid, ua: "Mozilla/5.0 (Windows NT 10.0) Chrome/150", ip: "192.0.2.7", created_at: now - ago }), { expirationTtl: 7 * 86400 - ago });
+    }
+    all.push(u);
+  }
+  await db.batch(put);
+  const get = (path, cookie = boss) => w.call(path, { headers: cookie ? { cookie } : {} });
+  // the users a page lists, in order, and how many it says there are
+  const listed = async (query) => {
+    const r = await get("/admin/users" + query);
+    assert.equal(r.status, 200, query);
+    const html = await r.text();
+    return { html, ids: [...html.matchAll(/<tr data-href="\/admin\/users\/([^"]+)"/g)].map((m) => m[1]), total: Number((/共 (\d+) 个/.exec(html) || [0, 0])[1]) };
+  };
+  return { ...w, boss, bossId, all, now, get, listed };
+}
+
+test("Administration: users are listed a page at a time, narrowed and sorted by the database; every filter agrees with a plain count over 3000 accounts", async () => {
+  const w = await crowd(), { all, now } = w;
+  const first = await w.listed("");
+  assert.equal(first.ids.length, 25);
+  assert.equal(first.total, 3001);
+  assert.equal(first.ids[0], w.bossId, "the newest first");
+  assert.ok(first.html.length < 90000, "a page holds its own rows only: " + first.html.length);
+  assert.deepEqual((await w.listed("?page=2&per=10")).ids.length, 10);
+  // every page once: nobody twice, nobody missing
+  const seen = [];
+  for (let p = 1; p <= 31; p++) seen.push(...(await w.listed(`?per=100&page=${p}`)).ids);
+  assert.equal(new Set(seen).size, 3001);
+  assert.equal(seen.length, 3001);
+  assert.deepEqual((await w.listed("?per=100&page=999")).ids, (await w.listed("?per=100&page=31")).ids, "past the end: the last page");
+  assert.equal((await w.listed("?per=100000&page=-3&sort=x&role=root&mfa=2")).ids.length, 25, "what it does not know counts as not given");
+
+  const name = (u) => u.name || u.username;
+  const rules = {
+    "role=admin": (u) => u.role === "admin", "role=user": (u) => u.role === "user", "mfa=on": (u) => u.totp, "mfa=off": (u) => !u.totp,
+    "email=none": (u) => !u.email, "email=verified": (u) => u.email && u.verified, "email=unverified": (u) => u.email && !u.verified,
+    "way=password": (u) => u.password, "way=passkey": (u) => u.passkey, "way=oauth": (u) => u.linked.length, "way=oauth:github": (u) => u.linked.includes("github"),
+    "way=none": (u) => !u.password && !u.passkey && !u.linked.length, "way=qr": () => false,
+    "since=7": (u) => u.created_at >= now - 7 * 86400, "since=90": (u) => u.created_at >= now - 90 * 86400, "seen=yes": (u) => u.at, "seen=no": (u) => !u.at,
+    "q=ANN": (u) => /ann/i.test(name(u)), "q=two.example": (u) => /two/.test(u.email), "q=three.example": (u) => u.extra, "q=user_12": (u) => u.username.startsWith("user_12"), "q=%25": () => false, "q=_": () => true, "q=u00042": (u) => u.id === "u00042",
+    [`q=${encodeURIComponent("陈")}`]: (u) => name(u).startsWith("陈"),
+  };
+  const boss = { id: w.bossId, name: "boss", username: "boss", email: "boss@example.com", role: "admin", created_at: now, password: true, linked: [], verified: false, at: now };
+  const people = [...all, boss];
+  const keys = Object.keys(rules), pairs = [];
+  for (let i = 0; i < keys.length; i++) pairs.push([keys[i]], [keys[i], keys[(i * 7 + 3) % keys.length]], [keys[i], keys[(i * 5 + 1) % keys.length], keys[(i * 11 + 8) % keys.length]]);
+  for (const some of pairs) {
+    if (new Set(some.map((k) => k.split("=")[0])).size < some.length) continue;
+    const want = people.filter((u) => some.every((k) => rules[k](u) && !(k === "q=_" && u === boss)));
+    const got = await w.listed("?" + some.join("&") + "&per=100");
+    assert.equal(got.total, want.length, some.join(" + "));
+    assert.equal(got.ids.length, Math.min(100, want.length), some.join(" + "));
+    const ids = new Set(want.map((u) => u.id));
+    assert.ok(got.ids.every((id) => ids.has(id)), some.join(" + "));
+  }
+  // the orders
+  const by = async (sort) => (await w.listed(`?sort=${sort}&per=100`)).ids.map((id) => people.find((u) => u.id === id));
+  const sorted = (list, key, down) => list.every((u, i) => !i || (down ? key(list[i - 1]) >= key(u) : key(list[i - 1]) <= key(u)));
+  assert.ok(sorted(await by("old"), (u) => u.created_at) && sorted(await by("new"), (u) => u.created_at, true));
+  assert.ok(sorted(await by("name"), (u) => name(u).toLowerCase()) && sorted(await by("name-z"), (u) => name(u).toLowerCase(), true));
+  assert.ok(sorted(await by("email"), (u) => u.email) && sorted(await by("email-z"), (u) => u.email, true));
+  assert.ok(sorted((await by("seen")).filter((u) => u !== boss), (u) => Math.round(u.at / 3), true));
+  assert.ok((await by("seen-z")).every((u) => !u.at));
+  // links keep what the list is narrowed to, and go back to its first page when that changes
+  const some = await w.listed("?role=user&per=10&page=3&sort=name");
+  assert.ok(some.html.includes('href="/admin/users?role=user&amp;per=10&amp;sort=name&amp;page=4"') || some.html.includes('href="/admin/users?role=user&amp;sort=name&amp;per=10&amp;page=4"'), "the next page");
+  assert.ok(some.html.includes('value="/admin/users?role=user&amp;sort=name&amp;per=50"'), "another size of page");
+  assert.ok(some.html.includes('<option value="user" data-zh="普通用户" data-en="Regular users" selected>'));
+  assert.ok((await w.listed("?q=nobody-at-all")).html.includes("没有符合条件的"));
+});
+
+test("Administration: only administrators get any of its pages; no page holds a hash, a secret or a session's id; what people typed stays text", async () => {
+  const w = await crowd(40);
+  const evil = '"><script>alert(1)</script>';
+  await w.env.AUTH_DB.prepare("UPDATE users SET name = ?, username = ?, email = ? WHERE id = 'u00001'").bind(evil, evil + "n", evil + "@x.example").run();
+  await w.env.AUTH_DB.prepare("INSERT INTO federated_identities (id, user_id, provider, provider_user_id, username, email, created_at, updated_at) VALUES ('evil', 'u00001', 'gone', 'x', ?, ?, 1, 1)").bind(evil, evil).run();
+  await w.env.AUTH_DB.prepare("INSERT INTO passkeys (id, user_id, name, public_key_b64, created_at) VALUES ('evil', 'u00001', ?, 'KEY', 1)").bind(evil).run();
+  await w.env.AUTH_DB.prepare("INSERT INTO qr_codes (id, user_id, name, secret_hash, created_at, auto) VALUES ('evilcode', 'u00001', ?, 'CODEHASH', 1, 1)").bind(evil).run();
+  await w.env.AUTH_KV.put("sess_idx:u00001:SIDevil", JSON.stringify({ sid: "SIDevil", ua: evil, ip: evil, via: "code:" + evil, created_at: 1 }), { expirationTtl: 3600 });
+  await w.env.AUTH_DB.prepare("INSERT INTO oauth_providers (id, name, authorize_url, token_url, userinfo_url, client_id, client_secret, scopes, enabled, created_at) VALUES ('evil', ?, 'https://a.example/', 'https://a.example/', 'https://a.example/', ?, 'PROVIDERSECRET', ?, 1, 1)").bind(evil, evil, evil).run();
+  const post = (cookie, token, data) => w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie, "x-csrf-token": token }, body: JSON.stringify(data) });
+  const token = await w.csrfOf(w.boss, "/admin");
+  const app = await (await post(w.boss, token, { action: "client-create", name: evil, redirect_uris: ["https://a.example/cb"], confidential: true })).json();
+  assert.equal((await post(w.boss, token, { action: "client-policy", id: app.client_id, allow_all: false, allow_list: [evil], allow_url: "https://a.example/list", allow_url_auth: "Bearer APPAUTH", login_methods: ["oauth:gone"], mfa_methods: ["oauth:gone"] })).status, 200);
+  const hash = (await w.env.AUTH_DB.prepare("SELECT client_secret_hash AS h FROM oauth_clients WHERE client_id = ?").bind(app.client_id).first()).h;
+
+  const pages = [...ADMIN_PAGES, "/admin/users/u00001", "/admin/users/" + w.bossId, "/admin/apps/" + app.client_id, "/admin/providers/evil", "/admin/qr-codes?user=u00001",
+    ...["users", "apps", "qr-codes"].map((p) => `/admin/${p}?q=${encodeURIComponent(evil)}`), `/admin/users?way=oauth:evil`, `/admin/users?seen=yes&sort=seen`, `/admin/qr-codes?user=${encodeURIComponent(evil)}`];
+  const alice = await w.reg("alice");
+  const bossSid = w.boss.split("=")[1];
+  for (const at of pages) {
+    const out = await w.call(at);
+    assert.equal(out.status, 302, at);
+    const to = new URL(out.headers.get("location"));
+    assert.equal(to.pathname, "/login");
+    assert.equal(to.searchParams.get("return_to"), new URL(w.base + at).pathname + new URL(w.base + at).search, "signed in, one is back at " + at);
+    const no = await w.get(at, alice);
+    assert.equal(no.status, 403, at);
+    assert.ok(!(await no.text()).includes("u0000"), at);
+    const yes = await w.get(at), html = await yes.text();
+    assert.equal(yes.status, /nobody|nothing|\/a\/b|%E0/.test(at) ? 404 : 200, at);
+    assert.equal(yes.headers.get("cache-control"), "no-store");
+    for (const secret of ["HASH-", "TOTPSECRET", "CODEHASH", "PROVIDERSECRET", "APPAUTH", "SID", hash, app.client_secret, bossSid, "public_key"]) assert.ok(!html.includes(secret), `${at} holds ${secret}`);
+    assert.ok(!html.includes("<script>alert"), at + ": markup somebody typed");
+    // the page's own script is a script
+    for (const [, js] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) new Function(js);
+    assert.equal((html.match(/aria-current="page"/g) || []).length >= (at.includes("nothing") ? 0 : 1), true, at);
+  }
+  // an app's page keeps ways of signing in through a provider that is gone, for the next save
+  const one = await (await w.get("/admin/apps/" + app.client_id)).text();
+  assert.match(one, /class="lm-m" data-m="oauth:gone" checked/);
+  assert.match(one, /class="mm-m" data-m="oauth:gone" checked/);
+  assert.equal((await w.call("/admin/users", { method: "POST", headers: { cookie: w.boss, origin: w.base } })).status, 404, "the pages only show");
+  assert.equal((await w.get("/admin/api")).status, 404);
+});
+
+test("Administration: apps and codes are narrowed like users; an administrator revokes anybody's code, with or without what it opened", async () => {
+  const w = await crowd(30), db = w.env.AUTH_DB;
+  const token = await w.csrfOf(w.boss, "/admin");
+  const post = (data, cookie = w.boss, csrf = token) => w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie, "x-csrf-token": csrf }, body: JSON.stringify(data) });
+  for (let i = 0; i < 60; i++) await db.prepare("INSERT INTO oauth_clients (client_id, client_secret_hash, name, redirect_uris, created_at, trusted, consent_mode, allow_all, allow_list, mfa_policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .bind("app_" + i, i % 2 ? "x" : null, "App " + i, JSON.stringify([`https://a${i}.example/cb`]), 1000 + i, i % 5 ? 0 : 1, i % 3 ? "ask" : "always", i % 4 ? 1 : 0, '["bob"]', ["off", "if_present", "required"][i % 3]).run();
+  const count = async (at) => Number((/共 (\d+) 个/.exec(await (await w.get(at)).text()) || [0, 0])[1]);
+  const of = (fn) => Array.from({ length: 60 }, (_, i) => i).filter(fn).length;
+  assert.equal(await count("/admin/apps"), 61);
+  assert.equal(await count("/admin/apps?kind=secret"), 30);
+  assert.equal(await count("/admin/apps?kind=public"), 31);
+  assert.equal(await count("/admin/apps?who=list"), 15);
+  assert.equal(await count("/admin/apps?mfa=required&who=all"), of((i) => i % 3 === 2 && i % 4));
+  assert.equal(await count("/admin/apps?consent=skip"), 13);
+  assert.equal(await count("/admin/apps?consent=always"), of((i) => i % 5 && i % 3 === 0));
+  assert.equal(await count("/admin/apps?consent=ask"), of((i) => i % 5 && i % 3));
+  assert.equal(await count("/admin/apps?q=a17.example"), 1);
+
+  const now = Math.floor(Date.now() / 1000);
+  const code = (id, user, more = {}) => { const c = Object.assign({ auto: 0, expires_at: 0, max_uses: 0, uses: 0 }, more); return db.prepare("INSERT INTO qr_codes (id, user_id, name, secret_hash, created_at, auto, expires_at, max_uses, uses) VALUES (?, ?, ?, 'h', ?, ?, ?, ?, ?)").bind(id, user, "code " + id, now - 100, c.auto, c.expires_at, c.max_uses, c.uses).run(); };
+  await code("one", "u00003"); await code("two", "u00003", { auto: 1 }); await code("late", "u00004", { expires_at: now - 5 }); await code("spent", "u00004", { max_uses: 5, uses: 5 }); await code("left", "u00005", { max_uses: 5, uses: 4, expires_at: now + 500 });
+  assert.equal(await count("/admin/qr-codes"), 5);
+  assert.equal(await count("/admin/qr-codes?state=live"), 3);
+  assert.equal(await count("/admin/qr-codes?state=over"), 2);
+  assert.equal(await count("/admin/qr-codes?auto=yes"), 1);
+  assert.equal(await count("/admin/qr-codes?user=u00003&auto=no"), 1);
+  assert.equal(await count("/admin/qr-codes?q=user_4"), 2);
+  assert.equal(await count("/admin/users?way=qr"), 3);
+  // two sessions of its owner, one opened with the code
+  for (const [sid, by] of [["s1", { id: "two", made: now - 100 }], ["s2", null]]) {
+    await w.env.AUTH_KV.put("session:" + sid, JSON.stringify(Object.assign({ sid, user_id: "u00003", csrf_token: "c", expires_at: now + 1000 }, by ? { code: by } : {})), { expirationTtl: 1000 });
+    await w.env.AUTH_KV.put("sess_idx:u00003:" + sid, JSON.stringify(Object.assign({ sid, created_at: now }, by ? { code: by } : {})), { expirationTtl: 1000 });
+  }
+  const alice = await w.reg("alice");
+  assert.equal((await post({ action: "qr-code-revoke", id: "two", sessions: true }, alice, await w.csrfOf(alice))).status, 403, "administrators only");
+  assert.equal((await post({ action: "qr-code-revoke", id: "two", sessions: true }, w.boss, "x")).status, 403, "the page's token is required");
+  assert.deepEqual(await (await post({ action: "qr-code-revoke", id: "one" })).json(), { ok: true, ended: 0 });
+  assert.equal((await w.get("/account", "fucf_auth_sid=s1")).status, 200, "left as they are unless asked");
+  assert.deepEqual(await (await post({ action: "qr-code-revoke", id: "two", sessions: true })).json(), { ok: true, ended: 1 });
+  assert.equal((await w.get("/account", "fucf_auth_sid=s1")).status, 302, "what it opened is over");
+  assert.equal((await w.get("/account", "fucf_auth_sid=s2")).status, 200, "the owner's other session is not");
+  assert.equal((await post({ action: "qr-code-revoke", id: "two" })).status, 404);
+  assert.equal(await count("/admin/qr-codes"), 3);
+  // fucf's own way in (its API) does not get this action
+  const inside = await worker.fetch(new Request(w.base + "/admin/api", { method: "POST", headers: { "content-type": "application/json", "x-fucf-internal": "k".repeat(40) }, body: JSON.stringify({ action: "qr-code-revoke", id: "left" }) }), Object.assign({}, w.env, { FUCF_INTERNAL_KEY: "k".repeat(40) }), {});
+  assert.equal(inside.status, 400);
+});
+
+test("Administration: a request waiting for the administrator's yes shows on every one of its pages", async () => {
+  const w = await crowd(3), db = w.env.AUTH_DB, now = Math.floor(Date.now() / 1000);
+  assert.ok(!(await (await w.get("/admin/apps")).text()).includes('id="qr-waiting"'), "no codes, nothing to wait for");
+  await db.prepare("INSERT INTO qr_codes (id, user_id, name, secret_hash, created_at) VALUES ('mine', ?, '床头', 'h', ?)").bind(w.bossId, now).run();
+  await db.prepare("INSERT INTO qr_logins (id, kind, status, browser_hash, code_id, user_id, return_to, created_at, expires_at) VALUES ('waits', 'fixed', 'scanned', 'b', 'mine', ?, '/account', ?, ?)").bind(w.bossId, now, now + 200).run();
+  for (const at of ADMIN_PAGES) assert.ok((await (await w.get(at)).text()).includes('paint([{"id":"waits"'), at);
 });
