@@ -2863,7 +2863,11 @@ test("A fixed code that needs no yes signs a device in by its press alone; witho
     assert.equal((await tv.call(path, { code: code.said }, { origin: "https://evil.example" })).status, 403, "nor from another site: " + path);
   }
 
-  const a = await jsonCall(tv, "/qr/k/ask", { code: code.said });
+  // a page that could not say beforehand what the press does says it now
+  const first = await jsonCall(tv, "/qr/k/ask", { code: code.said });
+  assert.deepEqual(first, { http: 409, error: "qr_signs_in", auto: true, account: "a***e" });
+  assert.equal((await qrIds(w)).length, 0);
+  const a = await jsonCall(tv, "/qr/k/ask", { code: code.said, direct: true });
   assert.deepEqual([a.http, a.auto, a.number, a.account], [200, true, undefined, "a***e"]);
   assert.equal((await qrBrowserIn(w).finish(a.id)).http, 409, "only the browser that asked collects it");
   assert.equal((await tv.poll(a.id)).status, "approved");
@@ -2888,7 +2892,7 @@ test("A fixed code that needs no yes signs a device in by its press alone; witho
   assert.equal((await w.post(alice, "/account/qr/auto", { id: asks.id, on: true })).status, 200);
   assert.equal((await tv.poll(b.id)).status, "scanned", "what waited before still waits");
   const pad = qrBrowserIn(w, { ip: "192.0.2.10" });
-  const c = await jsonCall(pad, "/qr/k/ask", { code: asks.said });
+  const c = await jsonCall(pad, "/qr/k/ask", { code: asks.said, direct: true });
   assert.equal(c.auto, true);
   await (await qrPhone(w, alice, b.id)).post("/qr/approve", { number: b.number });
   assert.equal((await w.post(alice, "/account/qr/auto", { id: asks.id, on: false })).status, 200);
@@ -2902,19 +2906,29 @@ test("A fixed code that needs no yes signs a device in by its press alone; witho
     prepare: (sql) => (/^SELECT \* FROM qr_codes WHERE id/.test(sql) ? { bind: () => ({ first: async () => Object.assign({}, stale, { auto: 1 }) }) } : real.prepare(sql)),
     batch: (x) => real.batch(x), exec: (x) => real.exec(x),
   });
-  assert.equal((await jsonCall(qrBrowserIn(w, { ip: "192.0.2.11" }), "/qr/k/ask", { code: asks.said })).error, "qr_no_longer_auto");
+  assert.equal((await jsonCall(qrBrowserIn(w, { ip: "192.0.2.11" }), "/qr/k/ask", { code: asks.said, direct: true })).error, "qr_no_longer_auto");
+  w.env.AUTH_DB = real;
+
+  // and one that has not heard of a code yet lets its device in all the same
+  w.env.AUTH_DB = Object.assign(Object.create(null), {
+    prepare: (sql) => (/^SELECT .*FROM qr_codes/.test(sql) ? { bind: () => ({ first: async () => null, all: async () => ({ results: [] }) }) } : real.prepare(sql)),
+    batch: (x) => real.batch(x), exec: (x) => real.exec(x), withSession: () => real,
+  });
+  const quick = qrBrowserIn(w, { ip: "192.0.2.14" });
+  const soon = await jsonCall(quick, "/qr/k/ask", { code: code.said, direct: true });
+  assert.deepEqual([soon.http, soon.auto, (await quick.finish(soon.id)).http], [200, true, 200]);
   w.env.AUTH_DB = real;
 
   // its limits hold: uses, end, and the number of requests an hour
   await w.env.AUTH_DB.prepare("UPDATE qr_codes SET uses = 4 WHERE id = ?").bind(code.id).run();
   const [d1, d2] = [qrBrowserIn(w, { ip: "192.0.2.12" }), qrBrowserIn(w, { ip: "192.0.2.13" })];
-  const [r1, r2] = [await jsonCall(d1, "/qr/k/ask", { code: code.said }), await jsonCall(d2, "/qr/k/ask", { code: code.said })];
+  const [r1, r2] = [await jsonCall(d1, "/qr/k/ask", { code: code.said, direct: true }), await jsonCall(d2, "/qr/k/ask", { code: code.said, direct: true })];
   assert.deepEqual([(await d1.finish(r1.id)).http, (await d2.finish(r2.id)).http], [200, 409], "the last use goes to one");
   assert.equal((await jsonCall(d2, "/qr/k/ask", { code: code.said })).error, "qr_code_gone");
   await w.env.AUTH_DB.prepare("UPDATE qr_codes SET uses = 0, max_uses = 0 WHERE id = ?").bind(code.id).run();
   let let_in = 0;
-  for (let i = 0; i < 30; i++) if ((await jsonCall(qrBrowserIn(w, { ip: "192.0.2." + (100 + i) }), "/qr/k/ask", { code: code.said })).http === 200) let_in++;
-  assert.equal(let_in, 17, "twenty an hour, three of them above");
+  for (let i = 0; i < 30; i++) if ((await jsonCall(qrBrowserIn(w, { ip: "192.0.2." + (100 + i) }), "/qr/k/ask", { code: code.said, direct: true })).http === 200) let_in++;
+  assert.equal(let_in, 16, "twenty an hour, four of them above");
   await w.env.AUTH_DB.prepare("UPDATE qr_logins SET created_at = 1").run();
   await w.env.AUTH_DB.prepare("UPDATE qr_codes SET expires_at = 5 WHERE id = ?").bind(code.id).run();
   assert.equal((await jsonCall(d2, "/qr/k/ask", { code: code.said })).error, "qr_code_gone");
@@ -2994,7 +3008,7 @@ test("Revoking or renewing a code can end what was signed in with it, everywhere
   let n = 20;
   const enter = async (c, path = "/qr/k/ask", data = {}) => {
     const dev = qrBrowserIn(w, { ip: "192.0.2." + ++n });
-    const q = await jsonCall(dev, path, Object.assign({ code: c.said }, data));
+    const q = await jsonCall(dev, path, Object.assign({ code: c.said, direct: true }, data));
     assert.equal(q.http, 200, JSON.stringify(q));
     return Object.assign(dev, { q });
   };
@@ -3025,7 +3039,7 @@ test("Revoking or renewing a code can end what was signed in with it, everywhere
   assert.deepEqual(await (await w.post(alice, "/account/qr/revoke", { id: three.id })).json(), { ok: true, ended: 0 });
   assert.ok(await whoIs(w, stays.cookies()));
 
-  assert.deepEqual(await (await w.post(alice, "/account/qr/revoke", { id: one.id, sessions: true })).json(), { ok: true, ended: 2 });
+  assert.deepEqual(await (await w.post(alice, "/account/qr/revoke-all", { id: one.id })).json(), { ok: true, ended: 2 });
   assert.equal((await slow.finish(slow.q.id)).http, 409);
   for (const dev of [a, b]) assert.equal(await whoIs(w, dev.cookies()), null);
   assert.ok((await (await once.call(req.at)).text()).includes('id="btn-qr"'), "the one for a single request is over too");
@@ -3047,7 +3061,7 @@ test("Revoking or renewing a code can end what was signed in with it, everywhere
   assert.equal(await whoIs(w, b.cookies()), null);
 
   // renewed with the box: what the old picture opened ends, what the new one opens does not, even within the same second
-  const fresh = await (await w.post(alice, "/account/qr/renew", { id: two.id, sessions: true })).json();
+  const fresh = await (await w.post(alice, "/account/qr/renew-all", { id: two.id })).json();
   assert.equal(fresh.ended, 1);
   assert.equal(await whoIs(w, other.cookies()), null);
   const after = await into({ said: said(fresh.address) });
@@ -3055,11 +3069,22 @@ test("Revoking or renewing a code can end what was signed in with it, everywhere
   const again = await (await w.post(alice, "/account/qr/renew", { id: two.id })).json();
   const last = await into({ said: said(again.address) });
   assert.ok(await whoIs(w, after.cookies()) && await whoIs(w, last.cookies()), "renewed without it, both stay");
-  assert.equal((await (await w.post(alice, "/account/qr/revoke", { id: two.id, sessions: true })).json()).ended, 2, "both pictures' sessions");
+  assert.equal((await (await w.post(alice, "/account/qr/revoke-all", { id: two.id })).json()).ended, 2, "both pictures' sessions");
+  // storage that fails after the code went is no failure: it is over all the same
+  const five = await fixedCode(w, alice, { name: "五号", auto: true }), odd = await into(five);
+  const list = w.env.AUTH_KV.list;
+  let lists = 0;
+  const post5 = async (path) => { const csrf = await w.csrfOf(alice); w.env.AUTH_KV.list = async () => { lists++; throw new Error("storage out of reach"); }; const r = await w.call(path, { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie: alice, "x-csrf-token": csrf }, body: JSON.stringify({ id: five.id }) }); w.env.AUTH_KV.list = list; return r.json(); };
+  const five2 = await post5("/account/qr/renew-all");
+  assert.ok(five2.address && five2.ended === null && lists === 1);
+  assert.equal(await whoIs(w, odd.cookies()), null);
+  const odd2 = await into({ said: said(five2.address) });
+  assert.deepEqual(await post5("/account/qr/revoke-all"), { ok: true, ended: null });
+  assert.equal(await whoIs(w, odd2.cookies()), null);
   // one's own session may be one of them
   const four = await fixedCode(w, alice, { name: "四号", auto: true }), self = await into(four);
   assert.ok((await whoIs(w, self.cookies())).includes("&quot;me&quot;:true"));
-  assert.equal((await (await w.post(self.cookies(), "/account/qr/revoke", { id: four.id, sessions: true })).json()).ended, 1);
+  assert.equal((await (await w.post(self.cookies(), "/account/qr/revoke-all", { id: four.id })).json()).ended, 1);
   assert.equal(await whoIs(w, self.cookies()), null);
 });
 
@@ -3170,4 +3195,34 @@ test("Every script of the sign-in service's pages is one a browser can read, and
   new Function("window", text)(window);
   assert.deepEqual(Object.keys(window), ["qrCamera", "qrPicture"]);
   assert.ok(!/https?:/.test(text), "it names no other host");
+});
+
+test("A session opened with a code that links a provider stays one of that code; one that signs in with a provider linked before is its own", async () => {
+  const w = policyWorld({ LINUXDO_CLIENT_ID: "id", LINUXDO_CLIENT_SECRET: "secret" });
+  const alice = await w.reg("alice");
+  const code = await fixedCode(w, alice, { name: "电视", auto: true });
+  const real = globalThis.fetch;
+  globalThis.fetch = async (u) => new Response(JSON.stringify(String(u).includes("token") ? { access_token: "t" } : { id: 77, username: "alice_ld", name: "A" }), { headers: { "content-type": "application/json" } });
+  try {
+    const enter = async () => {
+      const dev = qrBrowserIn(w);
+      const q = await jsonCall(dev, "/qr/k/ask", { code: code.said, direct: true });
+      assert.equal((await dev.finish(q.id)).http, 200);
+      return dev;
+    };
+    const through = async (dev) => {
+      const go = await dev.call("/login/oauth/linuxdo?return_to=%2Faccount");
+      const back = await dev.call("/login/oauth/linuxdo/callback?code=c&state=" + new URL(go.headers.get("location")).searchParams.get("state"));
+      assert.equal(back.status, 302);
+      return dev;
+    };
+    const links = await through(await enter());
+    const page = await whoIs(w, links.cookies());
+    assert.ok(page.includes("&quot;me&quot;:true"), "still of the code");
+    const own = await through(await enter());
+    assert.ok((await whoIs(w, own.cookies())).includes("&quot;me&quot;:false"));
+    await w.post(alice, "/account/qr/revoke-all", { id: code.id });
+    assert.equal(await whoIs(w, links.cookies()), null);
+    assert.ok(await whoIs(w, own.cookies()));
+  } finally { globalThis.fetch = real; }
 });

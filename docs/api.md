@@ -4055,7 +4055,8 @@ What holds:
   can sign in, and the page where it is turned on says so. Opening its address
   still signs nobody in: that takes a `POST` of the page (a press on the page
   the code opens, which names the account first; a scan on the sign-in page),
-  after the human check. Its end, its number of uses and the limits below
+  after the human check. To an app both are `qr`: one that lists `qr` takes
+  a code with `auto` on too. Its end, its number of uses and the limits below
   hold, and turning it off, renewing or revoking stops at once what is not
   collected yet. An older version of the provider asks the owner for it.
 - `/account` lists the latest sign-ins with each code (20 are kept): when,
@@ -4074,17 +4075,18 @@ What holds:
   picture is shown once; renewing makes another. Renewing or revoking ends
   what waits, approved or not. At most 10 codes a user.
 - Devices already signed in stay so, unless renewing or revoking is asked to
-  end them too (`sessions`). Then every session opened with the picture that
+  end them too (`renew-all`, `revoke-all`). Then every session opened with the picture that
   stops working is over at once, on every node: also a "this site only" one,
   and one being collected at that moment. So are the authorization codes,
   refresh tokens and access tokens (at `/userinfo`) that apps got through one.
   Other sessions stay. Not ended: what an app keeps signed in by itself once
-  it let somebody in (the dashboard, Access, the mail), a session that one of
-  these let in by agreeing to another device, passkeys and codes added from
-  one, and sessions from before a session noted its code (they have only its
-  name; `/account` says how many and lists them). After going back to a
-  version without this, sessions ended here stay gone, but tokens of apps are
-  good again until they run out.
+  it let somebody in (the dashboard, Access, the mail); what such a session
+  added to the account (passkeys, linked accounts, codes) and the devices it
+  agreed to; and sessions from before a session noted its code (they have only
+  its name; `/account` says how many and lists them). After going back to a
+  version without this, sessions ended here stay gone, but refresh tokens of
+  apps work again, and one that such a version renews is no longer known to be
+  of the code, also later: revoke with this after a roll-out, not during it.
 - At most 20 requests from one address (an IPv6 /64) in 10 minutes and 3000
   under way; on one fixed code 3 waiting and 20 an hour, and an address the
   owner refused waits 10 minutes.
@@ -4107,13 +4109,14 @@ POST /qr/approve          {"id", "number"}   401 qr_wrong_number, qr_too_many_tr
 POST /qr/refuse           {"id"}
 GET  /qr/k                the page a fixed code opens
 POST /qr/k/look           {"code": "<id>.<secret>"} -> {"account" (masked), "auto"}   reads only; 404 qr_code_gone
-POST /qr/k/ask            {"code": "<id>.<secret>"} -> {"id", "auto", "number" (not with auto), "account", "expires_in"}   qr_code_gone, qr_busy, qr_refused_lately, qr_no_longer_auto
+POST /qr/k/ask            {"code": "<id>.<secret>", "direct"?} -> {"id", "auto", "number" (not with auto), "account", "expires_in"}   409 qr_signs_in {"account"} (auto, and "direct": true not said); qr_code_gone, qr_busy, qr_refused_lately, qr_no_longer_auto
 GET  /qr/scan.js          the reader the sign-in page loads
 GET  /account/qr/waiting  the signed-in user's waiting requests
 POST /account/qr/create   {"name", "days": 0 | 1 | 7 | 30 | 90 | 365, "uses": 0 | 1 | 5 | 20, "auto"?: true} -> {"id", "address", "auto"}
 POST /account/qr/auto     {"id", "on": true | false}
-POST /account/qr/renew    {"id", "sessions"?: true} -> {"id", "address", "auto", "ended"}
-POST /account/qr/revoke   {"id", "sessions"?: true} -> {"ended": <sessions of the list that were ended>}
+POST /account/qr/renew    {"id"} -> {"id", "address", "auto"}
+POST /account/qr/revoke   {"id"}
+POST /account/qr/renew-all, /account/qr/revoke-all   the same, and end what the old picture opened -> {…, "ended": <listed sessions ended, null: not counted>}
 ```
 
 ### Hyperdrive (PostgreSQL)

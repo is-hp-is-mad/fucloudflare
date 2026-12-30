@@ -288,11 +288,23 @@ console.log("this site only: ok");
   await phone.click("details.uses summary"); await shot(phone, "auto-row");
   const seen = await phone.locator(".uses").innerText();
   if (!seen.includes("fucloudflare Dashboard") || !seen.includes("仅授权本网站") || !seen.includes("免确认")) bad("the latest sign-ins say " + seen);
-  await phone.click('[data-qr="revoke"]'); await phone.click("label:has(#qr-dlg-tick)"); await shot(phone, "revoke-dialog");
+  await phone.click('[data-qr="revoke"]');
+  if (!(await phone.locator("#qr-dlg").innerText()).includes("不受影响")) bad("unticked, the dialog says " + await phone.locator("#qr-dlg").innerText());
+  await phone.click("label:has(#qr-dlg-tick)"); await shot(phone, "revoke-dialog");
   if (!(await phone.locator("#qr-dlg").innerText()).includes("现在 2 个")) bad("the dialog says " + await phone.locator("#qr-dlg").innerText());
   await switched(() => phone.click("#qr-dlg-yes"));
   if (!phone.url().endsWith("/account")) bad("the owner was signed out too");
+  await phone.reload(); if (!phone.url().endsWith("/account")) bad("the owner was signed out too");
   for (const [name, dev] of [["the tv", tv], ["the scanner", scans]]) { await dev.goto(site + "/account"); if (!dev.url().includes("/login")) bad(name + " is still signed in"); }
+  // renewed with the box: the same for what the old picture opened
+  await phone.click("#qr-new"); await phone.fill("#qr-name", "卧室"); await phone.click("label:has(#qr-auto)"); await phone.click("#qr-form button[type=submit]");
+  await phone.waitForSelector("#qr-made-code svg");
+  await tv.goto(readQr(await phone.locator("#qr-made-code").innerHTML()));
+  await until(tv, () => document.getElementById("k-label").textContent === "登录"); await tv.click("#k-go"); await tv.waitForURL(site + "/account", { timeout: 20000 });
+  await switched(() => phone.click("#qr-done"));
+  await phone.click('[data-qr="renew"]'); await phone.click("label:has(#qr-dlg-tick)"); await phone.click("#qr-dlg-yes");
+  await phone.waitForSelector("#qr-made-code svg:visible", { timeout: 15000 }).catch(async () => bad("no new picture: " + await phone.locator("#qrc-msg").innerText()));
+  await tv.goto(site + "/account"); if (!tv.url().includes("/login")) bad("renewing with the box left the old picture's device signed in");
   console.log("QR sign-in: ok");
 }
 
