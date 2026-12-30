@@ -632,11 +632,17 @@ mod tests {
     use http_body_util::BodyExt;
 
     /// The built-in auth service of a node, and a browser at it.
+    /// One of these at a time: each runs the real service in a build without
+    /// optimisation, which takes a processor for itself, and tests that
+    /// measure time run beside them.
+    static ONE: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> = std::sync::LazyLock::new(Default::default);
+
     struct World {
         st: Arc<ApiState>,
         app: Router,
         dir: std::path::PathBuf,
         jar: BTreeMap<String, String>,
+        _turn: tokio::sync::OwnedMutexGuard<()>,
     }
 
     const CSRF: &str = "csrf";
@@ -644,11 +650,12 @@ mod tests {
 
     impl World {
         async fn new(tag: &str) -> World {
+            let turn = ONE.clone().lock_owned().await;
             let dir = std::env::temp_dir().join(format!("fucf-api-rules-{tag}-{}", uuid::Uuid::new_v4().simple()));
             let mut st = make_test_state(&dir, crate::sync::NodeRole::Peer);
             Arc::get_mut(&mut st).expect("no other handle yet").panel_host = Some("panel.example.com".into());
             st.store.create_zone("example.com").unwrap();
-            let mut w = World { app: router(st.clone()), st, dir, jar: BTreeMap::new() };
+            let mut w = World { app: router(st.clone()), st, dir, jar: BTreeMap::new(), _turn: turn };
             w.api("PUT", "/auth_service", json!({ "enabled": true, "host": "auth.example.com" })).await.unwrap();
             w.api("PUT", "/oauth/config", json!({ "enabled": true, "issuer_url": "https://auth.example.com/", "client_id": PANEL_CLIENT, "auto_provision": true, "default_role": "admin" })).await.unwrap();
             w
