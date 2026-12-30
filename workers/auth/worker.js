@@ -6214,7 +6214,9 @@ const QR_CODES_SCRIPT = `
       var act = b.getAttribute("data-qr"), c = JSON.parse(b.getAttribute("data-code")), also = null, body = { id: c.id };
       if (act === "auto") {
         body.on = b.checked;
-        if (b.checked && !(await sure(L("打开免确认？", "Sign in without your yes?"), [L(${scriptJson(AUTO_WARN[0])}, ${scriptJson(AUTO_WARN[1])}), L("已经保存或打印过的「" + c.name + "」也会变成这样。随时可以关掉或停用。", "This goes for every copy of \u201c" + c.name + "\u201d already saved or printed. You can turn it off or revoke it any time.")], L("打开", "Turn it on")))) { b.checked = false; return; }
+        b.checked = false; // on only once that is confirmed
+        if (body.on && !(await sure(L("打开免确认？", "Sign in without your yes?"), [L(${scriptJson(AUTO_WARN[0])}, ${scriptJson(AUTO_WARN[1])}), L("已经保存或打印过的「" + c.name + "」也会变成这样。随时可以关掉或停用。", "This goes for every copy of \u201c" + c.name + "\u201d already saved or printed. You can turn it off or revoke it any time.")], L("打开", "Turn it on")))) return;
+        b.checked = body.on;
       } else {
         also = await sure(act === "renew" ? L("给「" + c.name + "」换一张新的？", "A new picture for \u201c" + c.name + "\u201d?") : L("停用「" + c.name + "」？", "Revoke \u201c" + c.name + "\u201d?"),
           [act === "renew" ? L("旧的二维码马上失效。", "The old picture stops working at once.") : L("这张二维码马上失效，之后不能再用它登录。", "This code stops working at once.")],
