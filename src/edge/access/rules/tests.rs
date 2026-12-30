@@ -309,7 +309,7 @@ async fn ended_sessions_are_known_on_every_node_and_the_list_stays_short() {
     assert!(a.with_data(|d| d.access_marks.iter().all(|m| m.at <= super::super::unix_now() + MAX_STEP_AGE + 600)));
 
     // one that says nothing any more goes with the next that is written, on every node
-    a.mutate_async(move |d, _, _| { d.access_marks[0].at = now - 1; Ok(()) }).await.unwrap();
+    a.auth_service_async(move |d, _, _| { d.access_marks[0].at = now - 1; Ok(()) }).await.unwrap();
     a.sign_ins_over(vec![one(4, "v", now + 60)]).await.unwrap();
     meet().await;
     for s in [&a, &b] {

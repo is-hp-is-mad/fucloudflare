@@ -12,10 +12,34 @@ const strict = args.includes("--strict");
 const [panel, token, zone, out] = args.filter(a => a !== "--strict");
 mkdirSync(out, { recursive: true });
 
-const ACCOUNT = ["overview", "zones", "fleet", "steering", "lists", "workers", "kv", "d1", "proxy", "alerts", "challenges",
+const ACCOUNT = ["overview", "zones", "fleet", "steering", "lists", "workers", "workflows", "kv", "d1", "analytics-engine", "proxy", "alerts", "challenges",
   "vulnpatch", "hyperdrive", "authsvc", "access", "access/apps", "access/rules", "access/people", "access/methods", "access/log", "access/settings", "tunnels", "account", "users", "system"];
 const ZONE = ["overview", "dns", "ssl", "security", "rules", "network", "caching", "workers", "email", "analytics", "logs", "manage"];
 const views = [...ACCOUNT.map(v => [v.replaceAll("/", "-"), `#/${v}`]), ...ZONE.map(t => [`zone-${t}`, `#/zone/${zone}/${t}`])];
+// the page of one Worker, namespace, database, config and workflow, each with its tabs (what the instance has first)
+const api = async path => {
+  const r = await fetch(new URL("/client/v4" + path, panel), { headers: { Authorization: "Bearer " + token } });
+  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  return (await r.json()).result;
+};
+const add = (name, ...parts) => views.push([name, "#/" + parts.map(encodeURIComponent).join("/")]);
+const last = list => list[list.length - 1];
+const worker = last((await api("/workers/scripts")).sort((a, b) => Object.keys(a.kv_bindings).length - Object.keys(b.kv_bindings).length || a.crons.length - b.crons.length));
+for (const t of ["~domains", "~crons", "~usage"]) add("workers-" + t.slice(1), "workers", t);
+if (worker) for (const t of ["overview", "code", "domains", "bindings", "vars", "triggers", "settings"]) add("worker-" + t, "workers", worker.id, t);
+const kvs = await api("/kv/namespaces"), dbs = await api("/d1/database"), kv = kvs.find(n => n.title === "SHOP_CACHE") || last(kvs), db = dbs.find(d => d.name === "shop") || last(dbs), hd = last(await api("/hyperdrive/configs")), wf = last(await api("/workflows"));
+if (kv) for (const t of ["pairs", "settings"]) add("kv-" + t, "kv", kv.id, t);
+if (db) {
+  for (const t of ["tables", "query", "settings"]) add("d1-" + t, "d1", db.id, t);
+  if (db.name === "shop") add("d1-table", "d1", db.id, "tables", "orders");
+}
+if (hd) add("hyperdrive-config", "hyperdrive", hd.id);
+if (wf) {
+  for (const t of ["instances", "settings"]) add("workflow-" + t, "workflows", wf.name, t);
+  const run = (await api(`/workflows/${wf.name}/instances`))[0];
+  if (run) add("workflow-run", "workflows", wf.name, "instances", run.id);
+}
+add("analytics-engine-query", "analytics-engine", "query");
 // forms and boxes opened from a page: [name, page, button]
 const opens = [
   ["leaked-cred-form", `#/zone/${zone}/security`, 'button[data-act="leakedCredEdit"]'],
@@ -28,6 +52,15 @@ const opens = [
   ["dns-record-id-box", `#/zone/${zone}/dns`, 'button[data-act="recApi"]'],
   ["dns-record-long-value", `#/zone/${zone}/dns`, 'button[data-act="recMore"]'],
   ["dns-record-long-edit-form", `#/zone/${zone}/dns`, 'tr:has(.clamp) button[data-act="recEdit"]'],
+  ["worker-new-form", "#/workers", '.ph button[data-act="workerNew"]'],
+  ...(worker ? [["worker-binding-form", `#/workers/${worker.id}/bindings`, '.ch button[data-act="wBind"]'],
+    ["worker-binding-edit-form", `#/workers/${worker.id}/bindings`, 'td button[data-act="wBind"]'],
+    ["worker-var-form", `#/workers/${worker.id}/vars`, '.ch button[data-act="wVar"]'],
+    ["worker-cron-form", `#/workers/${worker.id}/triggers`, '.ch button[data-act="wCron"]'],
+    ["worker-route-form", `#/workers/${worker.id}/domains`, 'button[data-act="wRouteEdit"]'],
+    ["worker-delete-ask", `#/workers/${worker.id}/settings`, 'button[data-act="workerDel"]']] : []),
+  ["worker-limits-form", "#/workers/~usage", 'button[data-act="wLimits"]'],
+  ...(kv ? [["kv-put-form", `#/kv/${kv.id}`, '.ch button[data-act="kvPut"]'], ["kv-primary-form", `#/kv/${kv.id}/settings`, 'button[data-act="kvPrimary"]']] : []),
   ["proxy-rule-form", "#/proxy", 'button[data-act="proxyEdit"]'],
   ["access-rule-form", "#/access/rules", '.ch button[data-act="axRuleEdit"]'],
   ["access-rule-edit-form", "#/access/rules", 'tr button[data-act="axRuleEdit"]'],
@@ -37,9 +70,21 @@ const opens = [
   ["proxy-import-form", "#/proxy", 'button[data-act="proxyImport"]'],
 ];
 
+// (measured in the page's own typeface: words may be wider in it)
+const inspected = async page => { await page.evaluate(() => document.fonts.ready.then(() => {})); return page.evaluate(inspect); };
 // runs in the page: what is wrong with the layout of what is on screen now
 function inspect() {
   const found = [];
+  if (document.querySelector(".errbox")) found.push({ what: "the page did not load", must: true, text: document.querySelector(".errbox p").textContent.slice(0, 200) });
+  if (/找不到|Cannot find/.test((document.querySelector(".empty b") || { textContent: "" }).textContent)) found.push({ what: "the page says that its object is not there", must: true });
+  // the tabs of an object: on one line each, the page's own one in view
+  for (const tabs of document.querySelectorAll(".tabs")) {
+    const t = tabs.getBoundingClientRect(), on = tabs.querySelector(".on");
+    if (!on) { found.push({ what: "tabs without a current one", must: true }); continue; }
+    const o = on.getBoundingClientRect(), tops = new Set([...tabs.children].map(x => Math.round(x.getBoundingClientRect().top)));
+    if (tops.size > 1) found.push({ what: "tabs not on one line", must: true });
+    if (o.left < t.left - 1 || o.right > t.right + 1) found.push({ what: "the current tab is out of view", must: true });
+  }
   const vw = document.documentElement.clientWidth;
   const where = el => {
     const card = el.closest(".ie,.card,.drawer,.dialog,.pop");
@@ -93,7 +138,8 @@ function inspect() {
   }
   // a table wider than the card it is in, on a desktop: one value with no place to break (a DKIM key) once made the
   // whole DNS table some 3000px wide, with the row's buttons out of sight (a phone's tables do scroll sideways)
-  if (vw >= 1000) for (const tw of document.querySelectorAll(".tw")) {
+  // (.wide: rows of somebody's database, as many columns as they have; those do scroll)
+  if (vw >= 1000) for (const tw of document.querySelectorAll(".tw:not(.wide)")) {
     if (tw.clientWidth && tw.scrollWidth > tw.clientWidth + 1) found.push({ what: "table wider than its card", must: true, where: where(tw), px: tw.scrollWidth - tw.clientWidth });
   }
   // a form opened in a table row sits right under the row it edits, and that row shows something of itself above it
@@ -150,7 +196,7 @@ for (const [vp, size] of [["desktop", { width: 1440, height: 900 }], ["mobile", 
   for (const [name, hash] of views) {
     try {
       await load(hash);
-      report[`${vp}/${name}`] = await page.evaluate(inspect);
+      report[`${vp}/${name}`] = await inspected(page);
       if (name === "zone-dns") console.log(`measure ${vp}/${name}`, JSON.stringify(await page.evaluate(measure)));
       await page.screenshot({ path: `${out}/layout-${vp}-${name}.png`, fullPage: true });
     } catch (e) { report[`${vp}/${name}`] = [{ what: "could not check", error: e.message }]; }
@@ -161,7 +207,7 @@ for (const [vp, size] of [["desktop", { width: 1440, height: 900 }], ["mobile", 
       const b = page.locator(button).first();
       if (!(await b.count())) { report[`${vp}/${name}`] = [{ what: "no such button", button }]; continue; }
       await b.click(); await page.waitForTimeout(500);
-      report[`${vp}/${name}`] = await page.evaluate(inspect);
+      report[`${vp}/${name}`] = await inspected(page);
       if (name.startsWith("dns-record-")) console.log(`measure ${vp}/${name}`, JSON.stringify(await page.evaluate(measure)));
       await page.screenshot({ path: `${out}/layout-${vp}-${name}.png` });
     } catch (e) { report[`${vp}/${name}`] = [{ what: "could not check", error: e.message }]; }

@@ -1138,7 +1138,7 @@ async fn signing_out_at_our_own_auth_service_ends_what_was_opened_with_that_sign
     // one of ours that names no session: from an older build, over after some minutes
     let nameless = sign_in_so(&env, &p, "alice@example.com", "password", &[], t).await.unwrap();
     assert_eq!(get(&nameless, api).await.status, 200, "one an older node just gave out, while the nodes are updated");
-    let mut old: crate::edge::access::Session = serde_json::from_value(claims_of(&nameless)).unwrap();
+    let mut old: crate::edge::access::keys::Session = serde_json::from_value(claims_of(&nameless)).unwrap();
     for (sign, iat, issuer, want) in [(true, t - 700, true, 401), (false, t - 700, true, 401), (false, t - 60, true, 200), (false, t - 700, false, 200)] {
         if !sign {
             old.fucf = None;
