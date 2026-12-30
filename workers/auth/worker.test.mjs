@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import worker, { QR_DRAW_SCRIPT, QR_READ_SCRIPT } from "./worker.js";
+import { readFile } from "node:fs/promises";
 import { readQr } from "./read-qr.mjs";
 
 // what the pages draw their codes with
@@ -1497,8 +1499,8 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   const w = policyWorld({ LINUXDO_CLIENT_ID: "ld-client-123", LINUXDO_CLIENT_SECRET: "ld-secret-456" });
   const boss = await w.reg("boss");
   await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
-  const alice = await w.reg("alice");
-  const carol = await w.reg("carol");
+  let alice = await w.reg("alice");
+  let carol = await w.reg("carol");
   const dave = await w.reg("dave");
   const ids = Object.fromEntries(((await w.env.AUTH_DB.prepare("SELECT id, username FROM users").all()).results).map((u) => [u.username, u.id]));
   const adminCsrf = await w.csrfOf(boss, "/admin");
@@ -1514,7 +1516,7 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   assert.equal(carolClaims.email_verified, false, "claims do not call it verified");
 
   // a provider that says the address is verified: it counts
-  await viaLinuxdo(w, alice, { id: 501, username: "alice-ld", email: "Alice.Work@example.com", email_verified: true });
+  alice = await viaLinuxdo(w, alice, { id: 501, username: "alice-ld", email: "Alice.Work@example.com", email_verified: true });
   assert.deepEqual(await emailsOf(w, "alice"), { "alice@example.com": [0, "register"], "alice.work@example.com": [1, "oauth:linuxdo"] });
   assert.equal((await w.authorize(alice)).status, 403, "still not by the sign-up address");
   assert.equal((await policy(["alice.work@example.com", "carol"])).status, 200);
@@ -1541,7 +1543,7 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   assert.deepEqual(await emailsOf(w, "alice"), { "alice.work@example.com": [1, "oauth:linuxdo"] });
 
   // a provider that does not say verified: kept, not verified; a later sign-in with another address replaces it
-  await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.ld@example.com" });
+  carol = await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.ld@example.com" });
   assert.deepEqual(await emailsOf(w, "carol"), { "carol.ld@example.com": [0, "oauth:linuxdo"], "carol@example.com": [0, "register"] });
   await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol@example.com", email_verified: true });
   assert.deepEqual(await emailsOf(w, "carol"), { "carol@example.com": [1, "register oauth:linuxdo"] });
@@ -1558,7 +1560,7 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   assert.equal((await emailsOf(w, "carol"))["carol.untrusted@example.com"][0], 0, "no longer trusted: not verified");
   await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol@example.com", email_verified: true });
   // unlinking drops what came only from the provider and keeps what sign-up gave too
-  await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.other@example.com" });
+  carol = await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.other@example.com" });
   await w.post(carol, "/account/identity/unlink", { provider: "linuxdo" });
   assert.deepEqual(await emailsOf(w, "carol"), { "carol@example.com": [1, "register"] });
 
@@ -3039,7 +3041,9 @@ test("Revoking or renewing a code can end what was signed in with it, everywhere
   assert.deepEqual(await (await w.post(alice, "/account/qr/revoke", { id: three.id })).json(), { ok: true, ended: 0 });
   assert.ok(await whoIs(w, stays.cookies()));
 
-  assert.deepEqual(await (await w.post(alice, "/account/qr/revoke-all", { id: one.id })).json(), { ok: true, ended: 2 });
+  const gone = await w.post(alice, "/account/qr/revoke-all", { id: one.id });
+  assert.deepEqual(await gone.json(), { ok: true, ended: 2 });
+  assert.equal(JSON.parse(decodeURIComponent(gone.headers.get("x-fucf-access-ended"))).length, 2, "the sites behind Access that they opened end too");
   assert.equal((await slow.finish(slow.q.id)).http, 409);
   for (const dev of [a, b]) assert.equal(await whoIs(w, dev.cookies()), null);
   assert.ok((await (await once.call(req.at)).text()).includes('id="btn-qr"'), "the one for a single request is over too");
@@ -3225,4 +3229,421 @@ test("A session opened with a code that links a provider stays one of that code;
     assert.equal(await whoIs(w, links.cookies()), null);
     assert.ok(await whoIs(w, own.cookies()));
   } finally { globalThis.fetch = real; }
+});
+
+// ---- fucf's sign-in rules (FUCF_ACCESS_RULES) ----
+
+test("Sign-in rules: the shared cases come out as written (the edge has the same, src/edge/access/rules/tests.rs)", async () => {
+  const src = await readFile(new URL("./worker.js", import.meta.url), "utf8");
+  const part = src.slice(src.indexOf("// ==== sign-in rules, the decision"), src.indexOf("// ==== end of the decision"));
+  const decide = new Function(part + "; return decideRules;")();
+  const { cases } = JSON.parse(await readFile(new URL("./rules-vectors.json", import.meta.url), "utf8"));
+  assert.ok(cases.length > 30);
+  for (const c of cases) {
+    const facts = Object.assign({ uid: "u1", first: "", steps: {}, at: 0, role: "", emails: [], more: false, ip: "", country: "" }, c.facts);
+    assert.deepEqual(decide({ rules: c.rules, groups: c.groups || [] }, facts, c.refs, 1000), Object.assign({ rule: "", missing: [], lacking: "" }, c.want), c.name);
+  }
+});
+
+const PANEL = "client:dashboard-fucloudflare";
+// A world with rules: `rule(...)` sets them, `uid` finds an account, `totp`
+// gives one an authenticator app without going through the pages.
+async function ruledWorld(extra = {}) {
+  const w = policyWorld(Object.assign({ LINUXDO_CLIENT_ID: "ld", LINUXDO_CLIENT_SECRET: "ld-secret" }, extra));
+  const secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+  Object.assign(w, {
+    set: (rules, more = {}) => { w.env.FUCF_ACCESS_RULES = JSON.stringify(Object.assign({ rules: rules.map((r, i) => Object.assign({ id: "r" + i, apps: ["*"], who: ["everyone"], action: "require" }, r)), groups: [], ended: {}, enroll: {} }, more)); },
+    uid: async (name) => (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = ?").bind(name).first()).id,
+    sessionOf: async (cookie) => JSON.parse(await w.env.AUTH_KV.get("session:" + cookie.split("=")[1])),
+    patch: async (cookie, change) => { const k = "session:" + cookie.split("=")[1]; await w.env.AUTH_KV.put(k, JSON.stringify(Object.assign(JSON.parse(await w.env.AUTH_KV.get(k)), change))); },
+    totp: async (name) => w.env.AUTH_DB.prepare("UPDATE users SET totp_secret = ?, totp_enabled = 1 WHERE username = ?").bind(secret, name).run(),
+    // the next code nobody used (each is good once)
+    code: async (name) => { await w.env.AUTH_KV.delete("totp_last:" + (await w.uid(name))); return totpFor(secret, Math.floor(Date.now() / 1000 / 30)); },
+    csrf: async (cookie) => (await w.sessionOf(cookie)).csrf_token,
+    ask: async (cookie, path, data = {}) => {
+      const r = await w.call(path, { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie, "x-csrf-token": await w.csrf(cookie) }, body: JSON.stringify(data) });
+      return Object.assign({ http: r.status, res: r }, await r.json().catch(() => ({})));
+    },
+    // through the second step a page sent the visitor to; the answer after it
+    pass: async (cookie, name, res) => {
+      const at = new URL(res.headers ? res.headers.get("location") : res.redirect, w.base);
+      assert.equal(at.pathname, "/mfa");
+      const pending = at.searchParams.get("pending");
+      const page = await (await w.call("/mfa?pending=" + pending, { headers: { cookie } })).text();
+      assert.ok(page.includes('id="f-totp"'), "the page asks for the code");
+      const r = await w.ask(cookie, "/mfa/verify", { pending_id: pending, method: "totp", code: await w.code(name) });
+      assert.equal(r.http, 200, JSON.stringify(r));
+      return w.call(r.redirect, { headers: { cookie } });
+    },
+    token: async (data) => { const r = await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(Object.assign({ client_id: "dashboard-fucloudflare" }, data)).toString() }); return Object.assign({ http: r.status }, await r.json()); },
+    trade: (code) => w.token({ grant_type: "authorization_code", code, redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback", code_verifier: "verifier-verifier-verifier-verifier-1" }),
+    info: async (t) => (await w.call("/userinfo", { headers: { authorization: "Bearer " + t } })).status,
+    notes: (res) => JSON.parse(decodeURIComponent(res.headers.get("x-fucf-access-note") || "%5B%5D")),
+  });
+  return w;
+}
+const errorOf = (res) => new URL(res.headers.get("location")).searchParams.get("error");
+
+test("Sign-in rules: this account, signed in with its password, passes the authenticator before the app; another way in and other accounts do not", async () => {
+  const w = await ruledWorld();
+  const alice = await w.reg("alice");
+  const bob = await w.reg("bob");
+  await w.totp("alice");
+  assert.ok(w.codeOf(await w.authorize(alice)), "no rules: as ever");
+  assert.equal((await w.authorize(alice)).headers.get("x-fucf-access-note"), null);
+
+  w.set([{ apps: [PANEL], who: ["user:" + (await w.uid("alice"))], methods: ["password"], steps: ["totp"] }]);
+  // the session was open before the rule was
+  const sent = await w.authorize(alice);
+  assert.equal(sent.status, 302);
+  assert.deepEqual(w.notes(sent).map((n) => [n.what, n.app, n.first, n.rule]), [["step", PANEL, "password", "r0"]]);
+  assert.equal(errorOf(await w.authorize(alice, { prompt: "none" })), "interaction_required");
+  // the consent form does not get around it
+  const pending = new URL(sent.headers.get("location"), w.base).searchParams.get("pending");
+  assert.equal((await w.ask(alice, "/authorize/consent", { pending_id: pending, decision: "allow" })).http, 403);
+  const in_ = await w.pass(alice, "alice", sent);
+  assert.ok(w.codeOf(in_));
+  assert.deepEqual(w.notes(in_).map((n) => [n.what, n.steps]), [["in", ["totp"]]]);
+  assert.ok(w.codeOf(await w.authorize(alice)), "once for this sign-in");
+  assert.ok(w.codeOf(await w.authorize(bob)), "bob is not meant");
+
+  const again = await w.login("alice");
+  assert.equal((await w.authorize(again)).status, 302, "the next sign-in is asked again");
+  await w.patch(again, { amr: ["hwk", "pop"] });
+  assert.ok(w.codeOf(await w.authorize(again)), "a passkey sign-in is not meant");
+  await w.patch(again, { amr: [] });
+  const lost = await w.authorize(again);
+  assert.equal(lost.status, 200, "a session that does not say how it was opened signs in again");
+  assert.ok((await lost.text()).includes("请重新登录一次"));
+});
+
+test("Sign-in rules: a code, a refresh token and an access token given out before a rule are asked again", async () => {
+  const w = await ruledWorld();
+  const alice = await w.reg("alice");
+  await w.totp("alice");
+  const rule = [{ apps: [PANEL], methods: ["password"], steps: ["totp"] }];
+  const code = w.codeOf(await w.authorize(alice));
+  const old = await w.trade(w.codeOf(await w.authorize(alice)));
+  assert.equal(old.http, 200);
+  assert.equal(await w.info(old.access_token), 200);
+
+  w.set(rule);
+  assert.deepEqual(await w.trade(code).then((r) => [r.http, r.error]), [400, "invalid_grant"]);
+  assert.equal(await w.info(old.access_token), 401);
+  assert.deepEqual(await w.token({ grant_type: "refresh_token", refresh_token: old.refresh_token }).then((r) => [r.http, r.error]), [400, "invalid_grant"]);
+
+  const good = await w.trade(w.codeOf(await w.pass(alice, "alice", await w.authorize(alice))));
+  assert.equal(good.http, 200);
+  assert.equal(await w.info(good.access_token), 200);
+  const claims = JSON.parse(Buffer.from(good.id_token.split(".")[1], "base64url").toString());
+  assert.equal(claims.fucf.first, "password");
+  assert.ok(claims.fucf.steps.totp > 0 && claims.fucf.at > 0 && claims.fucf.role === "user");
+  const next = await w.token({ grant_type: "refresh_token", refresh_token: good.refresh_token });
+  assert.equal(next.http, 200, "what was passed is carried on");
+  // tightened: the refresh token of a sign-in without a passkey is no good any more
+  w.set([{ apps: [PANEL], steps: ["totp", "passkey"], steps_all: true }]);
+  assert.equal((await w.token({ grant_type: "refresh_token", refresh_token: next.refresh_token })).http, 400);
+  // one from a version that kept nothing with it: not known, so no
+  w.set([{ apps: [PANEL], methods: ["passkey"], action: "block" }]);
+  const last = await w.trade(w.codeOf(await w.authorize(alice)));
+  const keys = (await w.env.AUTH_KV.list({ prefix: "refresh:" })).keys;
+  for (const { name } of keys) { const v = JSON.parse(await w.env.AUTH_KV.get(name)); delete v.sign; await w.env.AUTH_KV.put(name, JSON.stringify(v)); }
+  assert.equal((await w.token({ grant_type: "refresh_token", refresh_token: last.refresh_token })).http, 400);
+});
+
+test("Sign-in rules: refused is refused everywhere, and the page says how to come in another way", async () => {
+  const w = await ruledWorld();
+  const alice = await w.reg("alice");
+  w.set([{ apps: [PANEL], methods: ["password"], action: "block" }]);
+  const no = await w.authorize(alice);
+  assert.equal(no.status, 403);
+  const html = await no.text();
+  assert.ok(html.includes("登录规则没有放行") && html.includes("/login?return_to=%2Fauthorize%3Fpending%3D"));
+  assert.equal(errorOf(await w.authorize(alice, { prompt: "none" })), "access_denied");
+  assert.equal((await w.call("/account", { headers: { cookie: alice } })).status, 200, "the account page is another app");
+  w.set([{ apps: ["auth"], action: "block" }]);
+  assert.equal((await w.call("/account", { headers: { cookie: alice } })).status, 403);
+  assert.ok(w.codeOf(await w.authorize(alice)));
+  // rules that cannot be read let nobody in
+  for (const bad of ["{", "[]", '{"rules":[{"id":"r"}],"groups":[]}']) {
+    w.env.FUCF_ACCESS_RULES = bad;
+    assert.equal((await w.authorize(alice)).status, 403, bad);
+    assert.equal((await w.call("/account", { headers: { cookie: alice } })).status, 403, bad);
+  }
+});
+
+test("Sign-in rules: a stolen password sets up no step and no other way in; with a passkey, or while an administrator allows it, one can", async () => {
+  const w = await ruledWorld();
+  let alice = await w.reg("alice");
+  const uid = await w.uid("alice");
+  await w.env.AUTH_DB.prepare("INSERT INTO user_emails (user_id, email, verified, source, created_at) VALUES (?, 'work@corp.example', 1, 'admin', 1)").bind(uid).run();
+  const rule = [{ apps: [PANEL], who: ["user:" + uid], methods: ["password"], steps: ["totp"] }];
+  w.set(rule);
+  const stuck = await w.authorize(alice);
+  assert.equal(stuck.status, 403);
+  assert.ok((await stuck.text()).includes("开放设置时间"));
+  const tries = async () => {
+    const out = {};
+    for (const [path, data] of [["/account/totp/setup", {}], ["/account/totp/confirm", { code: "123456" }], ["/register/passkey/begin", {}], ["/register/passkey/finish", { challenge_id: "x", response: {} }],
+      ["/account/passkey/delete", { id: "x" }], ["/account/identity/unlink", { provider: "linuxdo" }], ["/account/email/primary", { email: "work@corp.example" }], ["/account/email/remove", { email: "work@corp.example" }],
+      ["/account/qr/create", { name: "x", auto: true }], ["/account/mfa/always", { on: true }], ["/account/backup/regenerate", { code: "1" }], ["/account/totp/disable", { code: "1" }], ["/qr/approve", { id: "x", number: "11" }]]) {
+      const r = await w.ask(alice, path, data);
+      out[path] = r.http + " " + (r.error || "");
+    }
+    return out;
+  };
+  for (const [path, r] of Object.entries(await tries())) assert.equal(r, "403 rule_step_missing", path);
+  // linking a provider: told so when it came to link, else a sign-in of its own
+  assert.equal((await w.call("/login/oauth/linuxdo?return_to=%2Faccount&link=1", { headers: { cookie: alice } })).status, 403);
+  const other = await w.reg("other");
+  await viaLinuxdo(w, other, { id: 77, username: "ldother", name: "o", email: "o@linux.do" }).then((c) => assert.ok(c));
+  const as = await viaLinuxdo(w, alice, { id: 77, username: "ldother", name: "o", email: "o@linux.do" });
+  assert.equal((await w.sessionOf(as)).user_id, await w.uid("other"), "it signed in as whose it is, and linked nothing to alice");
+  assert.equal(await w.env.AUTH_KV.get("session:" + alice.split("=")[1]), null, "alice's session, whose cookie that took, is over");
+  alice = await w.login("alice");
+
+  // an administrator opens the time for it
+  w.set(rule, { enroll: { [uid]: Math.floor(Date.now() / 1000) + 600 } });
+  const now = await w.authorize(alice);
+  assert.equal(new URL(now.headers.get("location"), w.base).pathname, "/mfa");
+  const page = await (await w.follow(alice, now)).text();
+  assert.ok(page.includes('id="btn-enroll"'));
+  assert.equal((await w.ask(alice, "/account/qr/create", { name: "x" })).http, 403, "only for the step itself");
+  const pending = new URL(now.headers.get("location"), w.base).searchParams.get("pending");
+  const setup = await w.ask(alice, "/account/totp/setup");
+  const done = await w.ask(alice, "/account/totp/confirm", { code: await totpFor(setup.secret, Math.floor(Date.now() / 1000 / 30)), pending_id: pending });
+  assert.equal(done.http, 200);
+  assert.ok(w.codeOf(await w.call(done.redirect, { headers: { cookie: alice } })));
+  // whoever has the step is asked for it, open time or not
+  const thief = await w.login("alice");
+  assert.equal((await w.ask(thief, "/register/passkey/begin")).error, "rule_step_first");
+
+  // signed in with a passkey (a rule for every way in), the authenticator may be set up without anybody's leave
+  const carol = await w.reg("carol");
+  w.set([{ apps: [PANEL], steps: ["totp"] }]);
+  assert.equal((await w.ask(carol, "/account/totp/setup")).http, 403);
+  await w.patch(carol, { amr: ["hwk", "pop"] });
+  assert.equal((await w.ask(carol, "/account/totp/setup")).http, 200);
+});
+
+test("Sign-in rules: the pages of the service ask for the step themselves, and an administrator meets every rule before administering", async () => {
+  const w = await ruledWorld();
+  const boss = await w.reg("boss");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  await w.totp("boss");
+  w.set([{ apps: ["client:some-app"], who: ["role:admin"], methods: ["password"], steps: ["totp"] }]);
+  assert.equal((await w.call("/account", { headers: { cookie: boss } })).status, 200);
+  assert.equal((await w.ask(boss, "/admin/api", { action: "registration", value: "open" })).error, "rule_step_first");
+  const call = await w.ask(boss, "/account/qr/create", { name: "x" });
+  assert.equal(call.error, "rule_step_first");
+  const back = await w.pass(boss, "boss", call);
+  assert.equal(back.headers.get("location"), w.base + "/account");
+  assert.equal((await w.ask(boss, "/account/qr/create", { name: "x" })).http, 200);
+  assert.equal((await w.ask(boss, "/admin/api", { action: "registration", value: "closed" })).http, 200);
+  // /admin itself, for a new sign-in
+  const boss2 = await w.login("boss");
+  const admin = await w.call("/admin", { headers: { cookie: boss2 } });
+  assert.equal((await w.pass(boss2, "boss", admin)).headers.get("location"), w.base + "/admin");
+  assert.equal((await w.call("/admin", { headers: { cookie: boss2 } })).status, 200);
+  // a step that counts for a minute is asked again after it, everywhere
+  w.set([{ steps: ["totp"], step_max_age: 60 }]);
+  assert.equal((await w.call("/account", { headers: { cookie: boss2 } })).status, 200);
+  await w.patch(boss2, { steps: { totp: Math.floor(Date.now() / 1000) - 61 } });
+  assert.equal((await w.call("/account", { headers: { cookie: boss2 } })).status, 302);
+  // kept out of an app however one comes: that is no reason to keep them from their own account
+  w.set([{ apps: ["client:some-app"], action: "block" }]);
+  assert.equal((await w.ask(boss2, "/account/qr/create", { name: "y" })).http, 200);
+});
+
+test("Sign-in rules: which QR code it was, where from, and what an address rule holds on to", async () => {
+  const w = await ruledWorld();
+  const alice = await w.reg("alice");
+  const pc = qrBrowserIn(w, { country: "JP" });
+  const q = await pc.begin();
+  const phone = await qrPhone(w, alice, q.id);
+  assert.equal((await phone.post("/qr/approve", { number: (await pc.poll(q.id)).number })).http, 200);
+  assert.equal((await pc.finish(q.id)).http, 200);
+  const sid = pc.cookies().split("; ").find((c) => c.startsWith("fucf_auth_sid="));
+  assert.equal((await w.sessionOf(sid)).qr, "phone");
+  w.set([{ apps: [PANEL], methods: ["qr:auto"], action: "block" }]);
+  assert.ok(w.codeOf(await w.authorize(sid)), "a code a phone said yes to is another kind");
+  w.set([{ apps: [PANEL], methods: ["qr"], action: "block" }]);
+  assert.equal((await w.authorize(sid)).status, 403);
+  await w.patch(sid, { qr: undefined });
+  w.set([{ apps: [PANEL], methods: ["qr:auto"], action: "block" }]);
+  assert.equal((await w.authorize(sid)).status, 200, "one from before that was kept: sign in again");
+
+  const from = (country, ip = "198.51.100.7") => (cookie) => worker.fetch(new Request(`${w.base}/authorize?response_type=code&client_id=dashboard-fucloudflare&redirect_uri=${encodeURIComponent("https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback")}&scope=openid&code_challenge=x&code_challenge_method=S256`,
+    { headers: { cookie, "cf-ipcountry": country, "cf-connecting-ip": ip } }), w.env, {});
+  w.set([{ apps: [PANEL], from: ["country:CN", "ip:203.0.113.0/24"], from_outside: true, action: "block" }]);
+  assert.ok(w.codeOf(await from("CN")(alice)));
+  assert.ok(w.codeOf(await from("US", "203.0.113.5")(alice)));
+  assert.equal((await from("US")(alice)).status, 403);
+  assert.equal((await from("")(alice)).status, 403, "no country known: no entry");
+
+  // an address a rule names does not come off by the account's own hand
+  const uid = await w.uid("alice");
+  for (const e of ["old@corp.example", "free@else.example"]) await w.env.AUTH_DB.prepare("INSERT INTO user_emails (user_id, email, verified, source, created_at) VALUES (?, ?, 1, 'admin', 1)").bind(uid, e).run();
+  w.set([{ apps: ["client:some-app"], who: ["domain:corp.example"], methods: ["passkey"], action: "block" }]);
+  assert.equal((await w.ask(alice, "/account/email/remove", { email: "old@corp.example" })).error, "email_in_rule");
+  assert.equal((await w.ask(alice, "/account/email/remove", { email: "free@else.example" })).http, 200);
+});
+
+test("Sign-in rules: ending everything an account has open ends its sessions, codes and tokens; a later sign-in is a new one", async () => {
+  const w = await ruledWorld();
+  const alice = await w.reg("alice");
+  const bob = await w.reg("bob");
+  const code = w.codeOf(await w.authorize(alice));
+  const tok = await w.trade(w.codeOf(await w.authorize(alice)));
+  const uid = await w.uid("alice");
+  w.set([], { ended: { [uid]: Math.floor(Date.now() / 1000) } });
+  assert.equal((await w.authorize(alice)).status, 200, "the sign-in page");
+  assert.equal((await w.call("/account", { headers: { cookie: alice } })).status, 302);
+  assert.equal((await w.trade(code)).http, 400);
+  assert.equal(await w.info(tok.access_token), 401);
+  assert.equal((await w.token({ grant_type: "refresh_token", refresh_token: tok.refresh_token })).http, 400);
+  assert.ok(w.codeOf(await w.authorize(bob)));
+  w.set([], { ended: { [uid]: Math.floor(Date.now() / 1000) - 1 } });
+  assert.ok(w.codeOf(await w.authorize(await w.login("alice"))));
+});
+
+test("Sign-in rules: on the way to one Access application its own rule asks; a session for one request alone passes the step there too", async () => {
+  const w = await ruledWorld();
+  const alice = await w.reg("alice");
+  await w.totp("alice");
+  const cb = "https://auth.fucloudflare.com/cdn-cgi/access/callback";
+  await w.env.AUTH_DB.prepare("INSERT INTO oauth_clients (client_id, client_secret_hash, name, redirect_uris, scopes, require_pkce, trusted, created_at) VALUES ('fucf-access', NULL, 'fucf Access', ?, 'openid', 0, 1, 1)").bind(JSON.stringify([cb])).run();
+  w.set([{ apps: ["access:novnc"], methods: ["password"], steps: ["totp"] }]);
+  const go = (app, cookie = alice) => w.authorize(cookie, Object.assign({ client_id: "fucf-access", redirect_uri: cb }, app ? { fucf_app: app } : {}));
+  assert.equal(new URL((await go("chat")).headers.get("location")).pathname, "/cdn-cgi/access/callback");
+  const asked = await go("novnc");
+  assert.deepEqual(w.notes(asked).map((n) => [n.what, n.app]), [["step", "access:novnc"]]);
+  const res = await w.pass(alice, "alice", asked);
+  assert.equal(new URL(res.headers.get("location")).pathname, "/cdn-cgi/access/callback");
+  assert.deepEqual(w.notes(res), [], "Access writes its own line of who came in");
+  // "this site only"
+  const wait = await w.authorize("", { client_id: "fucf-access", redirect_uri: cb, fucf_app: "novnc" });
+  const at = /\/authorize\?pending=([A-Za-z0-9_-]{20,})/.exec(await wait.text())[0];
+  const once = extractCookie(await onceLogin(w, "alice", at), "fucf_auth_once_" + (await (async () => { const { createHash } = await import("node:crypto"); return createHash("sha256").update("once:" + at.split("=")[1]).digest("hex").slice(0, 16); })()));
+  const step = await w.call(at, { headers: { cookie: once } });
+  assert.equal(new URL((await w.pass(once, "alice", step)).headers.get("location")).pathname, "/cdn-cgi/access/callback");
+});
+
+test("Sign-in rules: what fucf asks for its Access pages names kinds and never a secret", async () => {
+  const key = "k".repeat(64);
+  const w = await ruledWorld({ FUCF_INTERNAL_KEY: key });
+  const alice = await w.reg("alice");
+  await w.totp("alice");
+  await fixedCode(w, alice, { name: "tv", auto: true });
+  const internal = async (data) => (await w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", "x-fucf-internal": key }, body: JSON.stringify(data) })).json();
+  const { people, providers } = await internal({ action: "rules-people" });
+  assert.equal(people.length, 1);
+  const p = people[0];
+  assert.deepEqual([p.username, p.password, p.totp, p.passkeys, p.providers, p.qr_codes, p.qr_auto, p.emails], ["alice", true, true, 0, [], 1, 1, []]);
+  assert.deepEqual(providers, [{ id: "linuxdo", name: providers[0].name }]);
+  assert.ok(!/JBSWY3|pbkdf|\$/.test(JSON.stringify(people)));
+  const c = await internal({ action: "rules-check", user_id: p.id, client_id: "dashboard-fucloudflare", first: "password", steps: [] });
+  assert.deepEqual([c.method, c.listed, c.mfa], [true, true, false]);
+  assert.equal((await internal({ action: "rules-check", user_id: p.id, client_id: "nope" })).client, false);
+  const s = (await internal({ action: "person-sessions", user_id: p.id })).sessions;
+  assert.equal(s.length, 1);
+  assert.deepEqual([s[0].first, Object.keys(s[0]).includes("sid")], ["password", false]);
+});
+
+test("Sign-in rules: another place, or these pages shut, is no way to set a step up either", async () => {
+  const w = await ruledWorld();
+  const boss = await w.reg("boss"), alice = await w.reg("alice");
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
+  const at = async (country, cookie, path, data = {}) => {
+    const r = await worker.fetch(new Request(w.base + path, { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie, "x-csrf-token": await w.csrf(cookie), "cf-ipcountry": country, "cf-connecting-ip": "198.51.100.7" }, body: JSON.stringify(data) }), w.env, {});
+    return r.status;
+  };
+  const ways = [["/account/totp/setup", {}], ["/register/passkey/begin", {}], ["/account/qr/create", { name: "x", days: 1, uses: 1, auto: true }]];
+  const jp = { from: ["country:JP"], from_outside: true, action: "block" };
+  const code = { methods: ["password"], steps: ["totp"] };
+  // kept out from there by one rule, a step asked for by the next: from neither place
+  w.set([jp, code]);
+  for (const c of ["CN", "JP", ""]) for (const [path, data] of ways) assert.equal(await at(c, alice, path, data), 403, `${c} ${path}`);
+  // let in from there without it: what is set up there would count here
+  w.set([{ from: ["country:CN"], action: "allow" }, code]);
+  for (const c of ["CN", "JP"]) for (const [path, data] of ways) assert.equal(await at(c, alice, path, data), 403, `${c} ${path}`);
+  w.set([Object.assign({ from: ["country:JP"] }, code)]);
+  for (const c of ["CN", "JP"]) for (const [path, data] of ways) assert.equal(await at(c, alice, path, data), 403, `${c} ${path}`);
+  // a rule about a place alone does not stop who is where it lets them be
+  w.set([jp]);
+  assert.equal(await at("JP", alice, "/account/totp/setup"), 200);
+  assert.equal(await at("CN", alice, "/account/totp/setup"), 403);
+
+  // these pages shut: the administration with them; an app shut: not
+  for (const apps of [["auth"], ["*"]]) {
+    w.set([{ apps, action: "block" }]);
+    assert.equal((await w.call("/admin", { headers: { cookie: boss } })).status, 403);
+    assert.equal((await w.ask(boss, "/admin/api", { action: "registration", value: "open" })).http, 403);
+    assert.equal((await w.ask(boss, "/account/totp/setup")).http, 403);
+  }
+  w.set([{ apps: [PANEL], action: "block" }]);
+  assert.equal((await w.call("/admin", { headers: { cookie: boss } })).status, 200);
+  assert.equal((await w.ask(boss, "/account/totp/setup")).http, 200);
+});
+
+test("Sign-in rules: addresses that could not be read are not known, and accounts that could not be listed are an error", async () => {
+  const w = await ruledWorld();
+  const alice = await w.reg("alice");
+  w.set([{ apps: [PANEL], who: ["email:somebody@else.example"], action: "block" }]);
+  assert.ok(w.codeOf(await w.authorize(alice)));
+  const db = w.env.AUTH_DB, prepare = db.prepare.bind(db);
+  let broken = /FROM user_emails WHERE user_id = \? AND verified/;
+  db.prepare = (sql) => { if (broken.test(sql)) throw new Error("no answer"); return prepare(sql); };
+  assert.equal((await w.authorize(alice)).status, 403);
+  broken = /totp_enabled, created_at FROM users/;
+  const key = w.env.FUCF_INTERNAL_KEY = "k".repeat(64);
+  const r = await w.call("/admin/api", { method: "POST", headers: { "content-type": "application/json", "x-fucf-internal": key }, body: JSON.stringify({ action: "rules-people" }) }).catch(() => ({ status: 500 }));
+  assert.ok(r.status >= 500, "not an empty list");
+});
+
+test("Signing out here, and every other way a session ends early, is told for the sites behind Access; one for a single request is not", async () => {
+  const w = await ruledWorld();
+  const told = (res) => JSON.parse(decodeURIComponent(res.headers.get("x-fucf-access-ended") || "%5B%5D"));
+  const claimOf = async (res) => JSON.parse(Buffer.from((await w.trade(w.codeOf(res))).id_token.split(".")[1], "base64url").toString()).fucf;
+  const signIn = (name, cookie = "") => w.call("/login/password", { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie }, body: JSON.stringify({ identifier: name, password: "a long password here" }) });
+  const known = (cookie) => "s" + cookie.split("=")[1].slice(0, 14);
+  const alice = await w.reg("alice"), uid = await w.uid("alice");
+  await w.reg("bob");
+  const c = await claimOf(await w.authorize(alice)), ends = (await w.sessionOf(alice)).expires_at;
+  assert.deepEqual([c.sid, c.until], [known(alice), ends]);
+  assert.ok(c.sid.length < alice.split("=")[1].length / 2, "nothing one could sign in with");
+
+  // signed in again in the same browser: known by the same name, so that signing out ends both
+  const again = await signIn("alice", alice), now = extractCookie(again, "fucf_auth_sid");
+  assert.deepEqual(told(again), []);
+  assert.notEqual(now, alice);
+  assert.equal((await claimOf(await w.authorize(now))).sid, c.sid);
+  assert.equal(await w.env.AUTH_KV.get("session:" + alice.split("=")[1]), null, "and the one it took over is no line of its own on the account page: revoking that would shut this one out");
+  const out = await w.call("/logout", { method: "POST", headers: { cookie: now, origin: w.base } });
+  assert.deepEqual(told(out).map((x) => x.slice(0, 2)), [[c.sid, uid]]);
+  assert.ok(told(out)[0][2] >= ends);
+  // the list's line that cannot be deleted does not keep it from being told
+  const third = await w.login("alice"), del = w.env.AUTH_KV.delete.bind(w.env.AUTH_KV);
+  w.env.AUTH_KV.delete = async (k) => { if (k.startsWith("sess_idx:")) throw new Error("no store"); return del(k); };
+  assert.equal(told(await w.call("/logout", { method: "POST", headers: { cookie: third, origin: w.base } })).length, 1);
+  w.env.AUTH_KV.delete = del;
+  // one nobody knows says nothing (or anybody could fill the list)
+  assert.deepEqual(told(await w.call("/logout", { method: "POST", headers: { cookie: "fucf_auth_sid=made-up-by-somebody-else", origin: w.base } })), []);
+  // nor a sign-out refused
+  const one = await w.login("alice"), two = await w.login("alice");
+  assert.deepEqual(told(await w.call("/logout", { method: "POST", headers: { cookie: one, origin: w.base, "x-csrf-token": "wrong" } })), []);
+
+  // revoked from another browser's account page
+  assert.deepEqual(told((await w.ask(one, "/account/session/revoke", { sid: two.split("=")[1] })).res).map((x) => x.slice(0, 2)), [[known(two), uid]]);
+  // another account takes the browser over
+  assert.deepEqual(told(await signIn("bob", one)).map((x) => x.slice(0, 2)), [[known(one), uid]]);
+  // (a QR code revoked with its sessions: in the test of that)
+
+  // for one request alone: it ends as soon as that is answered, and ends nothing else
+  const at = /\/authorize\?pending=([A-Za-z0-9_-]{20,})/.exec(await (await w.authorize("")).text())[0];
+  const once = extractCookie(await onceLogin(w, "alice", at), "fucf_auth_once_" + createHash("sha256").update("once:" + at.split("=")[1]).digest("hex").slice(0, 16));
+  const res = await w.call(at, { headers: { cookie: once } });
+  assert.deepEqual(told(res), []);
+  const alone = await claimOf(res);
+  assert.equal(alone.until, 0, "a day, not the ten minutes of its session here");
 });

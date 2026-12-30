@@ -246,6 +246,12 @@ fn totp_code(secret: &[u8], step: u64) -> String {
     format!("{:06}", number % 1_000_000)
 }
 
+/// The code an authenticator app shows for this secret now.
+#[cfg(test)]
+pub(crate) fn totp_now(secret: &str) -> String {
+    totp_code(&unbase32(secret).unwrap(), (now() / 30) as u64)
+}
+
 /// The step a code belongs to, if it is one of now, just before or just
 /// after (clocks differ a little).
 fn totp_step(secret: &[u8], code: &str, at: i64) -> Option<u64> {
@@ -548,8 +554,29 @@ struct Session {
     /// How it was opened: password, password+totp, password+backup_code, password+passkey, passkey.
     #[serde(default)]
     method: String,
+    /// Opened through single sign-on at the fleet's own auth service: whose
+    /// account there, and how that was signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on: Option<SignOn>,
     #[serde(default, skip_serializing_if = "SyncMeta::is_unset")]
     sync: SyncMeta,
+}
+
+/// The sign-in at the auth service a panel session stands on, for the
+/// sign-in rules (crate::edge::access::rules).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignOn {
+    /// The account's id there.
+    pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<crate::edge::access::rules::Sign>,
+}
+
+/// A panel session that came through single sign-on ([`Accounts::signed_on`]).
+pub struct SignedOn {
+    pub created: u64,
+    /// None: at another provider, or by a build that did not keep it.
+    pub on: Option<SignOn>,
 }
 
 /// An API token (Cloudflare style): what it may do is in its policies.
@@ -834,6 +861,9 @@ struct PendingClaims {
     k: char,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uid: Option<String>,
+    /// For a single sign-on under way: the sign-in it stands on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on: Option<SignOn>,
     exp: i64,
 }
 
@@ -846,11 +876,12 @@ fn pending_key(cluster_secret: &[u8]) -> ring::hmac::Key {
     ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &derived)
 }
 
-fn seal_pending(secret: &[u8], kind: char, uid: Option<&str>, exp: i64) -> String {
+fn seal_pending(secret: &[u8], kind: char, uid: Option<&str>, on: Option<SignOn>, exp: i64) -> String {
     let claims = PendingClaims {
         jti: b64(&random(16)),
         k: kind,
         uid: uid.map(str::to_string),
+        on,
         exp,
     };
     let payload = b64(&serde_json::to_vec(&claims).unwrap_or_default());
@@ -1330,8 +1361,12 @@ impl Accounts {
     }
 
     fn hold_pending(&self, kind: char, uid: Option<&str>) -> String {
+        self.hold_pending_on(kind, uid, None)
+    }
+
+    fn hold_pending_on(&self, kind: char, uid: Option<&str>, on: Option<SignOn>) -> String {
         let secret = self.cluster_secret_bytes();
-        seal_pending(&secret, kind, uid, now() + PENDING_SECS)
+        seal_pending(&secret, kind, uid, on, now() + PENDING_SECS)
     }
 
     fn verify_pending(&self, token: &str, expected_kind: char) -> Option<PendingClaims> {
@@ -1540,7 +1575,7 @@ impl Accounts {
         Ok(())
     }
 
-    fn open_session(data: &mut Data, clock: &HlcClock, node: &str, user_id: &str, method: &str, client: &Client) -> (String, Value) {
+    fn open_session(data: &mut Data, clock: &HlcClock, node: &str, user_id: &str, method: &str, on: Option<SignOn>, client: &Client) -> (String, Value) {
         let token = format!("{SESSION_PREFIX}{}", b64(&random(32)));
         let at = now();
         let mut expired = Vec::new();
@@ -1569,6 +1604,7 @@ impl Accounts {
             ip: client.ip.clone(),
             agent: client.agent.chars().take(200).collect(),
             method: method.to_string(),
+            on,
             sync: s_sync,
         });
         let u_sync = stamp_acc(data, clock, node, false);
@@ -1633,7 +1669,7 @@ impl Accounts {
                 }
                 Ok(Err(methods))
             } else {
-                let (token, view) = Self::open_session(&mut data, &self.clock, &node, &id, "password", client);
+                let (token, view) = Self::open_session(&mut data, &self.clock, &node, &id, "password", None, client);
                 Ok(Ok((token, view, data.clone())))
             }
         };
@@ -1732,7 +1768,7 @@ impl Accounts {
                     data.spent_jti_rev.insert(claims.jti.clone(), rev);
                     data.ticket_wrong.remove(&claims.jti);
                     data.ticket_wrong_rev.remove(&claims.jti);
-                    let (token, view) = Self::open_session(&mut data, &self.clock, &node, &user_id, method, client);
+                    let (token, view) = Self::open_session(&mut data, &self.clock, &node, &user_id, method, claims.on.clone(), client);
                     (Ok((token, view)), Some(data.clone()))
                 }
                 Err(e) => {
@@ -1845,6 +1881,13 @@ impl Accounts {
         } else {
             SessionMiss::User
         }
+    }
+
+    /// How a session (by id) came through single sign-on; None: it did not.
+    pub fn signed_on(&self, session_id: &str) -> Option<SignedOn> {
+        let data = self.data.lock().unwrap();
+        let s = data.sessions.iter().find(|s| s.id == session_id)?;
+        (s.on.is_some() || s.method == "oauth").then(|| SignedOn { created: s.created.max(0) as u64, on: s.on.clone() })
     }
 
     pub fn logout(&self, session_id: &str) {
@@ -2168,7 +2211,7 @@ impl Accounts {
                 if let Some(pk) = data.users[idx].passkeys.iter_mut().find(|p| p.id == assertion.id) {
                     pk.sync = pk_sync;
                 }
-                Ok(Self::open_session(&mut data, &self.clock, &node, &user_id, "passkey", client))
+                Ok(Self::open_session(&mut data, &self.clock, &node, &user_id, "passkey", None, client))
             })();
             (attempt, Some(data.clone()))
         };
@@ -2290,7 +2333,7 @@ impl Accounts {
     /// single-use code. The session itself is opened only by
     /// [`Accounts::oauth_redeem`], so no session token ever travels in the
     /// address bar: the code is worth nothing after a minute or one use.
-    pub fn oauth_handoff(&self, raw_email: &str, client: &Client) -> Result<String, AuthError> {
+    pub fn oauth_handoff(&self, raw_email: &str, on: Option<SignOn>, client: &Client) -> Result<String, AuthError> {
         self.check_writable()?;
         let email = normalize_email(raw_email)?;
         let node = self.sync_node();
@@ -2336,7 +2379,7 @@ impl Accounts {
             id
         };
         let secret = self.cluster_secret_bytes();
-        Ok(seal_pending(&secret, OAUTH_HANDOFF_KIND, Some(&user_id), now() + OAUTH_HANDOFF_SECS))
+        Ok(seal_pending(&secret, OAUTH_HANDOFF_KIND, Some(&user_id), on, now() + OAUTH_HANDOFF_SECS))
     }
 
     /// Open the panel session an [`Accounts::oauth_handoff`] code stands
@@ -2374,14 +2417,14 @@ impl Accounts {
                     }
                     Ok(Err(methods))
                 }
-                Some(_) => Ok(Ok(Self::open_session(&mut data, &self.clock, &node, &user_id, "oauth", client))),
+                Some(_) => Ok(Ok(Self::open_session(&mut data, &self.clock, &node, &user_id, "oauth", claims.on.clone(), client))),
             };
             (res, data.clone())
         };
         self.commit_snapshot(snap);
         match res? {
             Ok((token, view)) => Ok(Login::Session(token, view)),
-            Err(methods) => Ok(Login::SecondStep { ticket: self.hold_pending('t', Some(&user_id)), methods }),
+            Err(methods) => Ok(Login::SecondStep { ticket: self.hold_pending_on('t', Some(&user_id), claims.on), methods }),
         }
     }
 
@@ -3947,7 +3990,7 @@ mod tests {
     fn an_oauth_handoff_code_opens_one_session_once_and_is_no_session_token_itself() {
         let a = accounts();
         sso_on(&a, true);
-        let code = a.oauth_handoff("SSO@Example.com", &client()).unwrap();
+        let code = a.oauth_handoff("SSO@Example.com", None, &client()).unwrap();
         assert!(code.starts_with(PENDING_PREFIX) && !code.contains(SESSION_PREFIX));
         assert!(a.session(&code).is_none(), "the code is not a session");
         let Login::Session(token, user) = a.oauth_redeem(&code, &client()).unwrap() else { panic!("no second step is on") };
@@ -3955,7 +3998,7 @@ mod tests {
         assert_eq!(a.session(&token).unwrap().role, Role::Viewer);
         assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2004, "a code is for one sign-in");
         // a second round for the same address makes no second user
-        let again = a.oauth_handoff("sso@example.com", &client()).unwrap();
+        let again = a.oauth_handoff("sso@example.com", None, &client()).unwrap();
         assert!(a.oauth_redeem(&again, &client()).is_ok());
         assert_eq!(a.users().len(), 1);
         std::fs::remove_file(a.path.as_ref().unwrap()).ok();
@@ -3965,7 +4008,7 @@ mod tests {
     fn an_oauth_handoff_code_is_spent_on_every_node_and_expires_within_a_minute() {
         let (a, b) = (accounts(), accounts());
         sso_on(&a, true);
-        let code = a.oauth_handoff("sso@example.com", &client()).unwrap();
+        let code = a.oauth_handoff("sso@example.com", None, &client()).unwrap();
         b.merge_delta(&a.export_since(0, None).unwrap(), &b.clock).unwrap();
         assert!(b.oauth_redeem(&code, &client()).is_ok(), "the code is stateless: any node of the fleet takes it");
         a.merge_delta(&b.export_since(0, None).unwrap(), &a.clock).unwrap();
@@ -3973,17 +4016,17 @@ mod tests {
 
         let uid = a.data.lock().unwrap().users[0].id.clone();
         let secret = a.cluster_secret_bytes();
-        let stale = seal_pending(&secret, OAUTH_HANDOFF_KIND, Some(&uid), now() - 1);
+        let stale = seal_pending(&secret, OAUTH_HANDOFF_KIND, Some(&uid), None, now() - 1);
         assert_eq!(a.oauth_redeem(&stale, &client()).unwrap_err().code, 2004);
-        let fresh = a.oauth_handoff("sso@example.com", &client()).unwrap();
+        let fresh = a.oauth_handoff("sso@example.com", None, &client()).unwrap();
         let claims = a.verify_pending(&fresh, OAUTH_HANDOFF_KIND).unwrap();
         assert!(claims.exp <= now() + OAUTH_HANDOFF_SECS && OAUTH_HANDOFF_SECS <= 60);
         // other signed tickets are of other kinds, and a forged one does not verify
-        let ticket = seal_pending(&secret, 't', Some(&uid), now() + 60);
+        let ticket = seal_pending(&secret, 't', Some(&uid), None, now() + 60);
         assert_eq!(a.oauth_redeem(&ticket, &client()).unwrap_err().code, 2004);
-        let forged = seal_pending(b"not the cluster secret", OAUTH_HANDOFF_KIND, Some(&uid), now() + 60);
+        let forged = seal_pending(b"not the cluster secret", OAUTH_HANDOFF_KIND, Some(&uid), None, now() + 60);
         assert_eq!(a.oauth_redeem(&forged, &client()).unwrap_err().code, 2004);
-        let nobody = seal_pending(&secret, OAUTH_HANDOFF_KIND, None, now() + 60);
+        let nobody = seal_pending(&secret, OAUTH_HANDOFF_KIND, None, None, now() + 60);
         assert_eq!(a.oauth_redeem(&nobody, &client()).unwrap_err().code, 2004);
         std::fs::remove_file(a.path.as_ref().unwrap()).ok();
         std::fs::remove_file(b.path.as_ref().unwrap()).ok();
@@ -3993,16 +4036,16 @@ mod tests {
     fn an_oauth_handoff_needs_an_account_that_may_sign_in() {
         let a = accounts();
         sso_on(&a, false);
-        let e = a.oauth_handoff("stranger@example.com", &client()).unwrap_err();
+        let e = a.oauth_handoff("stranger@example.com", None, &client()).unwrap_err();
         assert_eq!((e.code, e.message.contains("no panel account")), (2005, true));
         assert!(a.users().is_empty());
         a.create_user("member@example.com", Role::Editor, Some("a good password"), "member@example.com", &client()).unwrap();
-        let code = a.oauth_handoff("member@example.com", &client()).unwrap();
+        let code = a.oauth_handoff("member@example.com", None, &client()).unwrap();
         // disabled between the callback and the redeeming
         a.data.lock().unwrap().users[0].disabled = true;
         assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2005);
-        assert_eq!(a.oauth_handoff("member@example.com", &client()).unwrap_err().code, 2005);
-        assert_eq!(a.oauth_handoff("not an address", &client()).unwrap_err().code, 2011);
+        assert_eq!(a.oauth_handoff("member@example.com", None, &client()).unwrap_err().code, 2005);
+        assert_eq!(a.oauth_handoff("not an address", None, &client()).unwrap_err().code, 2011);
         std::fs::remove_file(a.path.as_ref().unwrap()).ok();
     }
 
@@ -4016,7 +4059,7 @@ mod tests {
         let secret = unbase32(&secret).unwrap();
         a.totp_enable(&owner, &totp_code(&secret, (now() / 30) as u64), &client()).unwrap();
         // the provider vouches for the address: that opens no session by itself
-        let code = a.oauth_handoff("owner@example.com", &client()).unwrap();
+        let code = a.oauth_handoff("owner@example.com", None, &client()).unwrap();
         let Login::SecondStep { ticket, methods } = a.oauth_redeem(&code, &client()).unwrap() else { panic!("a session without the second step") };
         assert!(methods.contains(&"totp"));
         assert_eq!(a.oauth_redeem(&code, &client()).unwrap_err().code, 2004, "the code is spent all the same");

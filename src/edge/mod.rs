@@ -1710,6 +1710,8 @@ pub struct Edge {
     /// Until when (unix seconds) the panel's node is taken as unreachable:
     /// panel requests are answered by this node's own API meanwhile.
     panel_down_until: std::sync::atomic::AtomicU64,
+    /// What the sign-in rules decided here lately (crate::edge::access::rules).
+    pub access_log: Arc<std::sync::Mutex<access::rules::Log>>,
 }
 
 /// Counts a request as under way for as long as it lives.
@@ -1968,6 +1970,7 @@ impl Edge {
             ws_live: Arc::new(AtomicUsize::new(0)),
             busy: AtomicUsize::new(0),
             panel_down_until: Default::default(),
+            access_log: Default::default(),
         })
     }
 
@@ -3089,7 +3092,7 @@ impl Edge {
         url: &str,
         headers: Vec<(String, String)>,
         mut body: ReqBody,
-        on_upgrade: Option<websocket::ClientSide>,
+        mut on_upgrade: Option<websocket::ClientSide>,
     ) -> Result<Response<Body>, String> {
         let uri: hyper::Uri = url.parse().map_err(|e| format!("invalid URL '{url}': {e}"))?;
         let https = match uri.scheme_str() {
@@ -3136,9 +3139,12 @@ impl Edge {
         let mut stopped = None;
         if let Some(zone) = zone {
             let parent_headers = header_map(&parent.headers);
-            match access::gate_subrequest(snap, zone, &host, &info.path, &map, &parent_headers) {
+            match access::gate_subrequest(snap, zone, &host, &info.path, &map, &parent_headers, access::From { ip: parent.ip, country: &parent.country }) {
                 access::Gate::Stop(resp) => stopped = Some(resp),
-                access::Gate::Signed(who) => access::to_origin(&mut map, Some(&who)),
+                access::Gate::Signed(who) => {
+                    access::to_origin(&mut map, Some(&who));
+                    on_upgrade = on_upgrade.map(|c| access::hold(self, c, &who));
+                }
                 access::Gate::Open => access::to_origin(&mut map, None),
             }
             info.headers = header_pairs(&map);
@@ -3564,7 +3570,8 @@ impl Edge {
                 if access::signs(&endpoint) && self.secrets_elsewhere() {
                     return self.clone().hand_to_full_node(ip, ssl, req).await;
                 }
-                return Ok(access::serve(self.clone(), endpoint, req, host).await);
+                let country = self.country_of(ip);
+                return Ok(access::serve(self.clone(), endpoint, req, host, access::From { ip: Some(ip), country: &country }).await);
             }
             let snap_cgi = self.store.snapshot();
             let listener_cgi = req.extensions().get::<proxy::ListenerInfo>().cloned();
@@ -3759,7 +3766,7 @@ impl Edge {
         // origin's request headers it was not sent, by a full node asked in place of the
         // origin (crate::edge::tierfetch), and the request as it came is kept in case that
         // node does not take it after all
-        let mut whole_later = match self.needs_full_node(&snap, zone, &host, &req) {
+        let mut whole_later = match self.needs_full_node(&snap, zone, &host, ip, &req) {
             // (what a full node answers for this one is not kept here)
             FullNode::Whole if req.extensions().get::<prefetch::Prefetch>().is_some() => {
                 return Err(EdgeError::new(503, "Not here", "this node hands requests for this name to a full node"));
@@ -3811,7 +3818,7 @@ impl Edge {
         }
 
         let is_upgrade = websocket::is_upgrade(&req);
-        let on_upgrade = websocket::client_side(&mut req);
+        let mut on_upgrade = websocket::client_side(&mut req);
         let grpc = settings.grpc && req.version() >= hyper::Version::HTTP_2 && is_grpc(req.headers());
         let (parts, incoming) = req.into_parts();
         let page_lang = Lang::from_headers(&parts.headers);
@@ -3869,19 +3876,24 @@ impl Edge {
         // Access (crate::edge::access): after the firewall rules (where they run: a paused
         // zone has none), before the waiting room, the cache, snippets, Workers and the origin
         let access_host = info.host.clone();
+        let (asked_ip, asked_country) = (info.ip, info.country.clone());
         let gate_access = |headers: &HeaderMap, path: &str| {
             let edge = self.clone();
             let (host, path, method, headers) = (access_host.clone(), path.to_string(), parts.method.clone(), headers.clone());
-            let query = asked_query.clone();
+            let (query, country) = (asked_query.clone(), asked_country.clone());
             async move {
-                let asked = access::Asked { host: &host, path: &path, query: &query, method: &method, headers: &headers };
+                let from = access::From { ip: asked_ip, country: &country };
+                let asked = access::Asked { host: &host, path: &path, query: &query, method: &method, headers: &headers, from };
                 access::gate(&edge, zone, &asked).await
             }
         };
         if zone.zone.paused {
             match gate_access(&headers, &info.path).await {
                 access::Gate::Stop(resp) => return Ok(resp),
-                access::Gate::Signed(who) => access::to_origin(&mut headers, Some(&who)),
+                access::Gate::Signed(who) => {
+                    access::to_origin(&mut headers, Some(&who));
+                    on_upgrade = on_upgrade.map(|c| access::hold(&self, c, &who));
+                }
                 access::Gate::Open => access::to_origin(&mut headers, None),
             }
             info.headers = header_pairs(&headers);
@@ -4005,7 +4017,10 @@ impl Edge {
             // Access: a sign-in, a 401 or a 403 here; the origin hears who signed in
             match gate_access(&headers, &info.path).await {
                 access::Gate::Stop(resp) => return Ok(resp),
-                access::Gate::Signed(who) => access::to_origin(&mut headers, Some(&who)),
+                access::Gate::Signed(who) => {
+                    access::to_origin(&mut headers, Some(&who));
+                    on_upgrade = on_upgrade.map(|c| access::hold(&self, c, &who));
+                }
                 access::Gate::Open => access::to_origin(&mut headers, None),
             }
             info.headers = header_pairs(&headers);
@@ -4227,6 +4242,11 @@ impl Edge {
 }
 
 impl Edge {
+    /// The visitor's country, two letters; empty: not known.
+    pub(crate) fn country_of(&self, ip: IpAddr) -> String {
+        self.geo.get().and_then(|geo| geo.locate(ip).country).unwrap_or_default()
+    }
+
     /// What the rules see of a request: the visitor's place, network,
     /// threat and bot scores, its TLS fingerprint and headers.
     pub(super) fn visitor_info<B>(&self, req: &Request<B>, ip: IpAddr, ssl: bool, host: String) -> ReqInfo {
@@ -4553,7 +4573,7 @@ impl Edge {
     /// where the request is a `GET` or `HEAD` without a body that no Worker,
     /// snippet or Access application of the zone sees, and that node did not
     /// lately refuse; otherwise it too goes there whole.
-    fn needs_full_node(&self, snap: &Snapshot, zone: &ZoneSnap, host: &str, req: &Request<Body>) -> FullNode {
+    fn needs_full_node(&self, snap: &Snapshot, zone: &ZoneSnap, host: &str, ip: IpAddr, req: &Request<Body>) -> FullNode {
         if !self.secrets_elsewhere() {
             return FullNode::No;
         }
@@ -4565,7 +4585,7 @@ impl Edge {
         if worker.is_some_and(|w| crate::withheld::worker_needs_full_node(w)) {
             return FullNode::Whole;
         }
-        if access::sign_in_needed(snap, zone, host, path, req.method(), req.headers()) || signedurl::needs_key(&zone.zone, path, query) {
+        if access::sign_in_needed(snap, zone, host, path, req.method(), req.headers(), access::From { ip: Some(ip), country: &self.country_of(ip) }) || signedurl::needs_key(&zone.zone, path, query) {
             return FullNode::Whole;
         }
         if !crate::withheld::withheld_origin_headers(&zone.transforms, &zone.zone.settings.non_secret_request_headers) {
@@ -4594,7 +4614,7 @@ impl Edge {
             return;
         }
         let Ok(req) = Request::get("/").header(header::HOST, host).body(full(Bytes::new())) else { return };
-        if !matches!(self.needs_full_node(&snap, zone, host, &req), FullNode::No) {
+        if !matches!(self.needs_full_node(&snap, zone, host, ip, &req), FullNode::No) {
             return;
         }
         let info = self.visitor_info(&req, ip, true, host.to_string());

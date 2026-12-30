@@ -1417,6 +1417,26 @@ fn request_cf(edge: &Edge, info: &ReqInfo) -> serde_json::Value {
     cf
 }
 
+/// Where the built-in auth service's lines for the decision log go
+/// (crate::edge::access::rules).
+struct RuleNotes(Arc<Edge>);
+
+impl RuleNotes {
+    /// `v`: a list of them in percent-encoded JSON.
+    fn take_notes(&self, v: &str) {
+        let text = percent_encoding::percent_decode_str(v).decode_utf8_lossy();
+        for note in serde_json::from_str::<Vec<crate::edge::access::rules::Note>>(&text).unwrap_or_default() {
+            self.0.access_log.lock().unwrap().add(note);
+        }
+    }
+}
+
+/// The sessions the auth service says are over, off its header
+/// ([`crate::edge::access::rules::ENDED_HEADER`]).
+fn ended_sign_ins(v: &str) -> Vec<(String, String, u64)> {
+    serde_json::from_str(&percent_encoding::percent_decode_str(v).decode_utf8_lossy()).unwrap_or_default()
+}
+
 /// [`run`] for a Worker that another one reached with `fetch()`, `depth`
 /// Workers down the chain.
 pub async fn run_at(
@@ -1441,6 +1461,7 @@ pub async fn run_at(
     let name = script.name.clone();
     let head = info.method == "HEAD";
     let origin = (edge.clone(), snap.clone(), info.clone(), body.clone());
+    let log = RuleNotes(edge.clone());
     let mut state = State::new(edge, snap, &script, info, vec![ops::HostBody::Whole(body, None)]);
     state.depth = depth;
     let failed = |why: String| {
@@ -1466,7 +1487,20 @@ pub async fn run_at(
     let bodyless = head || matches!(out.status, 304);
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(out.status).map_err(|_| failed("invalid status".into()))?;
+    let ours = name == auth_service::SCRIPT_NAME;
     for (n, v) in &out.headers {
+        // what the sign-in rules decided is for the log of this node, not for the visitor
+        if ours && n.eq_ignore_ascii_case(crate::edge::access::rules::NOTE_HEADER) {
+            log.take_notes(v);
+            continue;
+        }
+        // told to the fleet before the visitor hears that they are signed out
+        if ours && n.eq_ignore_ascii_case(crate::edge::access::rules::ENDED_HEADER) {
+            if let Err(e) = log.0.store.sign_ins_over(ended_sign_ins(v)).await {
+                tracing::error!("access: sites opened with a sign-in that ended may stay open until they expire: {}", auth_service::store_message(e));
+            }
+            continue;
+        }
         // length and framing are recomputed for the body we actually send (an answer
         // to a HEAD has none: what it says is the length the page would have)
         let framing = n.eq_ignore_ascii_case("content-length") && !bodyless;
@@ -3083,6 +3117,13 @@ mod tests {
         assert!(names.len() > 20);
         let one = |name: &str| -> Result<(), String> {
             let (dir, store, edge) = test_edge(&format!("cases-{name}"));
+            // (what is asked is what they answer: a build without optimisation on a machine with
+            // other things to do needs more CPU time than any limit an administrator can set)
+            let _: Result<(), _> = one_thread_runtime().block_on(store.auth_service_async(|d, _, _| {
+                d.worker_limits = Some(quota::WorkerLimits { admin_cpu_ms: 10 * quota::MAX_CPU_MS, ..Default::default() });
+                Ok(())
+            }));
+            assert_eq!(store.snapshot().worker_limits.cpu_ms_for(None), 10 * quota::MAX_CPU_MS);
             let kv_store = kv::KvStore::open(dir.join("kv"), store.clock(), "au".into()).unwrap();
             let d1_store = db::D1Store::open(dir.join("d1"), store.clock(), "au".into()).unwrap();
             let (ns, d1) = (kv_store.create_namespace("ns").unwrap(), d1_store.create_database("db").unwrap());
@@ -3384,18 +3425,29 @@ const work = {
   splice: [2000, (n) => { const a = []; for (let i = 0; i < n; i++) a.unshift({}); while (a.length) a.splice(0, 1); return a.length; }],
   oldest: [4000, (n) => { const m = new Map(); for (let i = 0; i < 2 * n; i++) { m.set(i, i); if (i >= n) m.delete(m.keys().next().value); } return m.size; }],
 };
-export default { fetch() {
-  const slow = [];
-  for (const [name, [n, f]] of Object.entries(work)) {
-    // (the best of a few: something else may run on this machine)
-    const time = (n) => { let best = Infinity; for (let i = 0; i < 4; i++) { const at = performance.now(); f(n); best = Math.min(best, performance.now() - at); } return best; };
-    const [one, four] = [time(n), time(4 * n)];
-    if (four > 10 * one + 5) slow.push(`${name}: ${one} ms, then ${four} ms`);
-  }
-  return Response.json(slow);
+export default { fetch(request) {
+  const name = new URL(request.url).pathname.slice(1);
+  if (!name) return Response.json(Object.keys(work));
+  const [n, f] = work[name];
+  // (the best of a few: something else may run on this machine)
+  const time = (n) => { let best = Infinity; for (let i = 0; i < 4; i++) { const at = performance.now(); f(n); best = Math.min(best, performance.now() - at); } return best; };
+  const [one, four] = [time(n), time(4 * n)];
+  return new Response(four > 10 * one + 5 ? `${one} ms, then ${four} ms` : "in proportion");
 } };"#;
-        let (status, _, body) = get(&rt, &edge, &store, &script_named("proportion", src), "https://p.example/");
-        assert_eq!((status, body.as_str()), (200, "[]"));
+        // each in a run of its own: all in one could use up a run's CPU time on a slow, busy machine
+        let script = script_named("proportion", src);
+        let names: Vec<String> = serde_json::from_str(&get(&rt, &edge, &store, &script, "https://p.example/").2).unwrap();
+        assert_eq!(names.len(), 8);
+        for name in names {
+            // (measured anew when it was not: other tests start and end on this machine between the
+            // two, and what grows with the square never comes out in proportion)
+            let mut said = Vec::new();
+            while said.len() < 5 && said.last().is_none_or(|s: &(u16, String)| *s != (200, "in proportion".into())) {
+                let (status, _, body) = get(&rt, &edge, &store, &script, &format!("https://p.example/{name}"));
+                said.push((status, body));
+            }
+            assert_eq!(said.last(), Some(&(200, "in proportion".to_string())), "{name}: {said:?}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

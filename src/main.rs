@@ -1019,6 +1019,7 @@ async fn main() -> anyhow::Result<()> {
             events_path: args.data_dir.join("events.json"),
             reports: Default::default(),
             reports_path: args.data_dir.join("reports.json"),
+            access_log: Default::default(),
             limits: Arc::new(limits::Limits::open_accelerate(&args.data_dir)),
             page_shield: Default::default(),
             page_shield_path: args.data_dir.join("page-shield.json"),
@@ -1039,6 +1040,7 @@ async fn main() -> anyhow::Result<()> {
             events_path: args.data_dir.join("events.json"),
             reports: Default::default(),
             reports_path: args.data_dir.join("reports.json"),
+            access_log: Default::default(),
             limits: Arc::new(limits::Limits::load(&args.data_dir.join("usage.json"))),
             page_shield: Arc::new(edge::pageshield::PageShield::load(&args.data_dir.join("page-shield.json"))),
             page_shield_path: args.data_dir.join("page-shield.json"),
@@ -1120,6 +1122,10 @@ async fn main() -> anyhow::Result<()> {
         edge.analytics_engine.clone().spawn();
     }
     edge.stats = telemetry.stats.clone();
+    if !accel {
+        edge.access_log.lock().unwrap().load(&telemetry.access_log_path());
+        let _ = telemetry.access_log.set(edge.access_log.clone());
+    }
     edge.page_shield = telemetry.page_shield.clone();
     edge.web_analytics = telemetry.web_analytics.clone();
     edge.limits = node_limits.clone();
@@ -1963,6 +1969,8 @@ struct Telemetry {
     /// Which reports of the other nodes went into the analytics (see crate::reports).
     reports: std::sync::OnceLock<Arc<reports::Reports>>,
     reports_path: PathBuf,
+    /// What the sign-in rules decided here (see edge::access::rules); an accelerate node keeps no file.
+    access_log: std::sync::OnceLock<Arc<std::sync::Mutex<edge::access::rules::Log>>>,
     limits: Arc<limits::Limits>,
     /// The scripts the zones' pages load (see edge::pageshield); an accelerate node keeps no file.
     page_shield: Arc<edge::pageshield::PageShield>,
@@ -1978,7 +1986,17 @@ impl Telemetry {
         self.events_path.with_file_name("scrape-limit.json")
     }
 
+    fn access_log_path(&self) -> PathBuf {
+        self.events_path.with_file_name("access-log.json")
+    }
+
     fn save(&self) {
+        if let Some(lines) = self.access_log.get().and_then(|l| l.lock().unwrap().take_unsaved()) {
+            // (whose sign-ins, from where: for the owner of the file alone)
+            if let Err(e) = auth::write_private(&self.access_log_path(), &lines) {
+                tracing::warn!("cannot save the log of the sign-in rules: {e}");
+            }
+        }
         let zones = self.store.list_zones().into_iter().map(|z| z.id).collect();
         if let Err(e) = self.stats.save(&self.stats_path, &zones) {
             tracing::warn!("cannot save analytics to {}: {e}", self.stats_path.display());

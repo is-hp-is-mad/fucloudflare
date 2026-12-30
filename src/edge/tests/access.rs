@@ -423,6 +423,7 @@ async fn states_grants_and_return_paths_cannot_be_bent() {
             host: host.into(),
             ret: ret.into(),
             id: crate::edge::access::app::Identity { sub: "u".into(), email: "alice@example.com".into(), ..Default::default() },
+            sign: None,
             iat,
             exp: iat + crate::edge::access::GRANT_SECS,
             jti: uuid::Uuid::new_v4().simple().to_string(),
@@ -832,4 +833,355 @@ async fn a_callback_whose_code_the_provider_no_longer_takes_starts_over_once() {
     let r = send(env, "GET", TEAM, &path, &format!("Cookie: {flow}\r\n"), "").await;
     assert_eq!(r.status, 302, "{}", r.body);
     assert!(session_of(env, r.header("location").unwrap()).await.is_some());
+}
+
+// ------------------------------------------------- the sign-in rules (crate::edge::access::rules)
+
+/// The test provider as the fleet's own auth service, so that what it says
+/// of a sign-in (`fucf`) counts.
+async fn as_our_own(env: &Env, p: &Provider) {
+    let vars = [("ISSUER".to_string(), p.issuer.clone())].into();
+    env.store
+        .auth_service_async(move |d, clock, node| {
+            let mut s = crate::workers::auth_service::AuthService { id: crate::workers::auth_service::ID.into(), enabled: true, host: "auth.example.com".into(), vars, ..Default::default() };
+            s.sync = clock.stamp(node, false, 1);
+            d.auth_services.push(s);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(env.store.snapshot().auth_issuer.as_deref(), Some(p.issuer.as_str()));
+}
+
+async fn rules_are(env: &Env, rules: Value) {
+    let mut list: Vec<crate::edge::access::rules::Rule> = serde_json::from_value(rules).unwrap();
+    crate::edge::access::rules::validate(&mut list, &mut vec![]).unwrap();
+    env.store
+        .change_access_rules("test".into(), move |r| {
+            r.rules = list;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A rule about the admin application's visitors.
+fn rule(more: Value) -> Value {
+    let mut r = json!({ "name": "r", "apps": ["*"], "who": ["everyone"], "action": "require" });
+    r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    json!([r])
+}
+
+/// A sign-in the auth service says was made so; the session, or the page instead.
+async fn sign_in_so(env: &Env, p: &Provider, email: &str, first: &str, steps: &[&str], at: u64) -> Result<String, Reply> {
+    sign_in_with(env, p, email, first, steps, at, "", 0).await
+}
+
+/// ... with the session of the auth service `sid`, that ends at `until`.
+#[allow(clippy::too_many_arguments)]
+async fn sign_in_with(env: &Env, p: &Provider, email: &str, first: &str, steps: &[&str], at: u64, sid: &str, until: u64) -> Result<String, Reply> {
+    let (authorize, flow) = start(env, "example.com", "/admin").await;
+    let mut claims = p.claims(&query_of(&authorize, "nonce"), email);
+    let steps: serde_json::Map<String, Value> = steps.iter().map(|s| (s.to_string(), json!(at))).collect();
+    claims["sub"] = json!(format!("u-{}", email.split('@').next().unwrap()));
+    claims["fucf"] = json!({ "first": first, "steps": steps, "at": at, "role": "user", "emails": [email], "sid": sid, "until": until });
+    let r = finish(env, p, &authorize, &flow, json!({ "access_token": "at", "id_token": p.id_token(&claims) })).await;
+    let Some(to) = r.header("location").map(str::to_string) else { return Err(r) };
+    let r = get(env, "example.com", &split_url(&to).1).await;
+    cookie_set(&r, "fucf_access").ok_or(r)
+}
+
+fn claims_of(session: &str) -> Value {
+    serde_json::from_slice(&crate::edge::access::keys::unb64(session.split('.').nth(1).unwrap()).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_new_rule_reaches_open_sessions_with_their_next_request() {
+    let (env, p, app) = setup_access(admin_app()).await;
+    as_our_own(&env, &p).await;
+    let t = crate::edge::access::unix_now();
+    let session = sign_in_so(&env, &p, "alice@example.com", "password", &[], t).await.unwrap();
+    let page = async |s: &str, extra: &str| send(&env, "GET", "example.com", "/admin", &format!("Cookie: fucf_access={s}\r\n{extra}"), "").await;
+    let api = "Accept: application/json\r\n";
+    assert_eq!(page(&session, HTML).await.status, 200);
+    assert_eq!(claims_of(&session)["app"], app.as_str(), "without rules a session is as it always was");
+
+    // a step more after a password: a page load goes to the sign-in, which is
+    // told what for; everything else hears it
+    rules_are(&env, rule(json!({ "methods": ["password"], "steps": ["totp"] }))).await;
+    let hits = env.hits.load(Ordering::SeqCst);
+    let r = page(&session, HTML).await;
+    assert!(r.status == 302 && r.header("location").unwrap().starts_with(&format!("https://{TEAM}/cdn-cgi/access/login?")), "{}", r.head);
+    let r = page(&session, api).await;
+    assert_eq!(r.status, 401);
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!((v["error"].clone(), v["steps"].clone()), (json!("access_step_required"), json!(["totp"])));
+    assert_eq!(env.hits.load(Ordering::SeqCst), hits, "the origin heard nothing");
+    let (authorize, _) = start(&env, "example.com", "/admin").await;
+    assert_eq!(query_of(&authorize, "fucf_app"), app);
+
+    // a sign-in without it ends on a page that says so, not on another round
+    let r = sign_in_so(&env, &p, "alice@example.com", "password", &[], t).await.unwrap_err();
+    assert!(r.status == 403 && r.body.contains("验证码") && r.header("location").is_none(), "{} {}", r.head, r.body);
+    // with it: in, and in any other way the rule is not about too
+    let strong = sign_in_so(&env, &p, "alice@example.com", "password", &["totp"], t).await.unwrap();
+    assert_eq!(page(&strong, api).await.status, 200);
+    let other = sign_in_so(&env, &p, "alice@example.com", "passkey", &[], t).await.unwrap();
+    assert_eq!(page(&other, api).await.status, 200);
+
+    // such a session cannot be read by a build that knows no rules (it wants `app`)
+    let claims = claims_of(&strong);
+    assert!(claims.get("app").is_none() && claims["typ"] == SESSION_TYP && claims["aud"].to_string().contains(&app), "{claims}");
+
+    // nothing is known of how a session from before was opened: no entry
+    let old = sign_in_so(&env, &p, "bob@example.com", "", &[], 0).await;
+    assert!(old.is_err());
+
+    // how long ago the step was made
+    rules_are(&env, rule(json!({ "steps": ["totp"], "step_max_age": 3600 }))).await;
+    assert_eq!(page(&strong, api).await.status, 200);
+    let stale = sign_in_so(&env, &p, "alice@example.com", "password", &["totp"], t - 3700).await.unwrap_err();
+    assert_eq!(stale.status, 403);
+
+    // refused: this account, this place, this way
+    for (r, want) in [
+        (json!({ "action": "block", "who": ["email:alice@example.com"] }), 403),
+        (json!({ "action": "block", "who": ["user:u-alice"] }), 403),
+        (json!({ "action": "block", "who": ["email:bob@example.com"] }), 200),
+        (json!({ "action": "block", "from": ["ip:127.0.0.0/8"] }), 403),
+        (json!({ "action": "block", "from": ["ip:127.0.0.0/8"], "from_outside": true }), 200),
+        (json!({ "action": "block", "from": ["country:CN"] }), 403), // no database: the country is not known
+        (json!({ "action": "block", "methods": ["password"] }), 403),
+        (json!({ "action": "block", "methods": ["oauth"] }), 200),
+        (json!({ "action": "block", "apps": [format!("access:{app}")] }), 403),
+        (json!({ "action": "block", "apps": [format!("client:{CLIENT}")] }), 403),
+        (json!({ "action": "block", "apps": ["access:another", "client:another", "auth"] }), 200),
+        (json!({ "action": "block", "enabled": false }), 200),
+    ] {
+        rules_are(&env, rule(r.clone())).await;
+        for kind in [HTML, api] {
+            assert_eq!(page(&strong, kind).await.status, want, "{r} {kind}");
+        }
+    }
+    // the first that fits decides
+    let mut two = rule(json!({ "action": "allow", "who": ["email:alice@example.com"] }));
+    two.as_array_mut().unwrap().push(rule(json!({ "action": "block" }))[0].clone());
+    rules_are(&env, two).await;
+    assert_eq!(page(&session, api).await.status, 200);
+    let bob = sign_in_so(&env, &p, "bob@example.com", "passkey", &[], t).await.unwrap_err();
+    assert_eq!(bob.status, 403);
+    // letting in is not letting past the application's own policy
+    let m = sign_in_so(&env, &p, "mallory@example.com", "passkey", &["totp"], t).await.unwrap_err();
+    assert_eq!(m.status, 403);
+
+    // everything the account had open is over; a sign-in made since is not
+    env.store
+        .change_access_rules("test".into(), move |r| {
+            r.rules.clear();
+            r.ended.insert("u-alice".into(), t + 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(page(&strong, HTML).await.status, 302);
+    assert_eq!(page(&strong, api).await.status, 401);
+    assert_eq!(sign_in_so(&env, &p, "alice@example.com", "password", &[], t).await.unwrap_err().status, 400, "the same old sign-in brought again");
+    let fresh = sign_in_so(&env, &p, "alice@example.com", "password", &[], t + 2).await.unwrap();
+    assert_eq!(page(&fresh, api).await.status, 200);
+
+    let log = env.edge.access_log.lock().unwrap().latest(None, 500);
+    let seen = |what: &str, why: &str| log.iter().any(|n| n.what == what && n.why == why);
+    assert!(seen("step", "step") && seen("refused", "block") && seen("refused", "unknown:from") && seen("in", ""), "{log:?}");
+}
+
+/// The rule asks how the account signed in, and the application's identity
+/// provider is somebody else's: it says nothing of that, so nobody gets in.
+#[tokio::test]
+async fn another_providers_sign_in_says_nothing_of_how_it_was_made() {
+    let (env, p, _) = setup_access(admin_app()).await;
+    let t = crate::edge::access::unix_now();
+    let session = sign_in_so(&env, &p, "alice@example.com", "passkey", &["totp"], t).await.unwrap();
+    assert!(claims_of(&session)["fucf"]["first"].as_str().unwrap_or("").is_empty(), "its claims are not taken for ours");
+    let api = format!("Cookie: fucf_access={session}\r\nAccept: application/json\r\n");
+    rules_are(&env, rule(json!({ "methods": ["passkey"], "action": "allow" }))).await;
+    assert_ne!(send(&env, "GET", "example.com", "/admin", &api, "").await.status, 200);
+    rules_are(&env, rule(json!({ "who": ["email:alice@example.com"], "action": "allow" }))).await;
+    assert_eq!(send(&env, "GET", "example.com", "/admin", &api, "").await.status, 200, "the address it does say");
+}
+
+#[tokio::test]
+async fn a_rule_holds_for_workers_fetches_websockets_and_accelerate_nodes() {
+    let (env, p, _) = setup_access(admin_app()).await;
+    as_our_own(&env, &p).await;
+    let t = crate::edge::access::unix_now();
+    let session = sign_in_so(&env, &p, "alice@example.com", "password", &["totp"], t).await.unwrap();
+    let asks = |methods: &str, step: &str| rule(json!({ "methods": [methods], "steps": [step] }));
+
+    // a Worker's fetch with its visitor's session
+    let visitor = ReqInfo { host: "example.com".into(), ip: Some("127.0.0.1".parse().unwrap()), headers: vec![("cf-access-jwt-assertion".into(), session.clone())], ..Default::default() };
+    let fetch = async || {
+        let snap = env.store.snapshot();
+        env.edge.subrequest(&snap, &visitor, "GET", "http://example.com/admin/x", vec![], Bytes::new()).await.unwrap().0
+    };
+    assert_eq!(fetch().await, 200);
+
+    // an accelerate node keeps what the cookie answers, and hands on what needs a sign-in
+    let needed = |s: &str| {
+        let snap = env.store.snapshot();
+        let zone = snap.edge_zone("example.com").unwrap();
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("cookie", format!("fucf_access={s}").parse().unwrap());
+        h.insert("accept", "text/html".parse().unwrap());
+        crate::edge::access::sign_in_needed(&snap, zone, "example.com", "/admin", &axum::http::Method::GET, &h, crate::edge::access::From { ip: Some("127.0.0.1".parse().unwrap()), country: "" })
+    };
+    assert!(!needed(&session));
+
+    // a WebSocket through the gate
+    use super::websocket::{echo, read_frame, ws_origin};
+    let (port, _) = ws_origin().await;
+    env.store.save_item::<OriginRule>(&env.zone, None, json!({ "expression": "http.request.uri.path eq \"/admin/ws\"", "origin_port": port, "priority": 1 }), true).unwrap();
+    let ws = async || {
+        let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
+        let head = format!("GET /admin/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nCookie: fucf_access={session}\r\n\r\n");
+        s.write_all(head.as_bytes()).await.unwrap();
+        let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+        while !head.ends_with(b"\r\n\r\n") && tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut byte)).await.expect("a head").is_ok() {
+            head.push(byte[0]);
+        }
+        (s, String::from_utf8_lossy(&head).into_owned())
+    };
+    let (mut open, head) = ws().await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    echo(&mut open, &[b"in"]).await;
+
+    // a rule it meets: all stays as it is
+    rules_are(&env, asks("password", "totp")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    echo(&mut open, &[b"still", b"open"]).await;
+    assert_eq!((fetch().await, needed(&session)), (200, false));
+
+    // one it does not: the open connection breaks, the next is refused
+    rules_are(&env, asks("password", "passkey")).await;
+    let end = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut open)).await.expect("cut");
+    assert!(end.is_none_or(|(op, _, _)| op == 0x8), "nothing but its end");
+    assert!(ws().await.1.starts_with("HTTP/1.1 401"));
+    assert_eq!((fetch().await, needed(&session)), (401, true));
+    // refused for good: nothing a full node's sign-in could change
+    rules_are(&env, rule(json!({ "action": "block" }))).await;
+    assert!(ws().await.1.starts_with("HTTP/1.1 403"));
+    assert_eq!((fetch().await, needed(&session)), (403, false));
+}
+
+/// The user's report of 2026-12-30: signed out at the auth service, the
+/// sites behind Access stayed open.
+#[tokio::test]
+async fn signing_out_at_our_own_auth_service_ends_what_was_opened_with_that_sign_in() {
+    let (env, p, _) = setup_access(admin_app()).await;
+    as_our_own(&env, &p).await;
+    let t = crate::edge::access::unix_now();
+    let here = sign_in_with(&env, &p, "alice@example.com", "password", &[], t, "s-here", t + 86_400).await.unwrap();
+    let there = sign_in_with(&env, &p, "alice@example.com", "password", &[], t, "s-there", t + 86_400).await.unwrap();
+    let get = async |s: &str, kind: &str| send(&env, "GET", "example.com", "/admin", &format!("Cookie: fucf_access={s}\r\n{kind}"), "").await;
+    let api = "Accept: application/json\r\n";
+    let over = async |sid: &str| env.store.sign_ins_over(vec![(sid.into(), "u-alice".into(), t + 86_400)]).await.unwrap();
+    let needed = |s: &str| {
+        let snap = env.store.snapshot();
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("cookie", format!("fucf_access={s}").parse().unwrap());
+        h.insert("accept", "text/html".parse().unwrap());
+        let from = crate::edge::access::From { ip: Some("127.0.0.1".parse().unwrap()), country: "" };
+        crate::edge::access::sign_in_needed(&snap, snap.edge_zone("example.com").unwrap(), "example.com", "/admin", &axum::http::Method::GET, &h, from)
+    };
+
+    use super::websocket::{echo, read_frame, ws_origin};
+    let (port, _) = ws_origin().await;
+    env.store.save_item::<OriginRule>(&env.zone, None, json!({ "expression": "http.request.uri.path eq \"/admin/ws\"", "origin_port": port, "priority": 1 }), true).unwrap();
+    let ws = async |session: &str| {
+        let mut s = TcpStream::connect(("127.0.0.1", env.port)).await.unwrap();
+        let head = format!("GET /admin/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nCookie: fucf_access={session}\r\n\r\n");
+        s.write_all(head.as_bytes()).await.unwrap();
+        let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+        while !head.ends_with(b"\r\n\r\n") && s.read_exact(&mut byte).await.is_ok() {
+            head.push(byte[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
+        echo(&mut s, &[b"in"]).await;
+        s
+    };
+    let (mut mine, mut other) = (ws(&here).await, ws(&there).await);
+    assert_eq!((get(&here, HTML).await.status, needed(&here)), (200, false));
+
+    // signed out in this browser: here, on a page, a script's request, an open
+    // connection and at an accelerate node; no rule is needed for it
+    over("s-here").await;
+    assert!(env.store.snapshot().access_rules.is_none());
+    let end = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut mine)).await.expect("cut");
+    assert!(end.is_none_or(|(op, _, _)| op == 0x8));
+    let r = get(&here, HTML).await;
+    assert!(r.status == 302 && r.header("location").unwrap().contains("/cdn-cgi/access/login?"), "{}", r.head);
+    assert_eq!((get(&here, api).await.status, needed(&here)), (401, true));
+    // the other device stays as it is
+    echo(&mut other, &[b"still"]).await;
+    assert_eq!((get(&there, HTML).await.status, needed(&there)), (200, false));
+    // a code of that session still under way opens nothing any more
+    let late = sign_in_with(&env, &p, "alice@example.com", "password", &["totp"], t, "s-here", t + 86_400).await.unwrap_err();
+    assert!(late.header("location").is_none() && late.body.contains("重新登录"), "{} {}", late.head, late.body);
+    // a new sign-in is a new session
+    let again = sign_in_with(&env, &p, "alice@example.com", "password", &[], t, "s-again", t + 86_400).await.unwrap();
+    assert_eq!(get(&again, api).await.status, 200);
+
+    // it does not outlive the session it stands on
+    let short = sign_in_with(&env, &p, "alice@example.com", "password", &[], t, "s-short", t + 100).await.unwrap();
+    assert_eq!(claims_of(&short)["exp"], t + 100);
+    assert!(claims_of(&again)["exp"].as_u64().unwrap() <= t + 86_400);
+
+    // one of ours that names no session: from an older build, over after some minutes
+    let nameless = sign_in_so(&env, &p, "alice@example.com", "password", &[], t).await.unwrap();
+    assert_eq!(get(&nameless, api).await.status, 200, "one an older node just gave out, while the nodes are updated");
+    let mut old: crate::edge::access::keys::Session = serde_json::from_value(claims_of(&nameless)).unwrap();
+    for (sign, iat, issuer, want) in [(true, t - 700, true, 401), (false, t - 700, true, 401), (false, t - 60, true, 200), (false, t - 700, false, 200)] {
+        if !sign {
+            old.fucf = None;
+        }
+        old.iat = iat;
+        if !issuer {
+            // another provider: it tells us of no sessions, so nothing changes for it
+            env.store.auth_service_async(|d, _, _| { d.auth_services[0].vars.clear(); Ok(()) }).await.unwrap();
+        }
+        let token = env.store.snapshot().access_keys.sign_jws(&serde_json::to_value(&old).unwrap()).unwrap();
+        assert_eq!(get(&token, api).await.status, want, "{sign} {iat} {issuer}");
+    }
+}
+
+/// Two applications on one host share a cookie, and it names one sign-in:
+/// what the other application was opened with another one does not go with it.
+#[tokio::test]
+async fn a_cookie_holds_only_what_was_opened_with_the_same_sign_in() {
+    let (env, p, admin) = setup_access(admin_app()).await;
+    as_our_own(&env, &p).await;
+    let mut second = admin_app();
+    second["name"] = json!("second");
+    second["paths"] = json!(["/second"]);
+    env.store.save_item::<AccessApp>(&env.zone, None, second, true).unwrap();
+    let t = crate::edge::access::unix_now();
+    // ... with the cookie the host has so far
+    let open = async |path: &str, sid: &str, cookie: Option<&str>| {
+        let (authorize, flow) = start(&env, "example.com", path).await;
+        let mut claims = p.claims(&query_of(&authorize, "nonce"), "alice@example.com");
+        claims["sub"] = json!("u-alice");
+        claims["fucf"] = json!({ "first": "password", "steps": {}, "at": t, "role": "user", "emails": ["alice@example.com"], "sid": sid, "until": t + 86_400 });
+        let r = finish(&env, &p, &authorize, &flow, json!({ "access_token": "at", "id_token": p.id_token(&claims) })).await;
+        let to = split_url(r.header("location").unwrap()).1;
+        let extra = cookie.map(|c| format!("Cookie: fucf_access={c}\r\n")).unwrap_or_default();
+        cookie_set(&send(&env, "GET", "example.com", &to, &extra, "").await, "fucf_access").expect("a session")
+    };
+    let status = async |s: &str, path: &str| send(&env, "GET", "example.com", path, &format!("Cookie: fucf_access={s}\r\nAccept: application/json\r\n"), "").await.status;
+    let one = open("/admin", "s-one", None).await;
+    let both = open("/second", "s-one", Some(&one)).await;
+    assert_eq!((status(&both, "/admin").await, status(&both, "/second").await), (200, 200), "the same sign-in: both");
+    let other = open("/second", "s-two", Some(&one)).await;
+    assert_eq!((status(&other, "/admin").await, status(&other, "/second").await), (401, 200), "asked once more: that sign-in could not end it");
+    env.store.sign_ins_over(vec![("s-one".into(), "u-alice".into(), t + 86_400)]).await.unwrap();
+    assert_eq!((status(&both, "/admin").await, status(&other, "/second").await), (401, 200));
+    assert!(claims_of(&both)["aud"].to_string().contains(&admin));
 }

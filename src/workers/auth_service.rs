@@ -33,6 +33,7 @@
 //! storage are left as they are: [`apply_rollback`] points the host back to
 //! it.
 
+use crate::edge::access::rules::RULES_VAR;
 use crate::items::{WorkerRoute, WorkerScript};
 use crate::store::{Data, StoreError};
 use crate::sync::clock::HlcClock;
@@ -57,6 +58,9 @@ pub const ID: &str = "auth";
 /// The title of the reserved KV namespace and the name of the reserved D1
 /// database, as the KV and D1 lists show them.
 pub const STORAGE_TITLE: &str = "fucf-auth (built-in)";
+
+/// The client Access signs in with, as fucf itself registers it.
+pub const ACCESS_CLIENT: &str = "fucf-access";
 
 /// The binding names the provider reads its storage from.
 pub const KV_BINDING: &str = "AUTH_KV";
@@ -89,6 +93,11 @@ pub struct AuthService {
     /// Always [`ID`].
     pub id: String,
     pub enabled: bool,
+    /// The switch as it was set. `enabled` is what is stored for a build
+    /// that knows no sign-in rules: "off" while there are any ([`settle`]).
+    /// `None`: last saved by such a build, whose `enabled` is the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
     /// Lower case, no trailing dot; in one of the fleet's zones.
     pub host: String,
     /// Plain-text variables, shown by the API.
@@ -132,6 +141,8 @@ impl AuthService {
         env.extend(self.secrets.clone());
         // set by fucf alone, for one run (crate::api::auth_service_call)
         env.remove(INTERNAL_VAR);
+        // the sign-in rules come from the configuration alone (builtin_script)
+        env.remove(RULES_VAR);
         env
     }
 
@@ -167,17 +178,54 @@ impl AuthService {
 /// that one run and never otherwise, so no visitor can present the key.
 pub const INTERNAL_VAR: &str = "FUCF_INTERNAL_KEY";
 
-/// The settings, if they were ever saved.
-pub fn current(d: &Data) -> Option<&AuthService> {
-    d.auth_services.iter().find(|a| a.id == ID)
+/// The settings, if they were ever saved, with the switch as it is: while
+/// sign-in rules are on, it is kept with them and the settings say "off"
+/// (crate::edge::access::rules).
+pub fn current(d: &Data) -> Option<AuthService> {
+    d.auth_services.iter().find(|a| a.id == ID).map(|a| AuthService { enabled: a.on.unwrap_or(a.enabled), on: None, ..a.clone() })
+}
+
+/// Make the stored switch what it has to be with the rules there are: worked
+/// out from the two of them wherever they come together, so that it is the
+/// same on every node in whatever order they were saved. Whether it changed.
+pub fn settle(d: &mut Data) -> bool {
+    let ruled = d.access_rules.as_ref().is_some_and(|r| r.active());
+    let mut changed = false;
+    for a in d.auth_services.iter_mut().filter(|a| a.id == ID) {
+        // (an "off" from a build that knows no rules is taken as one)
+        let on = a.on.unwrap_or(a.enabled);
+        if a.on.is_none() && !(ruled && on) {
+            continue;
+        }
+        let stored = on && !ruled;
+        changed |= a.enabled != stored;
+        (a.on, a.enabled) = (Some(on), stored);
+    }
+    changed
+}
+
+/// [`settle`] after the rules changed here, and told to the other nodes:
+/// those with a build from before there were rules go by it.
+pub fn switch(d: &mut Data, clock: &HlcClock, node: &str) {
+    if settle(d) {
+        d.local_rev = d.local_rev.saturating_add(1);
+        let sync = clock.stamp(node, false, d.local_rev);
+        for a in d.auth_services.iter_mut().filter(|a| a.id == ID) {
+            a.sync = sync.clone();
+        }
+    }
 }
 
 /// The built-in provider's script for the snapshot (crate::store::Snapshot).
 pub fn builtin_script(d: &Data) -> Option<WorkerScript> {
-    let mut script = current(d).and_then(AuthService::script)?;
+    let mut script = current(d).and_then(|s| s.script())?;
     // the page says that a check comes first (what asks for it is the edge: crate::edge::signin)
     if !d.deployment.as_ref().is_some_and(|dep| dep.sign_in_check_off) {
         script.vars.insert(CHECK_VAR.to_string(), "on".to_string());
+    }
+    let rules = crate::edge::access::rules::of(d);
+    if !rules.idle() {
+        script.vars.insert(RULES_VAR.to_string(), rules.for_the_script(d.access_settings.as_ref().map(|s| s.client_id.as_str()).unwrap_or_default()));
     }
     Some(script)
 }
@@ -239,7 +287,7 @@ fn check_entry(kind: &str, name: &str, value: &str) -> Result<(), String> {
     if name == KV_BINDING || name == D1_BINDING {
         return Err(format!("{kind} '{name}': that name is the binding to the reserved storage"));
     }
-    if name == INTERNAL_VAR {
+    if name == INTERNAL_VAR || name == RULES_VAR {
         return Err(format!("{kind} '{name}': that name is fucf's own"));
     }
     if value.len() > MAX_VALUE_BYTES {
@@ -378,10 +426,12 @@ fn save(d: &mut Data, clock: &HlcClock, node: &str, mut s: AuthService) -> AuthS
     d.local_rev = d.local_rev.saturating_add(1);
     s.sync = clock.stamp(node, false, d.local_rev);
     d.tombstones.auth_services.remove(ID);
+    let stored = AuthService { on: Some(s.enabled), ..s.clone() };
     match d.auth_services.iter_mut().find(|a| a.id == ID) {
-        Some(slot) => *slot = s.clone(),
-        None => d.auth_services.push(s.clone()),
+        Some(slot) => *slot = stored,
+        None => d.auth_services.push(stored),
     }
+    settle(d);
     s
 }
 
@@ -420,7 +470,7 @@ pub fn apply_update(
     storage: Option<(String, String)>,
     panel_origin: Option<String>,
 ) -> Result<AuthService, StoreError> {
-    let mut s = current(d).cloned().unwrap_or_default();
+    let mut s = current(d).unwrap_or_default();
     if let Some(host) = u.host {
         s.host = host;
     }
@@ -454,7 +504,7 @@ pub fn apply_update(
 /// before any storage is made for it.
 pub fn trial_update(d: &Data, u: &Update) -> Result<(), StoreError> {
     let mut trial = d.clone();
-    let storage = turns_on(current(d), u).then(|| ("reserved-kv".to_string(), "reserved-d1".to_string()));
+    let storage = turns_on(current(d).as_ref(), u).then(|| ("reserved-kv".to_string(), "reserved-d1".to_string()));
     apply_update(&mut trial, &HlcClock::new(0, 0), "trial", u.clone(), storage, None).map(|_| ())
 }
 
@@ -484,7 +534,7 @@ pub fn ensure_storage(kv: &KvStore, d1: &D1Store, cur: Option<&AuthService>, wor
 
 /// The settings as the API shows them: secrets by name only.
 pub fn view(d: &Data) -> Value {
-    let s = current(d).cloned().unwrap_or_default();
+    let s = current(d).unwrap_or_default();
     let domain = d.worker_domains.iter().find(|w| w.service == SCRIPT_NAME && w.hostname == s.host && !s.host.is_empty());
     let status = match (s.enabled, domain.is_some()) {
         (false, _) => "disabled",
@@ -713,7 +763,7 @@ pub fn apply_migration(
     storage: (String, String),
     panel_origin: Option<String>,
 ) -> Result<AuthService, StoreError> {
-    let mut s = current(d).cloned().unwrap_or_default();
+    let mut s = current(d).unwrap_or_default();
     (s.kv_namespace_id, s.d1_database_id) = storage;
     for (name, value) in &src.vars {
         if name == KV_BINDING || name == D1_BINDING {
@@ -812,7 +862,7 @@ pub fn store_message(e: StoreError) -> String {
 /// that must still exist) as its custom domain, and the service is turned
 /// off, in one change. The reserved storage keeps what it has.
 pub fn apply_rollback(d: &mut Data, clock: &HlcClock, node: &str, to: &str, override_dns: bool) -> Result<AuthService, StoreError> {
-    let mut s = current(d).cloned().ok_or_else(|| StoreError::Invalid("the built-in auth service was never set up: nothing to roll back".into()))?;
+    let mut s = current(d).ok_or_else(|| StoreError::Invalid("the built-in auth service was never set up: nothing to roll back".into()))?;
     if s.host.is_empty() {
         return Err(StoreError::Invalid("the built-in auth service has no host: nothing to roll back".into()));
     }

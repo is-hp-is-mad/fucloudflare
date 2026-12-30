@@ -617,7 +617,7 @@ impl PeerSync {
     /// The cursors as they are kept on disk.
     async fn cursors_to_keep(&self) -> cursors::Saved {
         let list = self.cursors.lock().await;
-        let mut saved = cursors::Saved::default();
+        let mut saved = cursors::Saved { schema: cursors::SCHEMA, ..Default::default() };
         for (target, c) in self.peers.iter().zip(list.iter()) {
             let mut state = cursors::PeerState::default();
             let remote = [("config", &c.remote_config_epoch, c.remote_config_rev), ("accounts", &c.remote_accounts_epoch, c.remote_accounts_rev)];

@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// A WebSocket origin: remembers the head of each request, refuses paths
 /// that start with /refuse with a 403 of its own, and otherwise echoes every
 /// data frame (and answers a Close with one).
-async fn ws_origin() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+pub(super) async fn ws_origin() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
     let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -64,7 +64,7 @@ async fn ws_origin() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
     (port, heads)
 }
 
-fn ws_frame(opcode: u8, payload: &[u8], masked: bool) -> Vec<u8> {
+pub(super) fn ws_frame(opcode: u8, payload: &[u8], masked: bool) -> Vec<u8> {
     let mut b = vec![0x80 | opcode];
     let m = if masked { 0x80 } else { 0 };
     match payload.len() {
@@ -89,7 +89,7 @@ fn ws_frame(opcode: u8, payload: &[u8], masked: bool) -> Vec<u8> {
 }
 
 /// One frame: (opcode, masked, unmasked payload).
-async fn read_frame<S: AsyncRead + Unpin>(s: &mut S) -> Option<(u8, bool, Vec<u8>)> {
+pub(super) async fn read_frame<S: AsyncRead + Unpin>(s: &mut S) -> Option<(u8, bool, Vec<u8>)> {
     let mut head = [0u8; 2];
     s.read_exact(&mut head).await.ok()?;
     let masked = head[1] & 0x80 != 0;
@@ -119,7 +119,7 @@ async fn read_frame<S: AsyncRead + Unpin>(s: &mut S) -> Option<(u8, bool, Vec<u8
 }
 
 /// Send text frames as a visitor and get each back from the echoing origin.
-async fn echo<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, messages: &[&[u8]]) {
+pub(super) async fn echo<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, messages: &[&[u8]]) {
     for msg in messages {
         io.write_all(&ws_frame(0x1, msg, true)).await.unwrap();
         let (op, masked, payload) = tokio::time::timeout(Duration::from_secs(5), read_frame(io)).await.unwrap().expect("an echo");
@@ -127,7 +127,7 @@ async fn echo<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, messages: &[&[u8]])
     }
 }
 
-fn route(env: &Env, path: &str, port: u16) {
+pub(super) fn route(env: &Env, path: &str, port: u16) {
     env.store
         .save_item::<OriginRule>(&env.zone, None, json!({ "expression": format!("starts_with(http.request.uri.path, \"{path}\")"), "origin_port": port, "priority": 0 }), true)
         .unwrap();

@@ -44,8 +44,17 @@ pub struct PeerState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Saved {
+    /// [`SCHEMA`] of the build that wrote it (one from before there was such
+    /// a number leaves it out).
+    pub schema: u32,
     pub peers: BTreeMap<String, PeerState>,
 }
+
+/// Counted up when the configuration has a kind of thing that builds before
+/// drop from what they are sent: a node put back to one of them and updated
+/// again has its cursors, but not those things, and so pulls it all once.
+/// 1: the sign-in rules.
+pub const SCHEMA: u32 = 1;
 
 /// What of `saved` still holds against the local state now: `local(domain)`
 /// gives that domain's epoch and revision (None: no such domain here).
@@ -59,7 +68,11 @@ pub fn still_valid(saved: PeerState, local: impl Fn(&str) -> Option<(String, u64
 
 /// The file, or nothing when there is none or it cannot be read.
 pub fn load(path: &Path) -> Saved {
-    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut saved: Saved = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if saved.schema != SCHEMA {
+        saved.peers.values_mut().for_each(|p| drop(p.pulled.remove("config")));
+    }
+    saved
 }
 
 /// Written whole, by way of a temporary file.
@@ -108,9 +121,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sync-cursors.json");
         assert_eq!(load(&path), Saved::default());
-        let saved = Saved { peers: [("eu.example.net:443".to_string(), state())].into() };
+        let saved = Saved { schema: SCHEMA, peers: [("eu.example.net:443".to_string(), state())].into() };
         save(&path, &saved).unwrap();
         assert_eq!(load(&path), saved);
+        // written by a build that keeps less of the configuration: that is pulled whole once
+        std::fs::write(&path, serde_json::json!({ "peers": saved.peers }).to_string()).unwrap();
+        let left = load(&path).peers.remove("eu.example.net:443").unwrap();
+        assert_eq!(left.pulled.keys().collect::<Vec<_>>(), ["accounts", "kv"]);
+        assert_eq!(left.pushed, state().pushed);
         std::fs::write(&path, b"{not json").unwrap();
         assert_eq!(load(&path), Saved::default());
         let _ = std::fs::remove_dir_all(&dir);
