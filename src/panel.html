@@ -5437,8 +5437,8 @@ const WPAGE = {
     const b = bindRows(st), vars = Object.keys(st.vars || {}), secret = new Set(st.secret_vars || []), href = t => at("workers", w.id, t);
     const places = [...doms.map(d => `<li><a class="mono" href="https://${esc(d.hostname)}/" target="_blank" rel="noopener">${esc(d.hostname)}</a><span class="tag">自定义域名</span></li>`),
       ...(r ? r.rows : []).map(x => `<li><span class="mono">${esc(x.pattern)}</span><span class="tag">路由</span></li>`)];
-    return `<div class="tiles">${tile("绑定", b.length, bindCounts(st).join("，") || "还没有", href("bindings"), "db")}${tile("变量与密钥", vars.length, `其中 ${vars.filter(v => secret.has(v)).length} 个密钥`, href("vars"), "key")}${
-      tile("定时触发", (st.crons || []).length, (st.crons || []).slice(0, 2).join("，") || "还没有", href("triggers"), "bolt")}${tile("代码", bytes(w.size), "", href("code"), "code")}</div>
+    return `<div class="tiles">${tile("绑定", b.length, bindCounts(st).join(" · ") || "还没有", href("bindings"), "db")}${tile("变量与密钥", vars.length, `其中 ${vars.filter(v => secret.has(v)).length} 个密钥`, href("vars"), "key")}${
+      tile("定时触发", (st.crons || []).length, (st.crons || []).slice(0, 2).join(" · ") || "还没有", href("triggers"), "bolt")}${tile("代码", bytes(w.size), "", href("code"), "code")}</div>
       <div class="grid2">${card("在哪里运行", `<a href="${href("domains")}">域名与路由</a>`, places.length ? `<div class="cb"><ul class="plain">${places.join("")}</ul>${r ? "" : '<p class="hint">路由在“域名与路由”里看。</p>'}</div>`
         : `<div class="empty"><b>还没有请求会到这里</b>${r ? "" : "没有自定义域名，路由在“域名与路由”里看。<br>"}绑定一个域名，或者加一条路由。</div>`)}
       ${card("详情", "", `<dl class="kv pad"><dt>名称</dt><dd><span class="mono">${esc(w.id)}</span></dd><dt>创建时间</dt><dd>${when(w.created_on)}</dd><dt>更新时间</dt><dd>${when(w.modified_on)}</dd><dt>缓存应答</dt><dd>${st.cache_options && st.cache_options.enabled ? '<span class="st ok">开启</span>' : '<span class="st">关闭</span>'}</dd></dl>`)}</div>` +
@@ -5592,7 +5592,7 @@ async function viewD1() {
   const rows = all.filter(t => t.type === "table" || t.type === "view");
   return { ...out, body: tabs + card(`表 <span class="cnt">${rows.length}</span>`, findBox("d1Tables", rows.length, "搜索表"), table([
     { label: "名称", fmt: t => nameLink(t.name, at("d1", id, "tables", t.name)), sort: t => t.name },
-    { label: "类型", fmt: t => (t.type === "view" ? '<span class="tag blue">视图</span>' : '<span class="tag">表</span>') },
+    { label: "类型", fmt: t => (t.type === "view" ? '<span class="tag blue">视图</span>' : '<span class="tag">数据表</span>') },
     { label: "索引", fmt: t => all.filter(x => x.type === "index" && x.tbl_name === t.name).length || '<span class="hint">—</span>', cls: "num" },
     { label: "触发器", fmt: t => all.filter(x => x.type === "trigger" && x.tbl_name === t.name).length || '<span class="hint">—</span>', cls: "num" },
   ], rows, null, `<b>这个数据库还没有表</b>到“查询”里用 CREATE TABLE 建第一张表。<br><br><a class="btn" href="${at("d1", id, "query")}">去查询</a>`, "d1Tables")) };
@@ -5768,20 +5768,22 @@ function renamed(map, was, name, value) {
 }
 // The server takes a user's bindings only when every namespace and database among them is there. One that was deleted
 // would keep all the others of its kind from ever being changed, so it goes with the change (and that is said).
-function withoutDead(kind, map) {
+function withoutDead(kind, map, gone) {
   if (isAdmin() || (kind !== "kv" && kind !== "d1")) return map;
   const dead = Object.keys(map).filter(k => bindHas[kind](map[k]) === false);
-  if (dead.length) toast(`顺便去掉了指向已删除对象的绑定：${dead.join("、")}`);
+  gone.push(...dead);
   return Object.fromEntries(Object.entries(map).filter(([k]) => !dead.includes(k)));
 }
+const saidGone = gone => { if (gone.length) toast(`顺便去掉了指向已删除对象的绑定：${gone.join("、")}`); };
 const CRON_HINT = "五段：分 时 日 月 周，按 UTC 算。如 */5 * * * * 每 5 分钟，0 1 * * * 每天 01:00（北京时间 09:00）";
 // (one that is gone stays the choice until another is made: a new name alone must not point the binding elsewhere)
-const pickOne = (list, none, v) => [...(v && !list.some(o => (Array.isArray(o) ? o[0] : o) === v) ? [[v, v + "（已不存在）"]] : []), ...(list.length || v ? list : [["", none]])];
+// `list` null: it could not be read
+const pickOne = (list, none, v) => [...(v && !(list || []).some(o => (Array.isArray(o) ? o[0] : o) === v) ? [[v, list ? v + "（已不存在）" : v]] : []), ...((list || []).length || v ? list || [] : [["", none]])];
 const BIND_FIELDS = {
-  kv: v => [{ k: "kv", label: "KV 命名空间", type: "select", options: pickOne((C.kvNamespaces || []).map(n => [n.id, n.title]), "（还没有，先去 KV 页新建）", v), v }],
-  d1: v => [{ k: "d1", label: "D1 数据库", type: "select", options: pickOne((C.d1Databases || []).map(d => [dbId(d), d.name]), "（还没有，先去 D1 页新建）", v), v }],
-  workflow: v => [{ k: "workflow", label: "工作流", type: "select", options: pickOne((C.workflows || []).map(f => f.name), "（还没有，先去 Workflows 页新建）", v), v }],
-  hyperdrive: v => [{ k: "hyperdrive", label: "Hyperdrive 配置", type: "select", options: pickOne((C.hyperdrive || []).map(c => [c.id, c.name]), "（还没有，先去 Hyperdrive 页添加）", v), v }],
+  kv: v => [{ k: "kv", label: "KV 命名空间", type: "select", options: pickOne(C.kvNamespaces && C.kvNamespaces.map(n => [n.id, n.title]), "（还没有，先去 KV 页新建）", v), v }],
+  d1: v => [{ k: "d1", label: "D1 数据库", type: "select", options: pickOne(C.d1Databases && C.d1Databases.map(d => [dbId(d), d.name]), "（还没有，先去 D1 页新建）", v), v }],
+  workflow: v => [{ k: "workflow", label: "工作流", type: "select", options: pickOne(C.workflows && C.workflows.map(f => f.name), "（还没有，先去 Workflows 页新建）", v), v }],
+  hyperdrive: v => [{ k: "hyperdrive", label: "Hyperdrive 配置", type: "select", options: pickOne(C.hyperdrive && C.hyperdrive.map(c => [c.id, c.name]), "（还没有，先去 Hyperdrive 页添加）", v), v }],
   ae: v => [{ k: "ae", label: "数据集", hint: "小写字母、数字和 _；第一次写入时自动建好", v }],
   email: (v = {}) => [{ k: "to", label: "只发到这个地址", opt: 1, hint: "留空表示不固定收件人", v: v.destination_address },
     { k: "to_list", label: "可以发到的地址（逗号分隔）", type: "list", opt: 1, hint: "留空不限；普通用户的 Worker 只能发给已验证的目标地址", v: v.allowed_destination_addresses },
@@ -5797,6 +5799,9 @@ const bindValue = (kind, v) => {
 async function renderKeeping(id) {
   const el = document.getElementById(id), on = el && document.activeElement === el ? [el.selectionStart, el.selectionEnd] : null;
   await render();
+  // typed while the page was being read: it is in the draft, and the page may have been drawn without it
+  const drawn = document.getElementById(id);
+  if (id === "wCode" && drawn && drawn !== el && wDraft(drawn.dataset.name) && drawn.value !== WUI.code.text) await render();
   const now = on && document.getElementById(id);
   if (now && now !== document.activeElement) { now.focus({ preventScroll: true }); now.setSelectionRange(...on); }
 }
@@ -5810,6 +5815,8 @@ async function wSaveCode(name) {
   catch (e) { if (err.isConnected) { err.textContent = e.message; err.scrollIntoView({ block: "nearest" }); return; } throw e; }
   // typed on while it was being saved: that part is not saved yet, and starts from what was
   if (wDraft(name)) { if (WUI.code.text === sent) WUI.code = null; else WUI.code.orig = sent; }
+  // from here on an edit begins from what was saved
+  if (box.isConnected) box.defaultValue = sent;
   toast("已保存，正在传到各节点"); await renderKeeping("wCode");
 }
 const wfPath = (wf, id) => `/workflows/${encodeURIComponent(wf)}/instances` + (id ? "/" + encodeURIComponent(id) : "");
@@ -5889,26 +5896,30 @@ Object.assign(A, {
   },
   wRouteDel: d => del(`/zones/${d.zone}/workers/routes/${d.id}`, "这条路由"),
   wBind: async d => {
+    const here = location.hash;
     // asked again: another Worker's page may have been loading meanwhile
     const [st] = await Promise.all([api("GET", wApi(d.name) + "/settings"), bindNames()]), kinds = Object.entries(BINDS).filter(([, b]) => !b.admin || isAdmin()), cur = d.kind ? (st[BINDS[d.kind].key] || {})[d.b] : undefined;
+    if (location.hash !== here) return;
     const fields = d.kind ? BIND_FIELDS[d.kind](cur) : kinds.flatMap(([k]) => BIND_FIELDS[k]().map(f => ({ ...f, when: ["type", [k]] })));
     openForm(d.kind ? `编辑绑定 env.${d.b}` : "添加绑定", [
       ...(d.kind ? [] : [{ k: "type", label: "类型", type: "select", options: kinds.map(([k, b]) => [k, b.name]) }]),
       { k: "env", label: "脚本里的名字", hint: "填 MY_KV，脚本里就是 env.MY_KV" }, ...fields,
-    ], { type: "kv", env: d.b || "", ...Object.fromEntries(fields.map(f => [f.k, f.v])) }, v => {
-      const kind = d.kind || v.type, key = BINDS[kind].key;
-      return wPatch(d.name, now => ({ [key]: withoutDead(kind, renamed(now[key], d.b, envName(now, v.env, d.b), bindValue(kind, v))) }));
+    ], { type: "kv", env: d.b || "", ...Object.fromEntries(fields.map(f => [f.k, f.v])) }, async v => {
+      const kind = d.kind || v.type, key = BINDS[kind].key, gone = [];
+      await wPatch(d.name, now => ({ [key]: withoutDead(kind, renamed(now[key], d.b, envName(now, v.env, d.b), bindValue(kind, v)), gone) }));
+      saidGone(gone);
     });
   },
   wUnbind: async d => {
     if (!(await confirmBox(`移除绑定 env.${d.b}？`, "脚本里用到它的地方会出错，它指向的数据不受影响。", "移除"))) return;
-    const key = BINDS[d.kind].key;
+    const key = BINDS[d.kind].key, gone = [];
     await bindNames();
-    await wPatch(d.name, now => { const m = { ...now[key] }; delete m[d.b]; return { [key]: withoutDead(d.kind, m) }; });
-    toast("已移除"); render();
+    await wPatch(d.name, now => { const m = { ...now[key] }; delete m[d.b]; return { [key]: withoutDead(d.kind, m, gone) }; });
+    toast("已移除"); saidGone(gone); render();
   },
   wVar: async d => {
-    const st = await api("GET", wApi(d.name) + "/settings"), secret = !!d.b && (st.secret_vars || []).includes(d.b);
+    const here = location.hash, st = await api("GET", wApi(d.name) + "/settings"), secret = !!d.b && (st.secret_vars || []).includes(d.b);
+    if (location.hash !== here) return;
     openForm(d.b ? `编辑 ${d.b}` : "添加变量", [
       { k: "env", label: "名称", hint: "脚本里用 env.名称 读取" },
       { k: "type", label: "类型", type: "select", options: [["text", "文本", "在这一页看得到"], ["secret", "密钥（隐藏）", "保存后这一页不再显示，也不发给用凭据启动的加速节点"]] },
@@ -6953,6 +6964,7 @@ const I18N_EN = {
   "代码、变量、绑定和定时触发一起删除，绑定的 KV 和 D1 数据留着。还有自定义域名、路由或 Workflow 用着它时删不掉，要先去掉那些。": "The code, variables, bindings and cron triggers go; the KV and D1 data it is bound to stays. It cannot be deleted while a custom domain, a route or a workflow uses it: take those off first.",
   "密钥（隐藏）": "Secret",
   "保存数据点": "Kept",
+  "数据表": "Table",
   "顺便去掉了指向已删除对象的绑定：{}": "Bindings to deleted objects were taken off too: {}",
   "（已不存在）": " (gone)",
   "删除 Worker": "Delete Worker",
