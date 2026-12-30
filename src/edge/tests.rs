@@ -1865,6 +1865,24 @@ async fn the_human_check_lets_a_person_through_and_keeps_automation_out() {
     let (r, scripts) = through(ticket).await;
     assert_eq!((r.status, scripts), (200, 2), "{}", r.body);
 
+    // a browser whose extensions wrap the page's functions: where no click is asked of others it clicks, and passes
+    // (the box, and one more script behind it), at the strictest level too, where its failures of before have put it
+    let mut extended = safari.clone();
+    (extended["nat"], extended["own"]) = (json!(2), json!(1));
+    for failures in [0, 9] {
+        for _ in 0..failures {
+            challenge::strike(waf, "127.0.0.1".parse().unwrap(), UA);
+        }
+        let (_, mut sealed, _) = challenged("/js", String::new()).await;
+        assert_eq!(challenge::Ticket::open(waf, &sealed).unwrap().level == challenge::Level::UnderAttack, failures > 0);
+        for _ in 0..2 {
+            sealed = next_of(&post(report(&sealed, &extended)).await);
+        }
+        let r = post(report(&sealed, &extended)).await;
+        assert!(r.status == 200 && r.header("set-cookie").unwrap_or_default().starts_with("fucf_clearance="), "{failures}: {}", r.body);
+        assert_eq!(challenge::strikes(waf, "127.0.0.1".parse().unwrap()), 0, "a pass forgives");
+    }
+
     // a rule that challenges every time: no clearance counts, and its pass is good for one request
     let (_, ticket, _) = challenged("/login", format!("Cookie: {managed}\r\n")).await;
     let (r, _) = through(ticket).await;

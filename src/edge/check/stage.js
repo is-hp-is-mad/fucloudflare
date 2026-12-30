@@ -90,6 +90,8 @@ function late_native(f) {
   } catch (e) { return false; }
 }
 
+function late_sizes() { return [window.innerWidth, window.innerHeight, window.outerWidth, window.outerHeight]; }
+
 // the environment, the way automation gives itself away
 function late_environment(next) {
   var s = sig;
@@ -116,12 +118,16 @@ function late_environment(next) {
   get(K("plug"), function () { return N.plugins ? N.plugins.length : -1; });
   get(K("hc"), function () { return N.hardwareConcurrency || 0; });
   get(K("scr"), function () { var c = window.screen; return [c.width, c.height, c.availWidth, c.availHeight, c.colorDepth]; });
-  get(K("win"), function () { return [window.innerWidth, window.innerHeight, window.outerWidth, window.outerHeight]; });
+  get(K("win"), late_sizes);
   get(K("tz"), function () { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; });
   get(K("touch"), function () { return N.maxTouchPoints || 0; });
   get(K("chrome"), function () { var c = window.chrome; return typeof c === "object" && c !== null; });
   get(K("own"), function () { return Object.getOwnPropertyNames(N).length; });
-  get(K("wdp"), function () { var d = Object.getOwnPropertyDescriptor(Navigator.prototype, "webdriver"); return d ? late_native(d.get) : null; });
+  // (one of navigator's own hides the real one: no extension puts it there)
+  get(K("wdp"), function () {
+    var d = Object.getOwnPropertyDescriptor(Navigator.prototype, "webdriver");
+    return Object.getOwnPropertyDescriptor(N, "webdriver") ? false : d ? late_native(d.get) : null;
+  });
   get(K("nat"), function () {
     var pm = N.permissions, lg = N.__lookupGetter__, bad = 0, i;
     var list = [Function.prototype.toString, HTMLCanvasElement.prototype.toDataURL, pm && pm.query, Element.prototype.getBoundingClientRect, Date.prototype.getTimezoneOffset,
@@ -323,6 +329,8 @@ function late_box() {
   el = ui.ask(function (e) {
     if (click) return;
     click = late_click(e, shown);
+    // (a tab that was opened behind another has no window until it is shown)
+    try { sig[K("win")] = late_sizes(); } catch (x) {}
     ui.state("verifying");
     go();
   });

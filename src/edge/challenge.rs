@@ -986,10 +986,16 @@ fn assess_more(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, le
     // settings (Firefox's resistFingerprinting: noisy canvas, coarse timers, UTC, two CPUs), with
     // DevTools open, or with a click on a box that loaded under the pointer. Quirks may ask for a
     // click but never fail a browser on their own: they add at most 2 to the signs of automation.
-    let (mut signs, mut quirks) = (0u32, 0u32);
+    // Between the two (`backing`): what automation does to a page and people's browsers have done to
+    // them as well, by extensions (password managers, translators, blockers of canvas reading wrap the
+    // page's functions and put properties on navigator) or by a tab opened in the background. It asks
+    // for a click and is no reason to fail anyone, however much of it there is; beside a sign of
+    // automation it counts in full. (A hand that moves oddly is no such sign: see LOOK_FOR.)
+    let (mut signs, mut quirks, mut backing, mut told) = (0u32, 0u32, 0u32, false);
     let mut note = |points: u32, sign: bool, reason: &'static str| {
         if sign {
             signs += points;
+            told |= !LOOK_FOR.contains(&reason);
         } else {
             quirks += points;
         }
@@ -1008,6 +1014,8 @@ fn assess_more(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, le
     for (points, sign, reason) in tells {
         note(*points, *sign, reason);
     }
+    let win = |i: usize| s["win"].get(i).and_then(Value::as_i64);
+    let no_window = win(2) == Some(0) || win(3) == Some(0);
     let desktop_chromium = ua.contains("Chrome/") && !ua.contains("Mobile") && !ua.contains("Android");
     if desktop_chromium {
         if s["plug"].as_i64() == Some(0) {
@@ -1073,8 +1081,8 @@ fn assess_more(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, le
             _ => {}
         }
     }
-    let win = |i: usize| s["win"].get(i).and_then(Value::as_i64);
-    if win(2) == Some(0) || win(3) == Some(0) {
+    // (where nothing was clicked, a tab that was opened in the background and never shown has none yet)
+    if no_window && clicked {
         doubt!(3, "no_outer_window");
     }
     if s["scr"].get(0).and_then(Value::as_i64) == Some(0) {
@@ -1084,14 +1092,8 @@ fn assess_more(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, le
     if claimed_engine(ua) == Some("v8") && s["notif"] == "denied" && s["perm"] == "prompt" {
         doubt!(3, "permissions_contradict");
     }
-    if s["nat"].as_i64().unwrap_or(0) > 0 {
-        doubt!(3, "patched_natives");
-    }
     if s["wdp"] == false {
         doubt!(3, "patched_webdriver");
-    }
-    if s["own"].as_i64().unwrap_or(0) > 0 {
-        doubt!(2, "navigator_own_properties");
     }
     let gl = s["gl"].as_str().unwrap_or_default().to_ascii_lowercase();
     if ["swiftshader", "llvmpipe", "softpipe", "mesa offscreen"].iter().any(|m| gl.contains(m)) {
@@ -1126,9 +1128,13 @@ fn assess_more(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, le
             doubt!(4, "engine_mismatch");
         }
     }
+    let mut wrapped_eval = false;
     if let (Some(len), Some(e)) = (s["evl"].as_i64(), expected_eval) {
-        if e != len {
+        // (the right engine and a length no engine has: eval was wrapped, as other functions are)
+        if e != len && (seen != claimed || [33, 37].contains(&len)) {
             doubt!(2, "native_code_mismatch");
+        } else if e != len {
+            wrapped_eval = true;
         }
     }
     if s["plat"].as_str().is_some_and(|p| !platform_fits(ua, p)) {
@@ -1170,8 +1176,20 @@ fn assess_more(answer: &Value, headers: &HeaderMap, ssl: bool, clicked: bool, le
         }
     }
 
-    let score = signs + quirks;
-    let outcome = if signs + quirks.min(2) >= level.fail_score() {
+    for (is, points, reason) in [
+        (no_window && !clicked, 3, "no_outer_window"),
+        (s["nat"].as_i64().unwrap_or(0) > 0, 3, "patched_natives"),
+        (s["own"].as_i64().unwrap_or(0) > 0, 2, "navigator_own_properties"),
+        (wrapped_eval, 2, "wrapped_eval"),
+    ] {
+        if is {
+            backing += points;
+            why.push(reason);
+        }
+    }
+
+    let score = signs + quirks + backing;
+    let outcome = if signs + quirks.min(2) + if told { backing } else { 0 } >= level.fail_score() {
         Outcome::Fail("automated")
     } else if score > level.click_above() && !clicked {
         Outcome::NeedClick
@@ -1890,7 +1908,9 @@ mod tests {
             // an engine the page could not tell proves nothing: Chromium's TLS stays a sign
             assert_eq!(fails(&|b| b["s"]["eng"] = json!(""), Level::High), Outcome::Fail("automated"));
             assert_eq!(fails(&|b| b["s"]["wd"] = json!(true), Level::Low), Outcome::Fail("webdriver"));
-            assert_eq!(fails(&|b| b["s"]["nat"] = json!(1), Level::High), Outcome::Fail("automated"));
+            // (functions that an extension wrapped are no reason; beside a worker that contradicts they count)
+            assert_eq!(fails(&|b| b["s"]["nat"] = json!(1), Level::UnderAttack), Outcome::Pass);
+            assert_eq!(fails(&|b| (b["s"]["nat"], b["s"]["wk"]["plat"]) = (json!(1), json!("MacIntel")), Level::Medium), Outcome::Fail("automated"));
             assert_eq!(fails(&|b| b["s"]["wk"]["plat"] = json!("MacIntel"), Level::High), Outcome::Fail("automated"));
         }
         // a visitor's own failures there still count in full
@@ -1984,7 +2004,8 @@ mod tests {
         };
         assert_eq!(fails(&|a| a["s"]["wd"] = json!(true), Level::Low), Outcome::Fail("webdriver"), "geckodriver / Marionette");
         assert_eq!(fails(&|a| a["s"]["eng"] = json!("v8"), Level::Medium), Outcome::Fail("automated"), "Chrome with a Firefox User-Agent");
-        assert_eq!(fails(&|a| a["s"]["nat"] = json!(2), Level::Medium), Outcome::Fail("automated"), "patched functions");
+        assert_eq!(fails(&|a| a["s"]["nat"] = json!(2), Level::UnderAttack), Outcome::Pass, "functions wrapped by an extension");
+        assert_eq!(fails(&|a| (a["s"]["nat"], a["s"]["wdp"]) = (json!(2), json!(false)), Level::Medium), Outcome::Fail("automated"), "navigator.webdriver patched, too");
         assert_eq!(fails(&|a| a["s"]["wk"]["plat"] = json!("Win32"), Level::High), Outcome::Fail("automated"), "a worker that tells another story");
         assert_eq!(fails(&|a| a["c"]["trusted"] = json!(false), Level::Low), Outcome::Fail("untrusted_click"));
         let mut not_firefox = h.clone();
@@ -2003,6 +2024,91 @@ mod tests {
         stealth["m"] = json!("click");
         stealth["c"] = json!({ "trusted": true, "dt": 900, "detail": 1, "pt": "mouse", "hold": 0, "ctr": true });
         assert_eq!(assess_at(&stealth, &ch, true, true, Level::Medium, None).0, Outcome::Fail("automated"));
+    }
+
+    #[test]
+    fn a_browser_with_extensions_is_asked_for_a_click_and_never_refused_for_them() {
+        const ALL: [Level; 5] = [Level::Off, Level::Low, Level::Medium, Level::High, Level::UnderAttack];
+        let h = chrome_headers();
+        let tls = Some("t13d1516h2_8daaf6152771_02713d6af862");
+        let mut chrome = person();
+        for (k, v) in [("eng", json!("v8")), ("evl", json!(33)), ("plat", json!("Win32")), ("l0", json!("zh-CN")), ("cnv", json!(true)), ("dev", json!(3))] {
+            chrome["s"][k] = v;
+        }
+        chrome["s"]["wk"] = json!({ "ua": CHROME, "hc": 8, "plat": "Win32", "langs": 3, "wd": false });
+        let with = |patch: &dyn Fn(&mut Value)| {
+            let mut a = chrome.clone();
+            patch(&mut a);
+            a
+        };
+        let click = |mut a: Value| {
+            a["m"] = json!("click");
+            a["c"] = json!({ "trusted": true, "dt": 900, "detail": 1, "pt": "mouse", "hold": 90, "ctr": false });
+            a
+        };
+        let extension = |a: &mut Value| (a["s"]["nat"], a["s"]["own"]) = (json!(2), json!(1));
+        let seen: [(Value, Vec<&str>); 3] = [
+            // a desktop Chrome with a person's extensions, as it was refused on 2026-12-30
+            (with(&extension), vec!["patched_natives", "navigator_own_properties"]),
+            // the same, in a tab that was opened behind another
+            (with(&|a| { extension(a); a["s"]["win"] = json!([0, 0, 0, 0]); }), vec!["no_outer_window", "patched_natives", "navigator_own_properties"]),
+            // another visitor's, with DevTools open and a fingerprint blocker that works in workers otherwise
+            (with(&|a| { a["s"]["nat"] = json!(1); a["s"]["cdp"] = json!(true); a["s"]["wk"]["langs"] = json!(1); }), vec!["worker_differs", "debugger_attached", "patched_natives"]),
+        ];
+        for (a, signals) in &seen {
+            for level in ALL {
+                let (outcome, _, why) = assess_at(a, &h, true, false, level, tls);
+                assert_eq!((outcome, &why), (Outcome::NeedClick, signals), "{level:?}");
+                // (it is clicked in a window that is shown)
+                let mut shown = click(a.clone());
+                shown["s"]["win"] = chrome["s"]["win"].clone();
+                let (outcome, _, why) = assess_at(&shown, &h, true, true, level, tls);
+                assert_eq!(outcome, Outcome::Pass, "{level:?} {why:?}");
+            }
+        }
+        // every quirk there is on top, and eval wrapped as well
+        let odd = with(&|a| {
+            extension(a);
+            for (k, v) in [("cdp", json!(true)), ("plug", json!(0)), ("cnv", json!(false)), ("dev", json!(0)), ("tz", json!("")), ("hc", json!(0)), ("evl", json!(29)), ("gl", json!("SwiftShader"))] {
+                a["s"][k] = v;
+            }
+        });
+        for level in ALL {
+            assert_eq!(assess_at(&odd, &h, true, false, level, tls).0, Outcome::NeedClick, "{level:?}");
+            assert_eq!(assess_at(&click(odd.clone()), &h, true, true, level, tls).0, Outcome::Pass, "{level:?}");
+        }
+        // a hand that drew one straight line is looked at once more, as without extensions
+        let mut straight = click(with(&extension));
+        straight["ev"]["lin"] = json!(true);
+        for level in [Level::Low, Level::Medium, Level::High] {
+            assert_eq!(assess_at(&straight, &h, true, true, level, tls).0, Outcome::Pass, "{level:?}");
+        }
+
+        // what no extension does fails as before, and more surely beside patched functions: with a click, too
+        let signs: [(&str, &dyn Fn(&mut Value), Level); 9] = [
+            ("webdriver", &|a| a["s"]["wd"] = json!(true), Level::Off),
+            ("automation", &|a| a["s"]["auto"] = json!(["__pwInitScripts"]), Level::Off),
+            ("user_agent_spoofed", &|a| a["s"]["wk"]["ua"] = json!("HeadlessChrome/131"), Level::Off),
+            ("automated", &|a| a["s"]["wdp"] = json!(false), Level::Low),
+            ("automated", &|a| a["s"]["eng"] = json!("sm"), Level::Low),
+            ("automated", &|a| a["s"]["plat"] = json!("Linux x86_64"), Level::Low),
+            ("automated", &|a| a["s"]["notif"] = json!("denied"), Level::Low),
+            ("automated", &|a| a["s"]["wk"]["plat"] = json!("Linux x86_64"), Level::Low),
+            ("automated", &|a| a["s"]["evl"] = json!(37), Level::Low),
+        ];
+        for (code, patch, level) in signs {
+            let a = with(&|a| { extension(a); patch(a); });
+            for (a, clicked) in [(a.clone(), false), (click(a), true)] {
+                let (outcome, _, why) = assess_at(&a, &h, true, clicked, level, tls);
+                assert_eq!(outcome, Outcome::Fail(code), "{level:?} {why:?}");
+            }
+        }
+        assert_eq!(assess_at(&with(&extension), &h, true, false, Level::Low, Some("t13d1312h2_5b57614c22b0_3d5424432f57")).0, Outcome::NeedClick, "a filter that opens HTTPS");
+        let unproven = with(&|a| { extension(a); a["s"]["eng"] = json!(""); });
+        assert_eq!(assess_at(&unproven, &h, true, false, Level::Low, Some("t13d1312h2_5b57614c22b0_3d5424432f57")).0, Outcome::Fail("automated"), "another client's TLS");
+        let mut windowless = click(with(&extension));
+        windowless["s"]["win"] = json!([800, 600, 0, 0]);
+        assert_eq!(assess_at(&windowless, &h, true, true, Level::Low, tls).0, Outcome::Fail("automated"), "clicked where there is no window");
     }
 
     #[test]
