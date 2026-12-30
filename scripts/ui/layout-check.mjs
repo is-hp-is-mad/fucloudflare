@@ -133,7 +133,7 @@ function inspect() {
     const lines = new Set([...r.getClientRects()].filter(t => t.width && t.height).map(t => Math.round(t.top)));
     const em = parseFloat(getComputedStyle(cell).fontSize) || 14;
     if (lines.size >= 3 && cell.getBoundingClientRect().width - 28 < 2.5 * em) {
-      found.push({ what: "table column squeezed to a character per line", where: where(cell), text: text.slice(0, 40) });
+      found.push({ what: "table column squeezed to a character per line", must: true, where: where(cell), text: text.slice(0, 40) });
     }
   }
   // a table wider than the card it is in, on a desktop: one value with no place to break (a DKIM key) once made the

@@ -636,6 +636,8 @@ textarea.code{min-height:min(62vh,640px);line-height:1.6;tab-size:2;white-space:
 .dialog .btns{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:16px}
 .dialog,.drawer{min-width:0}
 .boxb{display:flex;flex-direction:column;gap:12px;min-width:0;overflow-wrap:anywhere}
+/* a table in a box breaks words as one on a page does (td.lv for the long runs): "anywhere" made an address one character wide */
+.boxb .tw{overflow-wrap:normal}
 /* showBox: never taller than the screen; the title and the button stay put and the body scrolls */
 .dialog.box{display:flex;flex-direction:column;max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px)}
 .dialog.box>h2{flex:none}
@@ -6781,7 +6783,7 @@ Object.assign(A, {
       { label: "怎么登录的", fmt: s => axMethod(s.first || "") },
       { label: "过了哪些验证", fmt: s => axList(Object.keys(s.steps || {}).map(axStep)) || '<span class="hint">没有</span>' },
       { label: "浏览器", fmt: s => axNo(s.ua || "—") },
-      { label: "IP", fmt: s => axNo(s.ip || "—") },
+      { label: "IP", cls: "nw", fmt: s => axNo(s.ip || "—") },
     ], l, null, "<b>没有打开的会话</b>") + '<p class="hint">面板和 Access 站点的会话由这些登录换来，要一起结束就用“全部下线”。</p>', "");
   },
   axEnroll: d => {
