@@ -210,6 +210,15 @@ for (const [vp, size] of [["desktop", { width: 1440, height: 900 }], ["mobile", 
       report[`${vp}/${name}`] = await inspected(page);
       if (name.startsWith("dns-record-")) console.log(`measure ${vp}/${name}`, JSON.stringify(await page.evaluate(measure)));
       await page.screenshot({ path: `${out}/layout-${vp}-${name}.png` });
+      // the same window with addresses as long as they get (everything here signs in from 127.0.0.1)
+      if (name === "access-sessions") {
+        const n = await page.evaluate(() => {
+          const l = [...document.querySelectorAll("#modal td [data-noi18n]")].filter(e => /^[0-9.]+$/.test(e.textContent));
+          for (const e of l) e.textContent = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
+          return l.length;
+        });
+        report[`${vp}/${name}-ipv6`] = n ? await inspected(page) : [{ what: "no address in the sessions window", must: true }];
+      }
     } catch (e) { report[`${vp}/${name}`] = [{ what: "could not check", error: e.message }]; }
   }
   await ctx.close();
