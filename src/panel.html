@@ -133,6 +133,7 @@ code{display:inline-block;max-width:100%;vertical-align:middle;background:var(--
 .sb-toggle:hover{background:var(--nav-hover);color:var(--text-color-kumo-strong)}
 [data-sidebar="sidebar"] nav{flex:1;min-height:0;padding:10px 8px;overflow-y:auto;scrollbar-width:thin}
 .sb-lbl{padding:12px 10px 4px;font-size:12px;font-weight:500;color:var(--text-color-kumo-placeholder);white-space:nowrap}
+.sb-grp{margin-top:8px}
 .sb-back{display:flex;align-items:center;gap:10px;padding:7px 10px;margin-bottom:6px;border-radius:var(--r-md);color:var(--text-color-kumo-subtle);font-size:13px;font-weight:500;text-decoration:none;transition:background-color .15s ease,transform .15s var(--ease-claude)}
 .sb-back:hover{background:var(--nav-hover);color:var(--text-color-kumo-strong);text-decoration:none}
 .sb-back:active{transform:scale(.985)}
@@ -161,6 +162,8 @@ code{display:inline-block;max-width:100%;vertical-align:middle;background:var(--
 .shell[data-collapsed="true"] .brand{display:none}
 .shell[data-collapsed="true"] .nv,.shell[data-collapsed="true"] .sb-back{justify-content:center;padding:8px}
 .shell[data-collapsed="true"] .sf{justify-content:center;padding:10px 6px}
+/* narrow: a line stands for a group's heading */
+.shell[data-collapsed="true"] .sb-grp{display:block;height:1px;margin:8px 10px;padding:0;overflow:hidden;color:transparent;background:var(--color-kumo-hairline)}
 }
 
 .col{min-width:0;max-width:100%;display:flex;flex-direction:column}
@@ -692,6 +695,11 @@ const IC = (() => {
     db: s('<ellipse cx="12" cy="6.5" rx="7" ry="2.8"/><path d="M5 6.5v11c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-11"/><path d="M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/>'),
     key: s('<circle cx="7.5" cy="15.5" r="3.5"/><path d="M10.2 13 19 4.2M16.5 6.7l2.2 2.2M14 9.2l2 2"/>'),
     proxy: s('<path d="M4 7h10M10 4l4 3-4 3M20 17H10M14 14l-4 3 4 3"/>'),
+    flow: s('<rect x="4" y="4.5" width="7" height="5" rx="1.4"/><rect x="13" y="14.5" width="7" height="5" rx="1.4"/><path d="M7.5 9.5v5a2.5 2.5 0 0 0 2.5 2.5h3"/>'),
+    kv: s('<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M10 5v14M4 12h16"/>'),
+    pool: s('<ellipse cx="8.5" cy="7" rx="4.5" ry="2"/><path d="M4 7v9.5c0 1.1 2 2 4.5 2s4.5-.9 4.5-2V7M16 9.5h4M16 12.5h4M16 15.5h4"/>'),
+    user: s('<circle cx="12" cy="8.5" r="3.6"/><path d="M5 19.5c.7-3.4 3.4-5.2 7-5.2s6.3 1.8 7 5.2"/>'),
+    users: s('<circle cx="9" cy="8.8" r="3.2"/><path d="M3.5 19c.5-3 2.6-4.6 5.5-4.6s5 1.6 5.5 4.6M15.5 6a3.1 3.1 0 0 1 0 5.7M17 14.6c2 .5 3.2 2 3.6 4.4"/>'),
     panel: s('<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15"/>'),
     menu: s('<path d="M4 7h16M4 12h16M4 17h16"/>'),
   };
@@ -3461,8 +3469,7 @@ async function workflowsTab(tabsHtml) {
 
 // -------------------------------------------- Workers, KV, D1 & Cron (R1) ----
 async function viewWorkers() {
-  if (S.view === "kv") WUI.tab = "kv";
-  else if (S.view === "d1") WUI.tab = "d1";
+  WUI.tab = { kv: "kv", d1: "d1", workflows: "flows", "analytics-engine": "ae" }[S.view] || WUI.tab;
 
   const tabsHtml = `<div class="tabs" role="tablist">
     ${btn("wTab", "Workers 脚本", { tab: "scripts" }, "tab" + (WUI.tab === "scripts" ? " on" : ""))}
@@ -4091,43 +4098,65 @@ async function viewFleet() {
 }
 
 // ---------------------------------------------------------------- shell ----
-const NAV = [
-  ["overview", "总览面板", "grid"],
-  ["zones", "域名列表", "globe"],
-  ["fleet", "机群与节点", "server"],
-  ["steering", "调度与 DNS 屏蔽", "route"],
-  ["lists", "IP 列表", "list"],
-  ["workers", "Workers & 存储", "code"],
-  ["proxy", "反向代理", "proxy"],
-  ["alerts", "告警", "bolt"],
-  ["challenges", "人机验证", "shield"],
-  ["vulnpatch", "漏洞虚拟补丁", "ban"],
-  ["hyperdrive", "Hyperdrive", "db", "admin"],
-  ["authsvc", "认证服务", "key", "admin"],
-  ["access", "Access 设置", "lock", "admin"],
-  ["tunnels", "隧道", "network"],
-  ["account", "账户与安全", "lock"],
-  ["users", "用户与审计", "shield", "admin"],
-  ["system", "系统设置", "sliders", "admin"],
+// The account menu, in groups: [heading, [[page, name, icon, role that sees it], ...]]. A group whose pages the
+// account may not see is left out with its heading; the first group has no heading of its own.
+const NAV_GROUPS = [
+  ["", [
+    ["overview", "总览面板", "grid"],
+    ["zones", "域名列表", "globe"],
+    ["fleet", "机群与节点", "server"],
+  ]],
+  ["计算", [
+    ["workers", "Workers", "code"],
+    ["workflows", "Workflows", "flow"],
+  ]],
+  ["存储与数据库", [
+    ["kv", "KV", "kv"],
+    ["d1", "D1 数据库", "db"],
+    ["hyperdrive", "Hyperdrive", "pool", "admin"],
+    ["analytics-engine", "Analytics Engine", "chart", "admin"],
+  ]],
+  ["身份与访问", [
+    ["access", "Access 设置", "lock", "admin"],
+    ["authsvc", "认证服务", "key", "admin"],
+  ]],
+  ["流量与网络", [
+    ["steering", "调度与 DNS 屏蔽", "route"],
+    ["proxy", "反向代理", "proxy"],
+    ["tunnels", "隧道", "network"],
+  ]],
+  ["安全防护", [
+    ["challenges", "人机验证", "shield"],
+    ["vulnpatch", "漏洞虚拟补丁", "ban"],
+    ["lists", "IP 列表", "list"],
+  ]],
+  ["管理", [
+    ["alerts", "告警", "bolt"],
+    ["account", "账户与安全", "user"],
+    ["users", "用户与审计", "users", "admin"],
+    ["system", "系统设置", "sliders", "admin"],
+  ]],
 ];
-const VIEWS = { overview: viewOverview, zones: viewZones, zone: viewZone, steering: viewSteer, lists: viewLists, workers: viewWorkers, kv: viewWorkers, d1: viewWorkers, proxy: viewProxy, alerts: viewAlerts, fleet: viewFleet, account: viewAccount, users: viewUsers };
+const NAV = NAV_GROUPS.flatMap(g => g[1]);
+const navSees = n => !n[3] || me.role === n[3];
+const VIEWS = { overview: viewOverview, zones: viewZones, zone: viewZone, steering: viewSteer, lists: viewLists, workers: viewWorkers, kv: viewWorkers, d1: viewWorkers, workflows: viewWorkers, "analytics-engine": viewWorkers, proxy: viewProxy, alerts: viewAlerts, fleet: viewFleet, account: viewAccount, users: viewUsers };
 function parseHash() {
   const p = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   if (p[0] === "zone" && p[1]) return { view: "zone", zone: p[1], tab: p[2] || "overview" };
-  if (p[0] === "nodes") return { view: "fleet" };
-  if (p[0] === "kv") return { view: "kv" };
-  if (p[0] === "d1") return { view: "d1" };
-  return { view: NAV.some(n => n[0] === p[0]) ? p[0] : "overview" };
+  if (p[0] === "nodes") return { view: "fleet", path: [] };
+  // what follows a page's name says which object and which of its tabs (#/kv/ID/settings): the page reads S.path
+  return NAV.some(n => n[0] === p[0]) ? { view: p[0], path: p.slice(1).map(hashPart) } : { view: "overview", path: [] };
 }
+const hashPart = x => { try { return decodeURIComponent(x); } catch { return x; } };
 const go = h => { if (location.hash === h) render(); else location.hash = h; };
 function shell(v) {
   const z = S.view === "zone" && C.zone && C.zone.id === S.zone ? C.zone : null;
   const collapsed = localStorage.getItem("cf_sidebar_collapsed") === "1";
-  const activeView = (S.view === "kv" || S.view === "d1") ? "workers" : S.view;
   const side = z
     ? `<a class="sb-back" href="#/zones" title="账户主页">${IC.back}<span class="nv-lbl">账户主页</span></a><div class="sb-zn"><b>${esc(z.name)}</b><span>${z.type === "full" ? "完全托管" : z.type === "cert" ? "仅证书" : "CNAME 接入"}${z.paused ? " · 已暂停" : ""}</span></div>` +
       ZNAV.map(([k, t, i]) => `${k === "manage" ? "<hr>" : ""}<a class="nv ${S.tab === k ? "on" : ""}" href="${zh(k)}" title="${esc(t)}"${S.tab === k ? ' aria-current="page"' : ""}>${IC[i]}<span class="nv-lbl">${t}</span></a>`).join("")
-    : `<div class="sb-lbl">账户导航</div>` + NAV.filter(n => !n[3] || me.role === n[3]).map(([k, t, i]) => `<a class="nv ${activeView === k ? "on" : ""}" href="#/${k}" title="${esc(t)}"${activeView === k ? ' aria-current="page"' : ""}>${IC[i]}<span class="nv-lbl">${t}</span></a>`).join("");
+    : NAV_GROUPS.map(([label, pages]) => [label, pages.filter(navSees)]).filter(g => g[1].length).map(([label, pages]) => (label ? `<div class="sb-lbl sb-grp">${label}</div>` : "") +
+        pages.map(([k, t, i]) => `<a class="nv ${S.view === k ? "on" : ""}" href="#/${k}" title="${esc(t)}"${S.view === k ? ' aria-current="page"' : ""}>${IC[i]}<span class="nv-lbl">${t}</span></a>`).join("")).join("");
   const theme = getThemePref();
   return `<div class="shell" data-collapsed="${collapsed ? "true" : "false"}">
     <div class="sb-backdrop" data-act="mobMenuClose"></div>
@@ -4201,7 +4230,7 @@ async function render(opts) {
     for (const r of [s, z]) if (r.e) throw r.e;
     [sys, C.zones] = [s.v, z.v];
     setBrand(sys.brand);
-    if (NAV.some(n => n[0] === S.view && n[3] && n[3] !== me.role)) S = { view: "zones" };
+    if (NAV.some(n => n[0] === S.view && !navSees(n))) S = { view: "zones", path: [] };
     const v = await VIEWS[S.view]();
     if (my !== seq) return;
     const html = shell(v);
@@ -4215,7 +4244,7 @@ async function render(opts) {
       // and what is typed in it; the page is drawn again once it is closed
       PUSH.config = true; return;
     } else if (location.hash === lastHash) swapQuietly(app, html, false); // the same page again: wide tables keep their scroll
-    else app.innerHTML = html;
+    else swapPage(app, html);
     lastHtml = html; lastHash = location.hash; drawnZone = S.view === "zone" ? S.zone : "";
     applyFilters();
     lastRender = Date.now();
@@ -4269,6 +4298,23 @@ function byPath(root, path) {
     n = c && c.tagName === tag ? c : null;
   }
   return n;
+}
+// Another page: it starts at its top, but the menu stays where it was scrolled to (the page's own entry in view), and
+// a link that was followed from the keyboard (a menu entry, a tab) keeps the focus when the new page has it too.
+function swapPage(app, html) {
+  const nav = app.querySelector("[data-sidebar] nav"), at = nav ? nav.scrollTop : 0;
+  const f = document.activeElement, href = f && app.contains(f) && f.matches("a.nv,a.tab") ? f.getAttribute("href") : "";
+  app.innerHTML = html;
+  const now = app.querySelector("[data-sidebar] nav");
+  if (now) {
+    now.scrollTop = at;
+    const on = now.querySelector(".nv.on");
+    if (on) {
+      const a = on.getBoundingClientRect(), b = now.getBoundingClientRect();
+      if (a.top < b.top || a.bottom > b.bottom) now.scrollTop += a.top - b.top - (b.height - a.height) / 2;
+    }
+  }
+  if (href) { const el = [...app.querySelectorAll("a.nv,a.tab")].find(a => a.getAttribute("href") === href); if (el) el.focus({ preventScroll: true }); }
 }
 // Replace the page and put back what the reader had: where the window and every scrolled box
 // (sidebar, wide tables) were, which <details> were open, and the focused field with its caret.
@@ -8358,7 +8404,11 @@ const I18N_EN = {
   "认证服务": "Auth service",
   "隧道": "Tunnels",
   "完全托管": "Full setup",
-  "账户导航": "Account navigation",
+  "计算": "Compute",
+  "存储与数据库": "Storage and databases",
+  "身份与访问": "Identity and access",
+  "流量与网络": "Traffic and network",
+  "安全防护": "Protection",
   "只读加速节点": "Read-only accelerate node",
   "对等节点": "Peer node",
   "可写": "Writable",
