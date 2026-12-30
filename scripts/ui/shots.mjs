@@ -27,11 +27,17 @@ const VULN_RULES = [
 const views = [
   ["overview", "#/overview"], ["zones", "#/zones"], ["zone-overview", `#/zone/${zone}/overview`],
   ["zone-dns", `#/zone/${zone}/dns`], ["zone-analytics", `#/zone/${zone}/analytics`], ["fleet", "#/fleet"],
-  ["steering", "#/steering"], ["account", "#/account"],
+  ["steering", "#/steering"], ["account", "#/account"], ["account-tokens", "#/account/~tokens"], ["fleet-map", "#/fleet/~map"], ["fleet-releases", "#/fleet/~releases"], ["users", "#/users"], ["system", "#/system"],
+  ["zone-ssl", `#/zone/${zone}/ssl`], ["zone-security", `#/zone/${zone}/security`], ["zone-security-bots", `#/zone/${zone}/security/bots`], ["zone-rules", `#/zone/${zone}/rules`], ["zone-caching", `#/zone/${zone}/caching`], ["zone-email", `#/zone/${zone}/email`],
 ];
 // the pages of Workers and their storage, with what ci.yml put there
 const api = async path => (await (await fetch(new URL("/client/v4" + path, panel), { headers: { Authorization: "Bearer " + token } })).json()).result || [];
 const [kv, db] = [(await api("/kv/namespaces")).find(n => n.title === "SHOP_CACHE"), (await api("/d1/database")).find(d => d.name === "shop")];
+const [node, tunnel, ipList, rule] = [((await api("/fleet")).nodes || [])[0], (await api("/cfd_tunnel"))[0], (await api("/rules/lists"))[0], (await api("/proxy/rules"))[0]];
+if (node) views.push(["fleet-node", "#/fleet/" + encodeURIComponent(node.name)]);
+if (tunnel) views.push(["tunnel", "#/tunnels/" + tunnel.id], ["tunnel-routes", `#/tunnels/${tunnel.id}/routes`]);
+if (ipList) views.push(["ip-list", "#/lists/" + ipList.id]);
+if (rule) views.push(["proxy-rule", "#/proxy/" + rule.id]);
 if (kv && db) views.push(["workers", "#/workers"], ["worker-overview", "#/workers/shop-front"], ["worker-code", "#/workers/shop-front/code"], ["worker-domains", "#/workers/shop-front/domains"], ["worker-bindings", "#/workers/shop-front/bindings"],
   ["worker-vars", "#/workers/shop-front/vars"], ["worker-settings", "#/workers/shop-front/settings"], ["kv", "#/kv"], ["kv-pairs", `#/kv/${kv.id}`], ["kv-settings", `#/kv/${kv.id}/settings`], ["d1", "#/d1"], ["d1-tables", `#/d1/${db.id}`],
   ["d1-table", `#/d1/${db.id}/tables/orders`], ["d1-query", `#/d1/${db.id}/query`], ["hyperdrive", "#/hyperdrive"], ["workflows", "#/workflows"], ["workflow-run", "#/workflows/orders/instances/order-1"], ["analytics-engine", "#/analytics-engine"]);
@@ -89,7 +95,7 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
     }
     // the rule editor: a new firewall rule with two groups of conditions, then the same by hand
     try {
-      await page.goto(panel + `#/zone/${zone}/security`, { waitUntil: "networkidle" });
+      await page.goto(panel + `#/zone/${zone}/security/rules`, { waitUntil: "networkidle" });
       await page.reload({ waitUntil: "networkidle" });
       await page.locator('button[data-act="ruleEdit"][data-key="firewall"]').click();
       await page.waitForSelector(".xb-row");
@@ -116,7 +122,7 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
       await page.evaluate(() => localStorage.removeItem("fucf_xb_mode"));
     } catch (e) { console.log("rule builder screenshots:", e.message); }
     // the virtual patches: rules as the feeds make them (scores, one without, a very long exploit path), the list
-    // sorted by CVSS, and a rule's dialog; the throwaway instance has no rules of its own, so the API's answer is made up
+    // sorted by CVSS, and a rule's page; the throwaway instance has no rules of its own, so the API's answer is made up
     try {
       await page.route("**/client/v4/vuln_patches/rules?*", r => r.fulfill({ contentType: "application/json", body: JSON.stringify({ success: true, errors: [], messages: [], result: VULN_RULES }) }));
       await page.goto(panel + "#/vulnpatch", { waitUntil: "networkidle" });
@@ -125,20 +131,19 @@ for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
       await page.waitForTimeout(200);
       await page.locator("#vulnRules").scrollIntoViewIfNeeded();
       await page.screenshot({ path: `${out}/${mode}-${vp}-vulnpatch-sorted.png`, fullPage: vp === "desktop" });
-      await page.locator('#vulnRules button[data-act="vulnRule"][data-id="CVE-2026-142748"]').click();
-      await page.waitForSelector(".dialog .sigbox");
+      await page.locator('#vulnRules a[href$="/vulnpatch/CVE-2026-142748"]').click();
+      await page.waitForSelector(".card .sigbox");
       await page.waitForTimeout(300);
-      await page.screenshot({ path: `${out}/${mode}-${vp}-vulnpatch-rule.png` });
+      await page.screenshot({ path: `${out}/${mode}-${vp}-vulnpatch-rule.png`, fullPage: true });
       const fit = await page.evaluate(() => {
-        const d = document.querySelector(".dialog").getBoundingClientRect(), b = document.querySelector(".sigbox");
-        return { dialog: [Math.round(d.left), Math.round(d.right), Math.round(d.top), Math.round(d.bottom)], screen: [innerWidth, innerHeight],
+        const b = document.querySelector(".sigbox"), d = b.closest(".card").getBoundingClientRect();
+        return { card: [Math.round(d.left), Math.round(d.right), Math.round(d.top), Math.round(d.bottom)], screen: [innerWidth, innerHeight],
           sigboxSideways: b.scrollWidth - b.clientWidth, sigboxScrolls: b.scrollHeight > b.clientHeight, pageSideways: document.documentElement.scrollWidth - innerWidth };
       });
-      console.log(`vulnpatch dialog ${mode} ${vp}:`, JSON.stringify(fit));
+      console.log(`vulnpatch rule ${mode} ${vp}:`, JSON.stringify(fit));
       await page.locator(".sigbox").evaluate(e => { e.scrollTop = e.scrollHeight; });
       await page.waitForTimeout(150);
       await page.screenshot({ path: `${out}/${mode}-${vp}-vulnpatch-rule-scrolled.png` });
-      await page.keyboard.press("Escape");
       await page.unroute("**/client/v4/vuln_patches/rules?*");
     } catch (e) { console.log("vulnpatch screenshots:", e.message); }
     // the DNS page's IDs: under each record's name, and a record's ID box with its DDNS script; the panel is
