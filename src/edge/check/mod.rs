@@ -592,6 +592,33 @@ mod tests {
         }
     }
 
+    /// Is the report of a browser with an extension (check-browsers.mjs) judged as the same browser's
+    /// without one, but for the click? What Playwright's browsers say of themselves is taken out first.
+    fn extension_makes_no_odds(p: &Plan, report: &Value, extension: &str) -> bool {
+        use super::super::challenge::{decide, Asked, Level, Next};
+        let s = &report["s"];
+        let marked = s["nat"].as_i64().is_some_and(|n| n > 0) && s["own"].as_i64().is_some_and(|n| n > 0);
+        let hidden = s["wdp"] == false;
+        if marked == extension.is_empty() || hidden != (extension == "hides") {
+            return false;
+        }
+        let mut person: Value = serde_json::from_str(&report.to_string().replace("HeadlessChrome", "Chrome")).unwrap();
+        (person["s"]["wd"], person["s"]["ifwd"], person["s"]["wk"]["wd"], person["s"]["notif"]) = (json!(false), json!(false), json!(false), json!("default"));
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("user-agent", person["s"]["ua"].as_str().unwrap().parse().unwrap());
+        headers.insert("accept-language", "en-US,en;q=0.9".parse().unwrap());
+        let next = |mut r: Value| decide(&Asked { plan: p, step: p.step, click: false, level: Level::Medium, elapsed: 5, own_strikes: 0 }, &mut r, &headers, false, None).0;
+        let judged = next(person.clone());
+        if extension == "hides" {
+            return matches!(judged, Next::Fail("automated"));
+        }
+        let chromium = person["s"]["ua"].as_str().unwrap().contains("Chrome/");
+        let mut plain = person;
+        (plain["s"]["nat"], plain["s"]["own"]) = (json!(0), json!(0));
+        // (and a Chromium's first script, where nothing else is odd, is followed by the box)
+        matches!(judged, Next::Fail(_)) == matches!(next(plain), Next::Fail(_)) && !(chromium && extension == "wraps" && p.step.kind == Kind::Machine && !matches!(judged, Next::More(_)))
+    }
+
     #[test]
     #[ignore]
     fn judge_checks() {
@@ -619,9 +646,10 @@ mod tests {
                     let press = &r["c"];
                     let keyed = a["how"].as_str().is_some_and(|h| h != "mouse");
                     let clicked = kind == Kind::Machine || (press["trusted"] == true && press["dt"].as_u64().is_some_and(|d| d >= 150) && (press["pt"] == "") == keyed);
-                    let ok = worked && clicked && found.engine.wrong + found.engine.missing == 0 && (found.features.1 == 0 || ua.contains("Version/"));
+                    let extended = extension_makes_no_odds(&p, &r, a["extension"].as_str().unwrap_or_default());
+                    let ok = worked && clicked && extended && found.engine.wrong + found.engine.missing == 0 && (found.features.1 == 0 || ua.contains("Version/"));
                     bad += u32::from(!ok);
-                    format!("{} engine {:?} features {:?} work {worked} click {clicked} tells {:?} trace {} {}", if ok { "ok" } else { "WRONG" }, found.engine, found.features, trace::judge(&r, ua.contains("Chrome/"), false), r["tr"].as_array().map_or(0, Vec::len), if ok { String::new() } else { r.to_string() })
+                    format!("{} engine {:?} features {:?} work {worked} click {clicked} extension {} {extended} tells {:?} trace {} {}", if ok { "ok" } else { "WRONG" }, found.engine, found.features, a["extension"], trace::judge(&r, ua.contains("Chrome/"), false), r["tr"].as_array().map_or(0, Vec::len), if ok { String::new() } else { r.to_string() })
                 }
             };
             println!("{} {kind:?}: {say} ({} ms)", f.file_name().unwrap().to_string_lossy(), a["ms"]);

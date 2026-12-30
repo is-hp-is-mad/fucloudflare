@@ -1,6 +1,8 @@
 // Runs scripts of the human check (src/edge/check, dumped by its test dump_checks) in real browsers, on a page that does what
 // the fcf challenge page does, clicks (with the pointer, or Tab and Space or Enter), and writes down what each would send: judge_checks then reads the answers
 // as the edge does. Nothing is wrong when every browser's answer opens, its engine's answers are right and its work is done.
+// Four of them run once more in a browser with what extensions do to a page (functions wrapped, a property on navigator), one of
+// these with navigator.webdriver hidden too, as automation does it.
 // usage: node check-browsers.mjs <dir of dump_checks> [chromium,firefox,webkit]
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -16,13 +18,21 @@ const box = /<input type=\\"checkbox\\" id=\\"cb\\"[^>]*>/.exec(src("challenge.r
 const page_of = meta => `<!doctype html><title>t</title><style>*{transform:none}div{padding:3px!important}input{position:absolute;opacity:0;width:1px;height:1px;margin:0}</style><a href="#" id="first">first</a>
 <main><div id="box" style="width:280px;height:60px;border:1px solid"><label class="fc-hit" style="display:block;height:50px">${box} box</label></div><p id="msg"></p></main><a href="#">last</a>
 <script type="application/json" id="fc">${JSON.stringify({ k: meta.reg, w: 20000 })}</script><script>${own}</script>`;
+const wraps = () => {
+  const wrap = (o, k) => { const f = o[k]; o[k] = function (...a) { return f.apply(this, a); }; };
+  wrap(Element.prototype, "attachShadow"); wrap(HTMLCanvasElement.prototype, "getContext"); wrap(HTMLCanvasElement.prototype, "toDataURL"); wrap(Document.prototype, "elementFromPoint");
+  Object.defineProperty(navigator, "anExtension", { configurable: true, value: {} });
+};
+const hides = () => Object.defineProperty(navigator, "webdriver", { configurable: true, get: () => false });
 for (const name of which.split(",")) {
   const browser = await pw[name].launch(process.env.FCF_BROWSER ? { executablePath: process.env.FCF_BROWSER, args: ["--no-sandbox"] } : {});
-  for (const f of jobs) {
+  for (const [f, extension] of [...jobs.map(f => [f, ""]), ...jobs.slice(16, 20).map((f, n) => [f, n === 2 ? "hides" : "wraps"])]) {
     const meta = JSON.parse(fs.readFileSync(`${dir}/${f}on`, "utf8"));
     // every other one on a phone's screen, slowed down where the browser can be
     const phone = meta.i % 8 > 3;
     const page = await browser.newPage(phone ? { viewport: { width: 390, height: 780 }, hasTouch: name !== "firefox", deviceScaleFactor: 2.6 } : { viewport: { width: 1200, height: 800 } });
+    if (extension) await page.addInitScript(wraps);
+    if (extension === "hides") await page.addInitScript(hides);
     const how = meta.kind === "click" ? ["mouse", "space", "enter"][(meta.i >> 1) % 3] : "";
     const seen = [];
     let body = null, at = 0;
@@ -62,8 +72,8 @@ for (const name of which.split(",")) {
       const left = await page.evaluate(() => document.querySelectorAll("iframe, fcf-probe").length);
       if (left) seen.push(`${left} elements left behind`);
     } catch (e) { seen.push("stuck: " + e.message.slice(0, 300) + " " + JSON.stringify(await page.evaluate(() => [document.getElementById("box").getAttribute("data-state"), document.getElementById("msg").textContent]).catch(String))); }
-    if (seen.length) failed = true, console.log(name, f, seen.join("; "));
-    fs.writeFileSync(`${dir}/${f.slice(0, -3)}.answer.${name}.json`, JSON.stringify({ i: meta.i, ms: at - began, how, seen, body }));
+    if (seen.length) failed = true, console.log(name, f, extension, seen.join("; "));
+    fs.writeFileSync(`${dir}/${f.slice(0, -3)}.answer.${name}${extension && "-" + extension}.json`, JSON.stringify({ i: meta.i, extension, ms: at - began, how, seen, body }));
     await page.close();
   }
   await browser.close();
