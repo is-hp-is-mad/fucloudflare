@@ -2255,7 +2255,7 @@ const CACHE_WHY = {
   no_lifetime: ["源站没说能存多久", "源站回上 Cache-Control: max-age=秒数，或在缓存规则里写死时间"],
   not_public: ["Worker 没说能给所有人", "脚本的应答加上 Cache-Control: public, max-age=秒数 才会存"],
   set_cookie: ["应答带 Set-Cookie", "带 Cookie 的应答可能是给某个人的，不缓存；公开文件别让源站种 Cookie"],
-  vary: ["Vary 里有没列出的头", "给别的网站用的文件（Vary: Origin）在下面“按请求头各存一份”里填 origin；其他的填它们的名字，或者在缓存规则里按请求头区分"],
+  vary: ["Vary 里有没列出的头", "给别的网站用的文件（Vary: Origin）在缓存设置的“按请求头各存一份”里填 origin；其他的填它们的名字，或者在缓存规则里按请求头区分"],
   status: ["状态码不缓存", "默认只缓存 200、301、404 这几种；其他的在缓存规则里按状态码设时间"],
   range: ["只要了文件的一段", "大文件可以在缓存页打开分片缓存"],
   too_large: ["太大", "单个对象最大 32 MiB"],
@@ -2500,7 +2500,7 @@ async function guardCard(z) {
   const s = z.settings;
   const records = await api("GET", `/zones/${z.id}/dns_records?proxied=true&per_page=5000`).catch(() => []);
   return card("反 AI 渗透保护", "",
-    setRow("反 AI 渗透保护", "默认开启。在网页里放一段声明：本站和背后的程序没有授权任何人做渗透测试，正在做的请立即停止。访客看不到，读网页的 AI 能看到。只加在完整的 HTML 网页里（包括错误页），接口、文件、WebSocket 和页面脚本发出的请求不变。它靠对方听劝，拦攻击靠的是这一页的其他规则。",
+    setRow("反 AI 渗透保护", "默认开启。在网页里放一段声明：本站和背后的程序没有授权任何人做渗透测试，正在做的请立即停止。访客看不到，读网页的 AI 能看到。只加在完整的 HTML 网页里（包括错误页），接口、文件、WebSocket 和页面脚本发出的请求不变。它靠对方听劝，拦攻击靠的是托管规则、防火墙和限速。",
       sel("pentest_guard", s.pentest_guard === "off" ? "off" : "on", [["on", "开启"], ["off", "关闭"]], "反 AI 渗透保护")) +
     setRow("高风险访客先确认", "最近两小时内有攻击请求被拦下的地址，和威胁分 60 以上的地址（滥用名单、近期攻击、Tor、被自动防火墙封过），打开网页时先看到一个弹窗，勾选并点“确认并继续”才能看到内容，7 天内不再问。同时要做人机验证的，合在一个页面里做完。只问浏览器打开网页；老实报上名字的程序、搜索引擎、接口和“跳过”规则放行的不问。",
       sw("pentest_guard_confirm", s.pentest_guard_confirm !== false, "高风险访客先确认")) +
@@ -2886,9 +2886,10 @@ function anHistory(days) {
 async function anView(z, on) {
   if (AN.zone !== z.id) AN = { ...AN_DEFAULT, zone: z.id };
   if (on === "web") return { sub: "访客浏览器里量到的访问量和打开速度。", body: await webAnalyticsCard(z) };
-  // what there is to choose from comes with the security events: the other pages ask for one of them
-  const facets = () => api("GET", `/zones/${z.id}/security/events/search?${anQS({ since: AN.since, node: AN.node, per_page: 1 })}`).then(r => { if (isObj(r)) AN.facets = r.facets; }, () => {});
-  const [a, list] = await Promise.all([api("GET", `/zones/${z.id}/analytics?${anQS({ since: AN.since, node: AN.node })}`), on === "events" ? AN_BOX.anEv(z) : on === "bans" ? AN_BOX.anBan(z) : on === "origin" ? AN_BOX.anOe(z) : "", on === "bans" || on === "origin" ? facets() : null]);
+  // what there is to choose from comes with the security events: the other pages ask for one of them (the ban list
+  // is not kept per node, and has no choice of one)
+  const facets = () => api("GET", `/zones/${z.id}/security/events/search?${anQS({ since: AN.since, node: on === "bans" ? "" : AN.node, per_page: 1 })}`).then(r => { if (isObj(r)) AN.facets = r.facets; }, () => {});
+  const [a, list] = await Promise.all([on === "bans" ? {} : api("GET", `/zones/${z.id}/analytics?${anQS({ since: AN.since, node: AN.node })}`), on === "events" ? AN_BOX.anEv(z) : on === "bans" ? AN_BOX.anBan(z) : on === "origin" ? AN_BOX.anOe(z) : "", on === "bans" || on === "origin" ? facets() : null]);
   const nodes = Object.keys(isObj(a.by_node) ? a.by_node : {}).sort();
   if (AN.node && !nodes.includes(AN.node)) nodes.unshift(AN.node);
   const range = (AN_RANGES.find(r => r[0] === AN.since) || AN_RANGES[2])[1], top = isObj(a.top) ? a.top : {};
@@ -2917,12 +2918,12 @@ const notCert = z => z.type !== "cert";
 const ZPARTS = {
   dns: [["records", "记录"], ["dnssec", "DNSSEC 与区域传送"], ["stats", "查询统计"]],
   ssl: [["encryption", "加密"], ["certificates", "边缘证书"], ["origin", "源站"], ["hostnames", "自定义主机名", notCert]],
-  security: [["waf", "托管规则"], ["rules", "防火墙与限速"], ["bots", "人机验证与机器人"], ["auto", "自动防火墙"], ["access", "Access 应用"], ["api", "接口与登录"], ["pages", "页面防护"]],
+  security: [["waf", "托管规则"], ["rules", "防火墙与限速"], ["bots", "人机验证与机器人"], ["auto", "自动防火墙"], ["access", "Access 应用"], ["api", "接口与登录", notCert], ["pages", "页面防护"]],
   rules: [["origin", "回源"], ["redirect", "重定向"], ["transform", "改写"], ["snippets", "Snippets"], ["cache", "缓存"], ["rulesets", "Rulesets"]],
   network: [["protocols", "协议与节点"], ["spectrum", "TCP / UDP 转发"], ["waiting", "等候室"]],
   caching: [["purge", "清除与预热"], ["settings", "缓存设置"], ["pages", "预加载与图片"], ["analysis", "缓存分析"]],
   email: [["settings", "收信设置"], ["rules", "转发规则"], ["addresses", "目标地址"], ["activity", "收发记录", () => me.role === "admin"]],
-  analytics: [["traffic", "流量"], ["events", "安全事件"], ["bans", "封禁排行"], ["origin", "回源错误"], ["web", "网页分析"]],
+  analytics: [["traffic", "流量"], ["events", "安全事件"], ["bans", "封禁排行"], ["origin", "回源错误"], ["web", "网页分析", notCert]],
   logs: [["live", "实时日志"], ["push", "日志推送"]],
 };
 const ZONE = {
@@ -3606,14 +3607,14 @@ const PROXY_FIELDS = [
   { k: "respond_type", label: "固定响应：Content-Type（默认 text/plain; charset=utf-8）", opt: 1 },
   { k: "file_root", label: "静态文件目录（绝对路径，相当于 Caddy 的 file_server；须在节点的 --file-root-allow 之内）", opt: 1 },
   { k: "index_files", label: "目录索引文件（默认 index.html）", type: "list", opt: 1 },
-  { k: "auto_https", label: "自动 HTTPS：限定了节点时，由该节点为具体主机名自动签发证书（HTTP-01 / TLS-ALPN-01）", type: "check", def: true },
+  { k: "auto_https", label: "自动 HTTPS：限定了节点时，由该节点为具体主机名自动签发证书（HTTP-01 / TLS-ALPN-01）", short: "自动 HTTPS", type: "check", def: true },
   { k: "https_redirect", label: "HTTP 请求永久重定向到 HTTPS（308）", type: "check" },
   { k: "preserve_host", label: "保留原始 Host 头", type: "check", def: true },
   { k: "mask_upstream_errors", label: "上游 >= 400 错误伪装为 404 not found", type: "check" },
   { k: "mask_unreachable", label: "只有上游连不上时回 404 not found（上游自己的 4xx/5xx 照常返回）", type: "check" },
   { k: "is_fallback", label: "设为 Hysteria 2 兜底回落规则", type: "check" },
   { k: "nodes", label: "生效节点（留空 = 全部节点）", type: "list" },
-  { k: "try_files", label: "try_files：依次尝试的文件（配合静态文件目录，如 {path} {path}/ /index.html；=404 表示直接回这个状态码）", type: "list", opt: 1 },
+  { k: "try_files", label: "try_files：依次尝试的文件（配合静态文件目录，如 {path} {path}/ /index.html；=404 表示直接回这个状态码）", short: "try_files", type: "list", opt: 1 },
   { fold: 1, k: "_h_match", label: "附加匹配条件（相当于 Caddy 的命名匹配器，填了的都要满足才算命中，都不填 = 不限）", type: "head" },
   { k: "m_methods", label: "请求方法（如 GET POST）", type: "list", opt: 1 },
   { k: "m_paths", label: "路径通配（如 *.css /api/*/v2，任一命中即可）", type: "list", opt: 1 },
@@ -3639,22 +3640,23 @@ const PROXY_FIELDS = [
   { k: "set_response_headers", label: "设置响应头 (JSON)", type: "json" },
   { k: "strip_response_headers", label: "删除响应头（逗号分隔）", type: "list" },
   { k: "vars", label: "变量 (JSON，相当于 Caddy 的 vars，值里可用占位符，用 {vars.名字} 读)", type: "json", hint: '如 {"site": "{http.request.tls.server_name}"}' },
-  { k: "access_log", label: "访问日志名（写到节点 --proxy-log-dir 下的 名字.log，留空 = 不记）", opt: 1 },
-  { k: "priority", label: "优先级", type: "number", def: 100 },
-  { k: "enabled", label: "启用", type: "check", def: true },
+  { k: "access_log", label: "访问日志名（写到节点 --proxy-log-dir 下的 名字.log，留空 = 不记）", opt: 1, top: 1 },
+  { k: "priority", label: "优先级", type: "number", def: 100, top: 1 },
+  { k: "enabled", label: "启用", type: "check", def: true, top: 1 },
 ];
-// what a rule says, field by field as its form has them, in the form's groups; what is not set is left out
+// what a rule says, field by field as its form has them, in the form's groups; what is not set is left out,
+// and a switch that is on by default is named when it is off
 function proxyDetail(r) {
   const v = proxyFormValues(r), groups = [["怎么匹配和处理", []]];
-  const short = t => t.replace(/[（：].*/, "").replace(/ \(JSON.*$/, "");
+  const short = t => t.replace(/（.*/, "").replace(/ \(JSON.*$/, "");
   for (const f of PROXY_FIELDS) {
     if (f.type === "head") { groups.push([short(f.label), []]); continue; }
     let x = v[f.k];
     if (x === undefined && f.def !== undefined) x = f.def;
-    if (x === null || x === undefined || x === "" || x === false || (typeof x === "object" && !Object.keys(x).length)) continue;
+    if (x === null || x === undefined || x === "" || (x === false && f.def !== true) || (typeof x === "object" && !Object.keys(x).length)) continue;
     // (of a user only the name: the rest is a password's digest)
     if (f.k === "ba_users") x = Object.keys(x);
-    groups[groups.length - 1][1].push([esc(short(f.label)), x === true ? '<span class="st ok">是</span>' : Array.isArray(x) && x.every(i => typeof i === "string") ? chips(x) : typeof x === "object" ? `<pre class="src">${esc(JSON.stringify(x, null, 2))}</pre>` : /\n/.test(x) || f.type === "textarea" ? `<pre class="src">${esc(x)}</pre>` : `<span class="mono">${esc(x)}</span>`]);
+    groups[f.top ? 0 : groups.length - 1][1].push([esc(f.short || short(f.label)), x === true ? '<span class="st ok">是</span>' : x === false ? '<span class="st">否</span>' : Array.isArray(x) && x.every(i => typeof i === "string") ? chips(x) : typeof x === "object" ? `<pre class="src">${esc(JSON.stringify(x, null, 2))}</pre>` : /\n/.test(x) || f.type === "textarea" ? `<pre class="src">${esc(x)}</pre>` : `<span class="mono">${esc(x)}</span>`]);
   }
   return groups.filter(g => g[1].length).map(([t, rows]) => card(t, "", dlist(rows))).join("");
 }
@@ -3934,6 +3936,8 @@ const AUDIT_COLS = () => [
       { label: "时间", fmt: e => when(e.at) }, { label: "谁", fmt: e => esc(e.actor) }, { label: "做了什么", fmt: e => `<span class="tag ${e.action === "login.failed" ? "bad" : ""}">${AUDIT[e.action] || esc(e.action)}</span>` },
       { label: "详情", fmt: e => esc(e.detail) }, { label: "IP", fmt: e => `<span class="mono">${esc(e.ip)}</span>` },
     ];
+// whether a text names this address, and not another one that only ends or starts the same way
+const namesMail = (text, mail) => new RegExp("(^|[^\\w.+-])" + mail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\w-]|\\.\\w)", "i").test(String(text || ""));
 async function viewUsers() {
   const [on, tabs] = listTabs("users", [["", "用户"], ["~audit", "审计记录"]], "用户与审计"), one = S.path[0] && S.path[0][0] !== "~" ? S.path[0] : "";
   const [users, audit] = await Promise.all([api("GET", "/users"), on || one ? api("GET", "/audit") : null]);
@@ -3943,7 +3947,7 @@ async function viewUsers() {
     const u = users.find(u => u.id === one), back = crumb("全部用户", "#/users");
     if (!u) return { crumb: back, title: "用户", body: goneCard(one, "#/users", "全部用户") };
     freshTables(u.id, "userAudit");
-    const zones = (C.zones || []).filter(z => z.owner && z.owner.id === u.id), did = audit.filter(e => e.actor === u.email || String(e.detail || "").includes(u.email));
+    const zones = (C.zones || []).filter(z => z.owner && z.owner.id === u.id), did = audit.filter(e => e.actor === u.email || namesMail(e.detail, u.email));
     return { crumb: back, title: esc(u.email), sub: `<span>${ROLE[u.role]}</span>${u.id === me.id ? ' <span class="tag">我</span>' : ""}`, acts: btn("userEdit", "编辑", { id: u.id }, "pri") + btn("userReset", "重置密码", { id: u.id }) + (u.two_factor || u.passkeys ? btn("userTfa", "清除两步验证", { id: u.id }) : ""), body:
       card("登录", "", dlist([["状态", userState(u)], ["两步验证", u.two_factor ? '<span class="st ok">已开启</span>' : '<span class="st">未开启</span>'], ["通行密钥", u.passkeys || 0], ["上次登录", u.last_login_on ? when(u.last_login_on) : '<span class="hint">从未</span>'], ["创建时间", when(u.created_on)], ["用户 ID", idv(u.id, "用户 ID")]])) +
       card(`归这个用户的域名 <span class="cnt">${zones.length}</span>`, "", table([{ label: "域名", fmt: z => `<a class="nm" href="#/zone/${esc(z.id)}/overview">${esc(z.name)}</a>` }, { label: "接入方式", fmt: modeTag }, { label: "状态", fmt: stateTag }], zones, null, "<b>没有归这个用户的域名</b>到某个域名的“域名管理”里可以改归属。")) +
@@ -4145,7 +4149,7 @@ async function viewFleet() {
       card("流量与限流", "", r.group(["分档限流", "本周期流量", "网卡流量", "节点间流量"])) +
       card("运行情况", "", r.group(["运行时长", "进程 / 主机内存", "负载", "边缘缓存", "大陆连通"])) +
       card("发件与防护", "", r.group(["发件", "四层防护"])) +
-      (admin && n.configured ? card("删除", "", setRow("删除节点", "从机群里去掉它的登记，解析不再给出它。机器上的程序不受影响。", btn("nodeDel", "删除节点", { id: n.configured.id }, "outbad")), "danger") : "") };
+      (admin && n.configured ? card("删除", "", setRow("删除节点", "从机群里去掉它的登记，解析不再给出它，机器上的程序不受影响。调度规则或名称服务器还用着它时删不掉。开着自动登记的节点过一会儿会自己再登记，要一直不用它，就在设置里停用。", btn("nodeDel", "删除节点", { id: n.configured.id }, "outbad")), "danger") : "") };
   }
   const [on, tabs] = listTabs("fleet", [["", "全部节点"], ["~map", "调度画布"], ["~releases", "版本与更新"]], "机群与节点");
   const out = { title: "机群与节点", sub: `${f.nodes.length} 个节点 · 本机 ${esc(f.node)}（${f.role === "accelerate" ? "加速节点 accelerate" : "对等节点 peer"}）· HLC 配置摘要 ${esc(String(f.config_version).slice(0, 8))}${sys.panel_host ? ` · ${esc(sys.panel_host)} 多节点对等托管` : ""}。`,
@@ -4153,7 +4157,7 @@ async function viewFleet() {
   if (on === "~map") return { ...out, body: tabs + card("节点调度与限流画布", admin ? `<a class="btn sm" href="#/steering">编辑精细调度规则</a>` : "", boardBody) };
   if (on === "~releases") return { ...out, body: tabs + card("版本与滚动发布", admin && rel.enabled && f.role !== "accelerate" ? btn("relNew", "发布新版本", {}, "pri sm") + (tgt ? btn("relWithdraw", "撤回并回退", { sha: tgt.sha256 }, "danger sm") + btn("relForget", "仅忘掉这次发布", { sha: tgt.sha256 }, "sm") : "") : "", relBody) +
     card("自动更新（GitHub Releases）", autoActs, autoBody) };
-  const kinds = [["", "全部状态"], ["bad", "有问题的", n => pillCls(n) === "bad" || (n.online && !n.in_sync)], ["ok", "正常的", n => pillCls(n) === "" && n.in_sync], ["off", "已停用的", n => pillCls(n) === "off"]], shown = picked("fleetNodes", kinds, f.nodes);
+  const kinds = [["", "全部状态"], ["bad", "有问题的", n => ["bad", "warn"].includes(pillCls(n)) || (n.online && !n.in_sync)], ["ok", "正常的", n => pillCls(n) === "" && n.in_sync], ["off", "已停用的", n => pillCls(n) === "off"]], shown = picked("fleetNodes", kinds, f.nodes);
   return { ...out, body: tabs + `<div class="tiles">${tile("在线节点", `${f.nodes.filter(n => n.online).length} / ${f.nodes.length}`, "", "", "server")}${tile("对等 / 加速节点", `${f.nodes.filter(n => n.role !== "accelerate").length} / ${f.nodes.filter(n => n.role === "accelerate").length}`, "对等写节点 / 只读加速节点", "", "network")}${
       tile("配置同步", f.nodes.every(n => n.in_sync) ? "全部同步" : `${f.nodes.filter(n => !n.in_sync).length} 个落后`, "HLC/LWW 双向同步", "", "bolt")}${tile("滚动发布", tgt ? PHASE[ph.phase] || ph.phase : "无", tgt ? tgt.sha256.slice(0, 12) : "", at("fleet", "~releases"), "code")}</div>` +
     card("节点 " + cntOf(shown, f.nodes), findBox("fleetNodes", f.nodes.length, "搜索节点") + pickBox("fleetNodes", kinds, "按状态筛选节点"), table([
@@ -4950,7 +4954,11 @@ const A = {
     { k: "traffic_throttle_gb", label: "开始限速阈值（GB）", type: "number", step: "any", opt: 1 },
     { k: "rate_limit_mbps", label: "限速上限（Mbps）", type: "number", step: "any", opt: 1 },
     { k: "traffic_limit_gb", label: "第三档：停止服务阈值（GB）", type: "number", step: "any", opt: 1 },
-  ], d.id ? nodeFormValues(d.id) : (d.name ? { name: d.name } : {}), v => api(d.id ? "PUT" : "POST", "/nodes" + (d.id ? "/" + d.id : ""), v));
+  ], d.id ? nodeFormValues(d.id) : (d.name ? { name: d.name } : {}), async v => {
+    const was = d.id ? byId("nodes", d.id).name : d.name, n = await api(d.id ? "PUT" : "POST", "/nodes" + (d.id ? "/" + d.id : ""), v);
+    // a node's page goes by its name: after a rename it is at another address
+    if (S.view === "fleet" && was && S.path[0] === was && n && n.name && n.name !== was) location.hash = at("fleet", n.name);
+  });
     // the add-node dialog: where the typed address is, by GeoIP, fills what is still empty
     const form = document.querySelector(".ie form, #modal form"), hint = document.getElementById("nodeLocateHint");
     if (!form || !hint) return;
@@ -5330,7 +5338,6 @@ async function viewChallenges() {
     { label: "Sitekey", fmt: w => `<span class="mono">${esc(w.sitekey)}</span> <button type="button" class="lk" data-copy="${esc(w.sitekey)}">复制</button>` },
     { label: "域名", fmt: w => chips(w.domains) },
     { label: "难度", fmt: w => esc(WDIFF[w.difficulty || "auto"] || w.difficulty) },
-    { label: "嵌入代码", fmt: w => `<button type="button" class="lk" data-copy="${esc(widgetSnippet(w))}">复制嵌入代码</button>` },
     { label: "修改于", fmt: w => when(w.modified_on) },
   ], widgets, admin ? w => lk("widgetRotate", "轮换密钥", { id: w.id }) + rowActs("widgetEdit", "widgetDel", { id: w.id }) : null,
     `<b>还没有人机验证组件</b>建一个，把嵌入代码放进网站的表单，后端用密钥调 siteverify 校验。${admin ? "<br><br>" + btn("widgetEdit", "添加组件", {}, "pri") : ""}`, "widgetTable"));
@@ -5438,7 +5445,7 @@ async function viewVulnPatches() {
     `<select id="vulnFilter" aria-label="筛选规则">${VFILTERS.map(([v, t]) => `<option value="${v}" ${v === VUI.f ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>` +
     (rules.length ? `<input type="search" placeholder="搜索 CVE 或说明" data-filter="vulnRules" value="${esc(F.vulnRules || "")}" aria-label="搜索漏洞虚拟补丁">` : ""),
     table([
-      { label: "CVE", sort: r => r.cve, fmt: r => `${nameLink(r.cve, at("vulnpatch", r.id))}${r.kev ? ` <span class="tag bad" title="${esc(r.kev_date ? "列入 KEV：" + r.kev_date : "KEV")}">KEV</span>` : ""}` },
+      { label: "CVE", sort: r => r.cve, fmt: r => `<span style="white-space:nowrap">${nameLink(r.cve, at("vulnpatch", r.id))}</span>${r.kev ? ` <span class="tag bad" title="${esc(r.kev_date ? "列入 KEV：" + r.kev_date : "KEV")}">KEV</span>` : ""}` },
       { label: "说明", sort: r => r.description, fmt: r => `<div style="white-space:normal;max-width:36em">${esc(r.description)}</div>` },
       { label: "严重程度", sort: r => VSEV[r.severity], desc: true, fmt: r => show(r.severity) },
       { label: "CVSS", sort: r => r.cvss, desc: true, fmt: vulnCvss, cls: "num" },
@@ -5450,7 +5457,7 @@ async function viewVulnPatches() {
   return { title: "漏洞虚拟补丁", sub: "按公开漏洞自动更新的防火墙规则：从正被在野利用的 CVE（CISA KEV）和公开的漏洞利用模板（nuclei-templates）生成请求特征，只拦截看起来像公开利用代码的请求。它不能代替打补丁。命中记在安全事件里，来源 <code>vuln_patch</code>，规则 ID 是 CVE 编号；域名可以在自己的安全设置里关闭。",
     acts: admin ? btn("vulnSettings", "设置", {}, "pri") : "", body: tabs + (on === "~source" ? status : on === "~skipped" ? card(`跳过的模板 <span class="cnt">${skipped.length}</span>`, findBox("vulnSkipped", skipped.length, "搜索 CVE 或原因"),
       `<p class="hint">这些模板只是查版本号、只访问登录页首页这类人人都有的页面，或者请求里没有利用特征，转成规则容易误拦正常访问，所以不收录。每 7 天会重新读一次。原因是转换时的判断，路径已转成小写并解码。</p>` +
-      table([{ label: "CVE", fmt: x => `<span class="mono">${esc(x.id)}</span>`, cls: "nw", sort: x => x.id }, { label: "原因", fmt: x => esc(vulnSkipReason(x.reason)) }], skipped, null, "<b>没有跳过的模板</b>", "vulnSkipped")) : errs + list) };
+      table([{ label: "CVE", fmt: x => `<span class="mono">${esc(x.id)}</span>`, cls: "nw", sort: x => x.id }, { label: "原因", fmt: x => esc(vulnSkipReason(x.reason)) }], skipped, null, "<b>没有跳过的模板</b>", "vulnSkipped")) : (cfg.enabled ? "" : '<div class="note warn">漏洞虚拟补丁没有开启，下面的规则现在不检查请求。</div>') + errs + list) };
 }
 Object.assign(VIEWS, { vulnpatch: viewVulnPatches });
 Object.assign(A, {
@@ -7196,8 +7203,8 @@ function tunClientHtml(t) {
     <div class="tw"><table><thead><tr><th>节点（按优先级）</th><th>状态</th><th>延迟</th><th>负载</th><th>版本</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 const TUN_TABS = [["overview", "概况"], ["routes", "路由规则"], ["connections", "连接记录"], ["settings", "设置"]];
-async function tunnelPage(id, write) {
-  const t = await orNull(api("GET", "/cfd_tunnel/" + encodeURIComponent(id))), back = crumb("全部隧道", "#/tunnels");
+async function tunnelPage(id, t, write) {
+  const back = crumb("全部隧道", "#/tunnels");
   if (!t) return { crumb: back, title: "隧道", body: goneCard(id, "#/tunnels", "全部隧道") };
   const on = TUN_TABS.some(x => x[0] === S.path[1]) ? S.path[1] : "overview", up = t.connections.length;
   const out = { crumb: back, title: `${esc(t.name)} ${up ? '<span class="st ok">在线</span>' : '<span class="st">离线</span>'}`, sub: "隧道 ID " + idv(t.id, "隧道 ID") };
@@ -7212,7 +7219,7 @@ async function tunnelPage(id, write) {
       { label: "主机名", fmt: r => (r.hostname ? `<span class="mono">${esc(r.hostname)}</span>` : '<span class="hint">其余全部</span>') },
       { label: "路径", fmt: r => (r.path ? `<span class="mono">${esc(r.path)}</span>` : '<span class="hint">全部</span>') },
       { label: "内网服务", fmt: r => `<span class="mono">${esc(r.service)}</span>` },
-      { label: "回源选项", fmt: r => (r.originRequest && Object.keys(r.originRequest).length ? `<code class="expr">${esc(JSON.stringify(r.originRequest))}</code>` : '<span class="hint">—</span>') },
+      { label: "回源选项", fmt: r => (r.origin_request && Object.keys(r.origin_request).length ? `<code class="expr">${esc(JSON.stringify(r.origin_request))}</code>` : '<span class="hint">—</span>') },
     ], rows, null, "<b>还没有路由规则</b>没有规则时，客户端用 --url 指定的服务，没有就是 404。")) };
   }
   return { ...out, body: tabs + card("概况", "", dlist([["状态", up ? `<span class="st ok">在线 ${up} 条</span> ${chips([...new Set(t.connections.map(c => c.colo_name))])}` : `<span class="st">离线</span> <span class="hint">${tunLastWord(t)}</span>`],
@@ -7222,7 +7229,7 @@ async function viewTunnels() {
   const tunnels = await api("GET", "/cfd_tunnel");
   C.tunnels = tunnels;
   const write = me.role !== "viewer", one = S.path[0] || "";
-  if (one) return tunnelPage(one, write);
+  if (one) return tunnelPage(one, tunnels.find(t => t.id === one), write);
   const conns = t => t.connections.length
     ? `<span class="st ok">在线 ${t.connections.length} 条</span><span class="sub">${esc([...new Set(t.connections.map(c => c.colo_name))].join("、"))}</span>`
     : `<span class="st">离线</span><span class="sub">${tunLastWord(t)}</span>`;
@@ -7326,7 +7333,7 @@ document.addEventListener("change", e => {
     if (cnt) cnt.textContent = shown.length;
     return applyFilters();
   }
-  if ("pick" in el.dataset) { PICK[el.dataset.pick] = el.value; TPAGE[el.dataset.pick] = 1; return run(render); }
+  if ("pick" in el.dataset) { PICK[el.dataset.pick] = el.value; TPAGE[el.dataset.pick] = 1; return run(async () => { await render(); const b = document.querySelector(`[data-pick="${el.dataset.pick}"]`); if (b && b !== document.activeElement) b.focus({ preventScroll: true }); }); }
   if (el.tagName === "SELECT" && el.closest(".anf")) return run(A.anApply);
   if ("anall" in el.dataset) { AN.all = el.checked; AN.banPage = 1; return run(() => anRefresh("anBan")); }
   if (el.id === "zsw") return go(el.value ? `#/zone/${el.value}/${S.view === "zone" ? S.tab + (S.part ? "/" + S.part : "") : "overview"}` : "#/zones");
@@ -8141,7 +8148,7 @@ const I18N_EN = {
   "没有键以 {} 开头。换个前缀，或者清空后回车看全部。": "No key starts with {}. Try another prefix, or clear it and press Enter to see all.",
   "替换 {} 的代码": "Replace the code of {}",
   "Vary 里有没列出的头": "Vary names a header that is not listed",
-  "给别的网站用的文件（Vary: Origin）在下面“按请求头各存一份”里填 origin；其他的填它们的名字，或者在缓存规则里按请求头区分": "For files other sites use (Vary: Origin), put origin in \"One copy per request header\" below; for others put their names there, or tell them apart by request header in a cache rule",
+  "给别的网站用的文件（Vary: Origin）在缓存设置的“按请求头各存一份”里填 origin；其他的填它们的名字，或者在缓存规则里按请求头区分": "For files other sites use (Vary: Origin), put origin in \"One copy per request header\" in the cache settings; for others put their names there, or tell them apart by request header in a cache rule",
   "去掉 Set-Cookie 再缓存": "Take Set-Cookie off and cache",
     "源站每次都发 Cookie 的页面本来不会缓存；勾上后把 Set-Cookie 去掉、存下来给所有人，所有访客都收不到这个 Cookie。访客已经带着同名 Cookie 来时，应答原样给他、不缓存。登录、购物车、带表单校验码的页面不要匹配到": "A page whose origin sends a cookie every time is not cached. Ticked, Set-Cookie is taken off and the page is kept for everybody; no visitor gets that cookie. A visitor who already has a cookie of that name gets the answer as it is, and it is not cached. Do not match sign-in pages, carts, or pages with a form's one-time code",
     "提早连接源站": "Connect to the origin early",
@@ -8751,7 +8758,7 @@ const I18N_EN = {
   "现在": "Now",
   "还没有走代理的主机名": "No proxied host names yet",
   "反 AI 渗透保护": "AI pentest guard",
-  "默认开启。在网页里放一段声明：本站和背后的程序没有授权任何人做渗透测试，正在做的请立即停止。访客看不到，读网页的 AI 能看到。只加在完整的 HTML 网页里（包括错误页），接口、文件、WebSocket 和页面脚本发出的请求不变。它靠对方听劝，拦攻击靠的是这一页的其他规则。": "On by default. Puts a notice into the pages: nobody has been authorized to test this site or the programs behind it for holes, and whoever is doing so should stop now. Visitors do not see it; an AI that reads the page does. It goes only into whole HTML pages (error pages too); APIs, files, WebSockets and requests of a page's scripts stay as they are. It relies on the reader to listen: what stops attacks are the other rules on this page.",
+  "默认开启。在网页里放一段声明：本站和背后的程序没有授权任何人做渗透测试，正在做的请立即停止。访客看不到，读网页的 AI 能看到。只加在完整的 HTML 网页里（包括错误页），接口、文件、WebSocket 和页面脚本发出的请求不变。它靠对方听劝，拦攻击靠的是托管规则、防火墙和限速。": "On by default. Puts a notice into the pages: nobody has been authorized to test this site or the programs behind it for holes, and whoever is doing so should stop now. Visitors do not see it; an AI that reads the page does. It goes only into whole HTML pages (error pages too); APIs, files, WebSockets and requests of a page's scripts stay as they are. It relies on the reader to listen: what stops attacks are the managed rules, the firewall and rate limits.",
   "高风险访客先确认": "Risky visitors confirm first",
   "最近两小时内有攻击请求被拦下的地址，和威胁分 60 以上的地址（滥用名单、近期攻击、Tor、被自动防火墙封过），打开网页时先看到一个弹窗，勾选并点“确认并继续”才能看到内容，7 天内不再问。同时要做人机验证的，合在一个页面里做完。只问浏览器打开网页；老实报上名字的程序、搜索引擎、接口和“跳过”规则放行的不问。": "Addresses whose attack requests were stopped in the last two hours, and those with a threat score of 60 or more (abuse lists, recent attacks, Tor, banned by the automatic firewall), first get a dialog when they open a page: they tick the box and press \"Confirm and continue\" to see it, and are not asked again for 7 days. Where a human check is due as well, both are done on one page. Only page loads of browsers are asked; programs that say what they are, search engines, APIs and whatever a skip rule lets through are not.",
   "声明让访客也看得到": "Show the notice to visitors too",
@@ -8812,7 +8819,7 @@ const I18N_EN = {
   "阶段": "Phase",
   "有规则": "Has rules",
   "Rulesets（Cloudflare 格式）": "Rulesets (Cloudflare format)",
-  "与规则页各标签里的是同一批规则，按 Cloudflare Rulesets API 的写法查看或整体替换，可直接用于 Terraform 的 cloudflare_ruleset。这里写不了的字段会报错，不会被忽略。": "The same rules as above, viewed or replaced as a whole in the shape of Cloudflare's Rulesets API, ready for Terraform's cloudflare_ruleset. Fields that cannot be written here are refused, never ignored.",
+  "与规则页各标签里的是同一批规则，按 Cloudflare Rulesets API 的写法查看或整体替换，可直接用于 Terraform 的 cloudflare_ruleset。这里写不了的字段会报错，不会被忽略。": "The same rules as on the other tabs, viewed or replaced as a whole in the shape of Cloudflare's Rulesets API, ready for Terraform's cloudflare_ruleset. Fields that cannot be written here are refused, never ignored.",
   "查看 / 编辑 JSON": "View / edit JSON",
   "添加 True-Client-IP": "Add True-Client-IP",
   "回源请求带": "Origin requests carry",
@@ -10653,8 +10660,7 @@ const I18N_EN = {
   "组件": "Widget",
   "难度": "Difficulty",
   "嵌入代码": "Embed code",
-  "复制嵌入代码": "Copy embed code",
-  "轮换密钥": "Rotate secret",
+    "轮换密钥": "Rotate secret",
   "添加组件": "Add widget",
   "还没有人机验证组件": "No human check widgets yet",
   "建一个，把嵌入代码放进网站的表单，后端用密钥调 siteverify 校验。{}": "Create one, put the embed code in the site's forms, and have the backend check with the secret through siteverify. {}",
@@ -11195,7 +11201,7 @@ const I18N_EN = {
   "概况": "Overview",
   "流量与限流": "Traffic and limits",
   "发件与防护": "Sending mail and protection",
-  "从机群里去掉它的登记，解析不再给出它。机器上的程序不受影响。": "Removes it from the fleet, so DNS no longer answers with it. The program on the machine is not touched.",
+  "从机群里去掉它的登记，解析不再给出它，机器上的程序不受影响。调度规则或名称服务器还用着它时删不掉。开着自动登记的节点过一会儿会自己再登记，要一直不用它，就在设置里停用。": "Removes it from the fleet, so DNS no longer answers with it. The program on the machine is not touched. It can't be deleted while a steering rule or a name server uses it. A node with auto-registration registers itself again after a while: to keep it out of use, disable it in its settings.",
   "调度画布": "Steering board",
   "版本与更新": "Versions and updates",
   "全部状态": "All states",
@@ -11282,6 +11288,13 @@ const I18N_EN = {
   "Worker 脚本名": "Worker script name",
   "同时在线人数": "Visitors at once",
   "每分钟放行人数": "Admitted per minute",
+  "漏洞虚拟补丁没有开启，下面的规则现在不检查请求。": "Virtual patches are off: the rules below do not check requests now.",
+  "自动 HTTPS": "Automatic HTTPS",
+  "forward_auth：验证服务地址": "forward_auth: address of the auth service",
+  "forward_auth：请求的路径": "forward_auth: path to ask for",
+  "forward_auth：验证通过后复制给上游的响应头": "forward_auth: response headers copied to the upstream",
+  "固定响应：状态码": "Fixed response: status code",
+  "固定响应：Content-Type": "Fixed response: Content-Type",
 };
 // </i18n-dict>
 I18N.apply();

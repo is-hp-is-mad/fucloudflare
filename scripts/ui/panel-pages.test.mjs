@@ -24,7 +24,7 @@ const NODE = (name, extra = {}) => ({
   configured: { id: "n-" + name, name, enabled: true, ips: ["203.0.113.7"], country: "AU", continents: ["OC"] }, ...extra,
 });
 const VULN = { id: "CVE-2026-1", cve: "CVE-2026-1", description: EVIL, kev: true, default_action: "block", action: "log", enabled: true, on_probation: true, severity: "critical", cvss: 9.8, hits: 3, last_hit: T, source: "nuclei", added_on: T,
-  requests: [{ method: "GET", paths: ["/evil"], query: [EVIL], headers: {}, body: [] }], signature: [] };
+  signatures: [{ method: "GET", path: "/evil", fragments: [{ part: "query", value: EVIL }] }, { method: "POST", path: "/*", fragments: [{ part: "body", value: "<%@page" }] }] };
 const ANSWERS = {
   "/account": { id: ID(1), email: "owner@example.com", role: "admin", created_on: T, last_login_on: T, two_factor: true, backup_codes_left: 5, passkeys: 1, passkey_list: [{ id: "pk1", name: EVIL, alg: -7, created_on: T, last_used_on: null }], api_key: false, sessions: [{ id: "s1", current: true, ip: "198.51.100.7", agent: "curl/8", created_on: T, last_seen_on: T, method: "password" }, { id: "s2", current: false, ip: "198.51.100.8", agent: EVIL, created_on: T, last_seen_on: T, method: "passkey" }] },
   "/system": { node: "au", role: "peer", brand: "fucf", panel_host: "panel.example.com", version: "1", name_servers: ["ns1.fucf.test", "ns2.fucf.test"], fleet: {} },
@@ -41,7 +41,8 @@ const ANSWERS = {
   "/user/tokens/permission_groups": [{ id: "g1", name: "DNS Read" }],
   "/accounts": [{ id: "acc", name: "fucf" }],
   "/cfd_tunnel": [],
-  "/proxy/rules": [{ id: "px1", name: "site", enabled: true, priority: 10, hosts: ["a.example.com"], nodes: ["au"], action: "proxy", upstreams: [{ url: "http://127.0.0.1:3000", weight: 1 }], path_prefix: "/", basic_auth: { users: { admin: "not-shown-digest" }, realm: "in" }, set_request_headers: { "X-A": EVIL } }],
+  "/proxy/rules": [{ id: "px1", name: "site", enabled: true, priority: 10, hosts: ["a.example.com"], nodes: ["au"], action: "proxy", upstreams: [{ url: "http://127.0.0.1:3000", weight: 1 }], path_prefix: "/", basic_auth: { users: { admin: "not-shown-digest" }, realm: "in" }, set_request_headers: { "X-A": EVIL }, preserve_host: false },
+    { id: "px2", name: "fixed", enabled: true, priority: 20, hosts: ["b.example.com"], upstreams: [], respond: { status: 404, body: "gone", content_type: "text/html" }, forward_auth: { url: "http://127.0.0.1:9091", copy_headers: ["Remote-User"] } }],
   "/challenges/widgets": [{ id: "w1", name: EVIL, sitekey: "0xSITE", domains: ["example.com"], difficulty: "auto", modified_on: T, created_on: T }],
   "/rules/lists": [{ id: "l1", name: "office", description: EVIL, kind: "ip", num_items: 1, num_referencing_filters: 2, modified_on: T }],
   "/rules/lists/l1/items": [{ id: "i1", ip: "198.51.100.0/24", comment: "vpn", created_on: T, modified_on: T }],
@@ -55,7 +56,7 @@ const ANSWERS = {
 const TUN = { id: "t1", name: "home", connect_host: "tunnel.example.com", auto_update: true, created_at: T, connections: [{ colo_name: "au", id: "c1", opened_at: T, client_version: "1" }], attempts: [], clients: [] };
 ANSWERS["/cfd_tunnel"] = [TUN, { ...TUN, id: "t2", name: "old", connections: [] }];
 ANSWERS["/cfd_tunnel/t1"] = TUN; ANSWERS["/cfd_tunnel/t2"] = ANSWERS["/cfd_tunnel"][1];
-ANSWERS["/cfd_tunnel/t1/configurations"] = { tunnel_id: "t1", config: { ingress: [{ hostname: "app.example.com", service: "http://127.0.0.1:8080" }, { service: "http_status:404" }] } };
+ANSWERS["/cfd_tunnel/t1/configurations"] = { tunnel_id: "t1", config: { ingress: [{ hostname: "app.example.com", service: "https://127.0.0.1:8080", origin_request: { no_tls_verify: true } }, { service: "http_status:404" }] } };
 const rule = (id, extra) => [{ id, description: EVIL, expression: 'http.host eq "example.com"', priority: 1, enabled: true, ...extra }];
 Object.assign(ANSWERS, Object.fromEntries(Object.entries({
   "": zone(Z, "example.com"),
@@ -127,7 +128,7 @@ function panel(role = "admin", over = {}) {
 
 // tests
 const U = ID(2);
-const ACCOUNT = ["overview", "zones", "fleet", "fleet/~map", "fleet/~releases", "fleet/au", "fleet/jp", "fleet/new", "steering", "steering/~test", "steering/~measured", "lists", "lists/l1", "proxy", "proxy/px1",
+const ACCOUNT = ["overview", "zones", "fleet", "fleet/~map", "fleet/~releases", "fleet/au", "fleet/jp", "fleet/new", "steering", "steering/~test", "steering/~measured", "lists", "lists/l1", "proxy", "proxy/px1", "proxy/px2",
   "tunnels", "tunnels/t1", "tunnels/t2", "tunnels/t1/routes", "tunnels/t1/connections", "tunnels/t1/settings", "challenges", "challenges/w1", "vulnpatch", "vulnpatch/~source", "vulnpatch/~skipped", "vulnpatch/CVE-2026-1",
   "account", "account/~sessions", "account/~tokens", "alerts"];
 const ADMIN = ["users", "users/~audit", "users/" + U, "users/" + ID(1), "system", "system/~nameservers", "system/~launch"];
@@ -230,4 +231,34 @@ test("a part asks for its own data only", async () => {
   assert.ok((await asked("system/~launch")).some(c => c.includes("fleet=1")));
   assert.ok(!(await asked("users")).includes("/audit"));
   assert.ok(!(await asked("zone/z1/dns")).some(c => /dnssec|dns_analytics/.test(c)));
+});
+
+test("a page says all that is set, and what is switched off against the default", async () => {
+  const p = panel(), text = async h => (await p.open("#/" + h)).body.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  assert.match(await text("tunnels/t1/routes"), /no_tls_verify/);
+  assert.match(await text("proxy/px1"), /保留原始 Host 头 否/);
+  const fixed = await text("proxy/px2");
+  assert.match(fixed, /固定响应：状态码 404/);
+  assert.match(fixed, /固定响应：内容 gone/);
+  assert.match(fixed, /forward_auth：验证服务地址 http:\/\/127\.0\.0\.1:9091/);
+  assert.match(await text("vulnpatch/CVE-2026-1"), /\/evil/);
+});
+
+test("a domain here for certificates alone has no empty part", async () => {
+  const p = panel("admin", { "/zones/z1": zone(Z, "example.com", { type: "cert" }) });
+  await p.open("#/zone/z1/overview");
+  for (const h of zonePages(p)) assert.ok((await p.open("#/" + h)).all.replace(/<nav class="tabs".*?<\/nav>/s, "").replace(/<[^>]*>/g, "").trim().length > 10, h);
+});
+
+test("the audit of a user names that user alone", async () => {
+  const p = panel("admin", { "/audit": [{ at: T, actor: "a", action: "user.create", detail: "xeditor@example.com (viewer)", ip: "" }, { at: T, actor: "a", action: "user.create", detail: "editor@example.com.au (viewer)", ip: "" }, { at: T, actor: "a", action: "user.delete", detail: "用户 editor@example.com。", ip: "" }] });
+  const v = (await p.open("#/users/" + U)).body;
+  assert.ok(!v.includes("xeditor@") && !v.includes("example.com.au") && v.includes("editor@example.com。"));
+});
+
+test("a throttled node counts as one with a problem", async () => {
+  const p = panel("admin", { "/fleet": { ...ANSWERS["/fleet"], nodes: [NODE("au"), NODE("slow", { traffic: { used_bytes: 5e9, state: "throttled" } })] } });
+  p.PICK.fleetNodes = "bad";
+  const f = (await p.open("#/fleet")).all;
+  assert.ok(f.includes('href="#/fleet/slow"') && !f.includes('href="#/fleet/au"'));
 });
