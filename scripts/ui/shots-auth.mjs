@@ -1,8 +1,9 @@
 // Screenshots of the auth worker's pages as fucf serves them (CI).
 //   node scripts/ui/shots-auth.mjs <origin e.g. http://auth.example.com:18080> <session cookie "name=value"> <out-dir>
 import { chromium } from "playwright";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { readQr } from "../../workers/auth/read-qr.mjs";
+import { QR_DRAW_SCRIPT } from "../../workers/auth/worker.js";
 
 const [origin, cookie, out] = process.argv.slice(2);
 mkdirSync(out, { recursive: true });
@@ -191,13 +192,107 @@ console.log("this site only: ok");
   if (!(await text(tablet)).length || !(await tablet.locator("main").innerText()).includes("用授权码“书房”登录")) bad("the session does not say how it was opened");
   // revoked: the picture opens nothing any more
   await phone.goto(site + "/account", { waitUntil: "networkidle" });
-  phone.on("dialog", (d) => d.accept());
-  await phone.click('[data-qr="revoke"]');
+  await phone.click('[data-qr="revoke"]'); await phone.click("#qr-dlg-yes");
   await until(phone, () => !document.querySelector('[data-qr="revoke"]'), null, 10000);
   const late = await open(hand, "en-US", "light");
   await late.goto(fixed); await late.click("#k-go");
   await late.waitForSelector("#k-err:not(.hidden)", { timeout: 10000 });
   if (!(await late.locator("#k-err").innerText()).includes("not valid")) bad("a revoked code: " + await text(late));
+  // (revoked without the box: that device stays signed in)
+  await tablet.goto(site + "/account"); if (!tablet.url().endsWith("/account")) bad("revoking a code signed its device out unasked");
+
+  // a code that needs no yes: the warning, then a device that signs in by one press while nobody answers
+  await phone.goto(site + "/account", { waitUntil: "networkidle" });
+  await phone.click("#qr-new"); await phone.fill("#qr-name", "客厅");
+  if (await phone.isChecked("#qr-auto") || await phone.isVisible("#qr-auto-warn")) bad("no yes needed from the start");
+  await phone.click("label:has(#qr-auto)");
+  if (!(await phone.isVisible("#qr-auto-warn"))) bad("nothing warns of a code that needs no yes");
+  await fits(phone, "the form"); await shot(phone, "auto-form");
+  await phone.click("#qr-form button[type=submit]"); await phone.waitForSelector("#qr-made-code svg");
+  if (!(await phone.isVisible("#qr-made-warn"))) bad("the picture does not warn");
+  await shot(phone, "auto-made");
+  const auto = readQr(await phone.locator("#qr-made-code").innerHTML());
+  const [pic] = await Promise.all([phone.waitForEvent("download"), phone.click("#qr-save")]);
+  const picture = `${out}/auth-qr-auto-saved.png`;
+  await pic.saveAs(picture);
+  const tv = await open(desk, "zh-CN", "light");
+  watch(tv, "tv");
+  await tv.goto(auto);
+  await until(tv, () => document.getElementById("k-label").textContent === "登录").catch(async () => bad("the page does not say it needs no yes: " + await text(tv)));
+  if (!(await text(tv)).includes("u***k")) bad("nor whose account it is: " + await text(tv));
+  await shot(tv, "auto-opens");
+  await tv.click("#k-go");
+  await tv.waitForURL(site + "/account", { timeout: 20000 }).catch(async () => bad("not signed in: " + await text(tv)));
+
+  // the same code from the sign-in page: a picture of it, then the camera for "this site only"
+  const scans = await open(hand, "zh-CN", "dark");
+  watch(scans, "scans");
+  await scans.goto(site + "/login", { waitUntil: "networkidle" });
+  await scans.click("#btn-qr"); await scans.waitForSelector("#qr-code svg");
+  await scans.locator("#qr-code").screenshot({ path: `${out}/auth-qr-other-device.png` });
+  await scans.click("#btn-scan");
+  if (await scans.isVisible("#qr-panel")) bad("both panels are open");
+  await until(scans, () => document.getElementById("scan-text").textContent.includes("图片")).catch(async () => bad("no word on the missing camera: " + await text(scans)));
+  await fits(scans, "the scanner"); await shot(scans, "scan-no-camera");
+  await scans.setInputFiles("#scan-file", `${out}/auth-qr-other-device.png`);
+  await until(scans, () => document.getElementById("scan-text").textContent.includes("另一台设备")).catch(async () => bad("another device's code: " + await text(scans)));
+  await scans.setInputFiles("#scan-file", `${out}/auth-once-mobile.png`);
+  await until(scans, () => document.getElementById("scan-text").textContent.includes("没找到")).catch(async () => bad("a picture without a code: " + await text(scans)));
+  await scans.setInputFiles("#scan-file", picture);
+  await scans.waitForURL(site + "/account", { timeout: 20000 }).catch(async () => bad("the picture did not sign in: " + await text(scans)));
+
+  // Chromium's camera is a film of the code, held at a slant (y4m: brightness, then no color)
+  {
+    const { qrMatrix } = new Function(QR_DRAW_SCRIPT + "; return { qrMatrix };")();
+    const m = qrMatrix(auto), [w, h, a, k] = [640, 480, 0.3, 7.5], grey = Buffer.alloc(w * h * 3 / 2, 128);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const [u, v] = [x - w / 2, y - h / 2], c = Math.floor((u * Math.cos(a) + v * Math.sin(a)) / k + m.length / 2), r = Math.floor((v * Math.cos(a) - u * Math.sin(a)) / k + m.length / 2);
+      grey[y * w + x] = m[r] && m[r][c] ? 40 : Math.max(Math.abs(r - m.length / 2), Math.abs(c - m.length / 2)) < m.length / 2 + 4 ? 220 : 120;
+    }
+    const film = `${out}/camera.y4m`;
+    writeFileSync(film, Buffer.concat([Buffer.from(`YUV4MPEG2 W${w} H${h} F10:1 Ip A1:1 C420jpeg\n`), ...[1, 2, 3].flatMap(() => [Buffer.from("FRAME\n"), grey])]));
+    const seeing = await chromium.launch({ args: [`--host-resolver-rules=MAP ${host} 127.0.0.1:${new URL(origin).port || 80}`, "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-video-capture=${film}`,
+      // (a page over plain http is given no camera)
+      `--unsafely-treat-insecure-origin-as-secure=${site}`] });
+    const ctx = await seeing.newContext({ viewport: desk, locale: "zh-CN" }), page = await ctx.newPage();
+    watch(page, "camera");
+    await page.goto(ask(), { waitUntil: "networkidle" });
+    await page.click("label.once span");
+    const [req] = await Promise.all([page.waitForRequest((q) => q.url().startsWith(back), { timeout: 30000 }).catch(() => null), page.click("#btn-scan")]);
+    if (!req || !new URL(req.url()).searchParams.get("code")) bad("the camera gave the app no code; at " + page.url() + ": " + await text(page));
+    const left = (await ctx.cookies(site)).map((c) => c.name).filter((n) => /^fucf_auth_(sid|once)/.test(n));
+    if (left.length) bad("this site only, and yet: " + left.join(", "));
+    // the preview, on a page that finds another device's code... none here, so it goes on looking
+    const look = await ctx.newPage();
+    await look.goto(site + "/login", { waitUntil: "networkidle" });
+    await look.route("**/login/qr/scan", (r) => r.fulfill({ status: 404, contentType: "application/json", body: '{"error":"qr_code_gone"}' }));
+    await look.click("#btn-scan");
+    await look.waitForSelector("#scan-again:not(.hidden)", { timeout: 20000 }).catch(async () => bad("a dead code: " + await text(look)));
+    if (!(await look.locator("#scan-text").innerText()).includes("无效")) bad("a dead code: " + await text(look));
+    if (await look.evaluate(() => !!document.getElementById("scan-video").srcObject)) bad("the camera stays on after a code was read");
+    await seeing.close();
+  }
+
+  // the switch on a code that is there, and revoking with the box: those devices are out, the phone is not
+  await phone.goto(site + "/account", { waitUntil: "networkidle" });
+  const mine = phone.locator('[data-qr="auto"]');
+  if (!(await mine.isChecked())) bad("the switch does not say it is on");
+  const switched = async (press) => { await Promise.all([phone.waitForNavigation({ timeout: 15000 }), press()]); await phone.waitForLoadState("networkidle"); };
+  await switched(() => mine.click());
+  if (await mine.isChecked()) bad("the switch did not go off");
+  await mine.click(); await phone.waitForSelector("#qr-dlg[open]"); await fits(phone, "the dialog"); await shot(phone, "auto-dialog");
+  await phone.click('#qr-dlg button[value=""]');
+  if (await mine.isChecked()) bad("called off, and yet on");
+  await mine.click(); await switched(() => phone.click("#qr-dlg-yes"));
+  if (!(await mine.isChecked())) bad("the switch did not go on");
+  await phone.click("details.uses summary"); await shot(phone, "auto-row");
+  const seen = await phone.locator(".uses").innerText();
+  if (!seen.includes("fucloudflare Dashboard") || !seen.includes("仅授权本网站") || !seen.includes("免确认")) bad("the latest sign-ins say " + seen);
+  await phone.click('[data-qr="revoke"]'); await phone.click("label:has(#qr-dlg-tick)"); await shot(phone, "revoke-dialog");
+  if (!(await phone.locator("#qr-dlg").innerText()).includes("现在 2 个")) bad("the dialog says " + await phone.locator("#qr-dlg").innerText());
+  await switched(() => phone.click("#qr-dlg-yes"));
+  if (!phone.url().endsWith("/account")) bad("the owner was signed out too");
+  for (const [name, dev] of [["the tv", tv], ["the scanner", scans]]) { await dev.goto(site + "/account"); if (!dev.url().includes("/login")) bad(name + " is still signed in"); }
   console.log("QR sign-in: ok");
 }
 

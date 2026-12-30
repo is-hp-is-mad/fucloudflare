@@ -23,13 +23,14 @@
 //   POST /account/identity/unlink
 //   POST /account/session/revoke
 //   POST /account/consent-skip/revoke
-//   POST /account/qr/create | renew | revoke
+//   POST /account/qr/create | renew | revoke | auto
 //   GET  /account/qr/waiting
-//   POST /login/qr/begin | poll | finish
+//   POST /login/qr/begin | scan | poll | finish
 //   GET  /qr/:id
 //   POST /qr/claim | approve | refuse
 //   GET  /qr/k
-//   POST /qr/k/ask
+//   POST /qr/k/look | ask
+//   GET  /qr/scan.js
 //   GET  /healthz
 
 const COOKIE_SID = "fucf_auth_sid";
@@ -440,7 +441,7 @@ async function ensureSchema(env) {
   // secret's hash, is what the account page lists and revoking deletes.)
   // A database made by an older version lacks the newer tables: every
   // statement below is idempotent, so run them whenever one is missing.
-  const wanted = ["users", "oauth_clients", "passkeys", "federated_identities", "consents", "tokens", "oauth_providers", "spent_tokens", "settings", "consent_skips", "qr_codes", "qr_logins"];
+  const wanted = ["users", "oauth_clients", "passkeys", "federated_identities", "consents", "tokens", "oauth_providers", "spent_tokens", "settings", "consent_skips", "qr_codes", "qr_logins", "qr_uses", "qr_ended"];
   const present = await db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
   const names = new Set(((present && present.results) || []).map((r) => r.name));
   if (wanted.every((t) => names.has(t))) {
@@ -590,6 +591,27 @@ async function ensureSchema(env) {
     CREATE INDEX IF NOT EXISTS qr_logins_user ON qr_logins (user_id);
     CREATE INDEX IF NOT EXISTS qr_logins_code ON qr_logins (code_id, created_at);
     CREATE INDEX IF NOT EXISTS qr_logins_approver ON qr_logins (approver);
+    CREATE TABLE IF NOT EXISTS qr_uses (
+      id TEXT PRIMARY KEY,
+      code_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      auto INTEGER NOT NULL DEFAULT 0,
+      once INTEGER NOT NULL DEFAULT 0,
+      app_name TEXT NOT NULL DEFAULT '',
+      ua TEXT NOT NULL DEFAULT '',
+      ip TEXT NOT NULL DEFAULT '',
+      country TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS qr_uses_code ON qr_uses (code_id, created_at);
+    CREATE INDEX IF NOT EXISTS qr_uses_user ON qr_uses (user_id);
+    CREATE TABLE IF NOT EXISTS qr_ended (
+      code_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      made_before INTEGER NOT NULL,
+      ended_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS qr_ended_user ON qr_ended (user_id);
   `);
   try {
     await made;
@@ -690,6 +712,11 @@ const NEW_COLUMNS = {
     // "always" (it asks every time and offers nothing to remember)
     consent_mode: "TEXT NOT NULL DEFAULT 'ask'",
   },
+  qr_codes: {
+    // a new device is signed in without the owner's yes; an older version
+    // does not know it and goes on asking
+    auto: "INTEGER NOT NULL DEFAULT 0",
+  },
 };
 
 async function ensureColumns(db) {
@@ -749,6 +776,8 @@ function securityHeaders(extra) {
     "x-frame-options": "DENY",
     // "no-referrer" makes browsers send `Origin: null` with same-site form posts
     "referrer-policy": "same-origin",
+    // the sign-in page reads QR codes with the camera when asked to
+    "permissions-policy": "camera=(self), microphone=(), geolocation=()",
     "content-security-policy":
       "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https: http:;",
   });
@@ -868,6 +897,7 @@ async function loadSession(env, sid) {
   if (!sess || !sess.user_id) return null;
   const now = Math.floor(Date.now() / 1000);
   if (sess.expires_at && sess.expires_at < now) return null;
+  if (await codeEnded(env, sess.code)) return null;
   const user = await env.AUTH_DB.prepare(
     "SELECT id, email, username, name, picture, role, created_at FROM users WHERE id = ?"
   ).bind(sess.user_id).first();
@@ -924,7 +954,7 @@ async function onceFor(env, once, returnTo) {
 // Signs `userId` in; the Set-Cookie values that say so to the browser. The
 // newest sign-in answers the request in `returnTo`: one made earlier for that
 // request alone ends here, or it would go on answering in its place.
-async function signIn(env, request, url, userId, amr, once, returnTo, via = "") {
+async function signIn(env, request, url, userId, amr, once, returnTo, via = "", code = null) {
   const cookies = [];
   const pendingId = pendingOf(returnTo);
   if (pendingId) {
@@ -935,7 +965,7 @@ async function signIn(env, request, url, userId, amr, once, returnTo, via = "") 
       if (!once) cookies.push(clearCookie(name, url));
     }
   }
-  const sid = await createSession(env, request, userId, amr, once, via);
+  const sid = await createSession(env, request, userId, amr, once, via, code);
   cookies.push(once
     ? makeCookie(await onceCookieName(once), sid, STATE_TTL, url)
     : makeCookie(COOKIE_SID, sid, SESSION_TTL, url));
@@ -952,8 +982,9 @@ async function endOnce(env, session, url, res) {
 }
 
 // `via`: what the account page says of it: "qr" or "code:<name>" for a sign-in
-// by QR code.
-async function createSession(env, request, userId, amr = ["pwd"], once = "", via = "") {
+// by QR code. `code`: the fixed code it was opened with, { id, made } (see
+// codeEnded), so that it can be ended with that code.
+async function createSession(env, request, userId, amr = ["pwd"], once = "", via = "", code = null) {
   const sid = randomToken(24);
   const csrfToken = randomToken(24);
   const now = Math.floor(Date.now() / 1000);
@@ -969,8 +1000,9 @@ async function createSession(env, request, userId, amr = ["pwd"], once = "", via
     expires_at: now + ttl,
   };
   if (once) sess.once = once;
+  if (code) sess.code = code;
   await env.AUTH_KV.put("session:" + sid, JSON.stringify(sess), { expirationTtl: ttl });
-  if (!once) await env.AUTH_KV.put(`sess_idx:${userId}:${sid}`, JSON.stringify(Object.assign({ sid, ua: sess.ua, ip: sess.ip, created_at: now }, via ? { via } : {})), { expirationTtl: ttl });
+  if (!once) await env.AUTH_KV.put(`sess_idx:${userId}:${sid}`, JSON.stringify(Object.assign({ sid, ua: sess.ua, ip: sess.ip, created_at: now }, via ? { via } : {}, code ? { code } : {})), { expirationTtl: ttl });
   return sid;
 }
 
@@ -1303,6 +1335,15 @@ form .wide-btn{margin-top:18px}
 .qr-tile{width:min(240px,100%);margin:14px auto;border-radius:16px;overflow:hidden;background:#fff;border:1px solid var(--hairline)}
 .qr-tile svg{display:block;width:100%;height:auto}
 .qr-panel{margin-top:16px;text-align:center}
+.scan-view{width:min(300px,100%);aspect-ratio:1;margin:14px auto;border-radius:16px;overflow:hidden;background:#141413;border:1px solid var(--hairline)}
+.scan-view video{display:block;width:100%;height:100%;object-fit:cover}
+.check{display:flex;gap:8px;align-items:flex-start;margin:12px 0 0;font-weight:400;font-size:13px;color:var(--fg);cursor:pointer}
+.check input{width:16px;height:16px;margin:2px 0 0;flex:none}
+.warn{color:var(--bad)!important}
+dialog{width:min(440px,calc(100vw - 32px));max-height:calc(100vh - 32px);margin:auto;padding:22px;overflow:auto;border:1px solid var(--hairline);border-radius:16px;background:var(--base);color:var(--fg);box-shadow:0 16px 48px rgba(0,0,0,.24)}
+dialog::backdrop{background:rgba(20,20,19,.4)}
+dialog h2{font-size:17px;margin:0 0 10px}dialog p{margin:0 0 8px;font-size:13.5px;color:var(--sub)}dialog .actions{margin-top:18px}
+.uses{margin-top:6px;font-size:12.5px;color:var(--sub)}.uses summary{cursor:pointer}.uses ul{margin:6px 0 0;padding:0;list-style:none}.uses li{padding:4px 0;overflow-wrap:anywhere}
 .qr-number{margin:18px 0 10px;text-align:center;font:500 56px/1 var(--mono);letter-spacing:.12em;text-indent:.12em;color:var(--strong)}
 .qr-ask{display:flex;align-items:center;justify-content:space-between;gap:12px;background:var(--info-tint);color:var(--fg);border-color:color-mix(in srgb,var(--clay) 40%,transparent)}
 #qr-waiting{position:sticky;top:8px;z-index:5}#qr-waiting .qr-ask{background:color-mix(in srgb,var(--clay) 14%,var(--base));box-shadow:0 4px 16px rgba(0,0,0,.12)}
@@ -1366,6 +1407,7 @@ const ERROR_TEXT = {
   qr_too_many_tries: ["数字输错太多次，这次请求已取消。请在那台设备上重新来一次。", "Too many wrong numbers: this request is off. Start again on that device."],
   qr_code_gone: ["这张授权码无效：可能已停用、换新、过期或用完次数。", "This code is not valid: it was revoked, renewed, ran out or has no uses left."],
   qr_refused_lately: ["刚才的请求被拒绝了，请过 10 分钟再试。", "The last request was refused. Try again in 10 minutes."],
+  qr_no_longer_auto: ["这张授权码的设置刚改过，请再试一次。", "This code was just changed. Try again."],
   qr_too_many_codes: ["授权码最多 10 张，先停用一张。", "Ten codes at most. Revoke one first."],
   invalid_email: ["邮箱地址格式不对。", "That is not a valid email address."],
   last_email: ["至少要保留一个邮箱。", "At least one address must remain."],
@@ -1508,7 +1550,8 @@ ${canOnce ? `
   <div class="stack">
     ${withPasskey ? `<button type="button" id="btn-passkey" class="pri wide-btn">${KEY_SVG}${t("使用通行密钥登录", "Sign in with a passkey")}</button>` : ""}
     ${oauthButtons}
-    ${withQr ? `<button type="button" id="btn-qr" class="wide-btn" aria-expanded="false" aria-controls="qr-panel">${QR_SVG}${t("用手机扫码登录", "Sign in with your phone")}</button>` : ""}
+    ${withQr ? `<button type="button" id="btn-qr" class="wide-btn" aria-expanded="false" aria-controls="qr-panel">${QR_SVG}${t("用手机扫码登录", "Sign in with your phone")}</button>
+    <button type="button" id="btn-scan" class="wide-btn" aria-expanded="false" aria-controls="scan-panel">${SCAN_SVG}${t("扫描已有的授权二维码", "Scan a sign-in code you have")}</button>` : ""}
   </div>
 ${withQr ? `
   <div id="qr-panel" class="qr-panel hidden" aria-live="polite">
@@ -1517,6 +1560,15 @@ ${withQr ? `
     <p class="sub" id="qr-text" style="margin:0 0 10px"></p>
     <button type="button" class="sm" id="qr-again">${t("换一张", "New code")}</button>
     <button type="button" class="ghost sm" id="qr-close">${t("收起", "Close")}</button>
+  </div>
+  <div id="scan-panel" class="qr-panel hidden">
+    <div class="scan-view hidden" id="scan-view"><video id="scan-video" playsinline muted></video></div>
+    <p class="qr-number hidden" id="scan-number"></p>
+    <p class="sub" id="scan-text" style="margin:0 0 10px" aria-live="polite"></p>
+    <button type="button" class="sm hidden" id="scan-again">${t("再扫一次", "Scan again")}</button>
+    <button type="button" class="sm" id="scan-pick">${t("选一张图片", "Pick a picture")}</button>
+    <button type="button" class="ghost sm" id="scan-close">${t("收起", "Close")}</button>
+    <input type="file" id="scan-file" accept="image/*" class="hidden" tabindex="-1">
   </div>
 ` : ""}
 ${withPassword ? `
@@ -1695,11 +1747,107 @@ ${withQr ? `
       qrShow(false, "", state === "refused" ? L("手机上拒绝了这次登录。", "The phone refused this sign-in.") : state === "expired" ? L("二维码已过期。", "This code has expired.") : E(d.error, "登录没有成功，请换一张再试。", "That did not work. Get a new code."));
     });
   }
-  qr("btn-qr").onclick = function() { if (qrOn) qrClose(); else qrOpen(); };
+  qr("btn-qr").onclick = function() { scanClose(); if (qrOn) qrClose(); else qrOpen(); };
   qr("qr-again").onclick = qrOpen;
   qr("qr-close").onclick = qrClose;
   // the code says whether it is for this site only, so a change makes another
   if (onceBox) onceBox.addEventListener("change", function() { if (qrOn) qrOpen(); });
+
+  // Reading a fixed code the visitor has, with this device's camera or from a
+  // picture. Only this site's own codes are taken, and only as text: no
+  // address in a code is ever opened.
+  var scanOn = false, scanTurn = 0, stopCam = null, stopScan = null, scanLoad = null;
+  function scanSay(text) { qr("scan-text").textContent = text; }
+  function camOff() { if (stopCam) stopCam(); stopCam = null; qr("scan-view").classList.add("hidden"); }
+  // once a code was sent, whether it is for this site only is settled
+  function settled(on) { if (onceBox) onceBox.disabled = on; }
+  function scanReset() { scanTurn++; camOff(); if (stopScan) stopScan(); stopScan = null; settled(false); qr("scan-number").classList.add("hidden"); qr("scan-again").classList.add("hidden"); qr("scan-pick").classList.remove("hidden"); }
+  function scanClose() { if (!scanOn) return; scanOn = false; scanReset(); qr("scan-panel").classList.add("hidden"); qr("btn-scan").setAttribute("aria-expanded", "false"); }
+  // the code a text is: "<id>.<secret>", or "" when it is none of this site
+  function ownCode(text) {
+    var u, m;
+    try { u = new URL(text); } catch (e) { return ""; }
+    m = u.origin === location.origin && u.pathname === "/qr/k" && !u.search && /^#([A-Za-z0-9_-]{12}[.][A-Za-z0-9_-]{32})$/.exec(u.hash);
+    return m ? m[1] : "";
+  }
+  function notOurs(list) {
+    return list.some(function(x) { return String(x).indexOf(location.origin + "/qr/") === 0 && String(x).indexOf("/qr/k") < 0; })
+      ? L("这是另一台设备登录页上的二维码，要用已经登录的手机去扫。这里只能扫账户页里做的授权二维码。", "That code is on another device's sign-in page: scan it with a phone that is signed in. This page takes the codes made on the account page.")
+      : L("这不是本站的授权二维码。", "That is not a sign-in code of this site.");
+  }
+  function scanEnd(text) { stopScan = null; settled(false); qr("scan-number").classList.add("hidden"); qr("scan-again").classList.remove("hidden"); qr("scan-pick").classList.remove("hidden"); scanSay(text); }
+  async function scanReady() {
+    if (window.qrCamera) return true;
+    if (!scanLoad) scanLoad = new Promise(function(done) {
+      var s = document.createElement("script"); s.src = "/qr/scan.js";
+      s.onload = done; s.onerror = function() { s.remove(); done(); };
+      document.head.appendChild(s);
+    });
+    await scanLoad; scanLoad = null;
+    return !!window.qrCamera;
+  }
+  async function scanOpen() {
+    qrClose(); errBox.classList.add("hidden");
+    scanOn = true; scanReset();
+    var turn = scanTurn;
+    qr("scan-panel").classList.remove("hidden"); qr("btn-scan").setAttribute("aria-expanded", "true");
+    scanSay(L("正在打开摄像头…", "Opening the camera…"));
+    var ready = await scanReady();
+    if (turn !== scanTurn) return;
+    if (!ready) return scanEnd(L("扫码功能没有加载出来，请再试一次。", "The scanner did not load. Try again."));
+    qr("scan-view").classList.remove("hidden");
+    var strange = 0, hint = L("把授权二维码放进画面里，会自动识别。没有摄像头也可以选一张图片。", "Hold the code in view: it is read by itself. Without a camera, pick a picture of it.");
+    scanSay(hint);
+    stopCam = window.qrCamera(qr("scan-video"), function(list) {
+      if (turn !== scanTurn) return;
+      var code = list.map(ownCode).filter(Boolean)[0];
+      if (code) return scanUse(code);
+      if (++strange > 1) scanSay(notOurs(list));
+    }, function(why) {
+      if (turn !== scanTurn) return;
+      camOff(); qr("scan-again").classList.remove("hidden");
+      scanSay(why === "denied" ? L("没有拿到摄像头权限。可以在浏览器里允许后再扫，或者选一张二维码图片。", "The camera was not allowed. Allow it in the browser and scan again, or pick a picture of the code.")
+        : why === "failed" ? L("摄像头打不开，可能正被别的程序使用。可以选一张二维码图片。", "The camera did not open: another program may be using it. You can pick a picture of the code.")
+          : L("这台设备没有可以用的摄像头，请选一张二维码图片。", "There is no camera to use here. Pick a picture of the code."));
+    });
+  }
+  async function scanUse(code) {
+    scanReset(); settled(true); qr("scan-pick").classList.add("hidden");
+    var turn = scanTurn;
+    errBox.classList.add("hidden");
+    scanSay(L("读到了，正在请求登录…", "Got it, asking to sign in…"));
+    var res;
+    try { res = await post("/login/qr/scan", { code: code, return_to: nextUrl, once: once() }); } catch (e) { res = { ok: false, d: {} }; }
+    if (turn !== scanTurn) return;
+    if (!res.ok) return scanEnd(E(res.d.error === "not_found" ? "" : res.d.error, "没有成功，请再试一次", "That did not work, try again"));
+    var d = res.d;
+    if (d.auto) scanSay(L("正在登录 " + d.account + " 的账户…", "Signing in to the account of " + d.account + "…"));
+    else {
+      qr("scan-number").textContent = d.number; qr("scan-number").classList.remove("hidden");
+      scanSay(L("这是 " + d.account + " 的授权码。在已登录的设备上打开账户页 " + location.host + "/account，点开顶部的登录请求，输入上面的数字。", "This code is for the account of " + d.account + ". On a device that is signed in, open the account page " + location.host + "/account, open the request at the top and type the number above."));
+    }
+    stopScan = qrWait(d.id, d.expires_in, nextUrl, function(state, x) {
+      if (turn !== scanTurn || state === "waiting" || state === "scanned") return;
+      if (state === "done") { qr("scan-number").classList.add("hidden"); return scanSay(L("正在登录…", "Signing you in…")); }
+      scanEnd(state === "refused" ? L("对方没有同意这次登录。", "The owner did not agree.") : state === "expired" ? L("等太久了，这次请求已过期。", "This took too long and the request expired.") : E(x.error, "登录没有成功，请再试一次。", "The sign-in did not work. Try again."));
+    }, d.auto);
+  }
+  qr("btn-scan").onclick = function() { if (scanOn) scanClose(); else scanOpen(); };
+  qr("scan-again").onclick = scanOpen;
+  qr("scan-close").onclick = scanClose;
+  qr("scan-pick").onclick = function() { qr("scan-file").click(); };
+  qr("scan-file").onchange = async function() {
+    var file = this.files[0]; this.value = "";
+    if (!file || !scanOn) return;
+    scanReset(); qr("scan-again").classList.remove("hidden");
+    var turn = scanTurn, list = null;
+    scanSay(L("正在识别…", "Reading it…"));
+    if (await scanReady()) list = await window.qrPicture(file).catch(function() { return null; });
+    if (turn !== scanTurn) return;
+    var code = (list || []).map(ownCode).filter(Boolean)[0];
+    if (code) return scanUse(code);
+    scanSay(!list ? L("这张图片打不开，请换一张。", "This picture does not open. Try another.") : list.length ? notOurs(list) : L("这张图片里没找到二维码，请换一张清楚一点的。", "No code was found in this picture. Try a clearer one."));
+  };
 ` : ""}
 })();
 </script>
@@ -1748,7 +1896,7 @@ function renderConsentPage({ client, user, scope, pendingId, csrfToken = "", red
   return renderShell("授权 Authorize", body);
 }
 
-function renderAccountPage({ user, passkeys, identities, sessions, allProviders, csrfToken = "", twoStep = null, emails = [], skips = [], qrCodes = [], qrRequests = [] }) {
+function renderAccountPage({ user, passkeys, identities, sessions, allProviders, csrfToken = "", twoStep = null, emails = [], skips = [], qrCodes = [], qrUses = [], qrRequests = [] }) {
   const primary = normEmail(user.email);
   const emailRows = emails.map((e) => `
       <div class="row">
@@ -1827,7 +1975,7 @@ ${renderQrWaiting(qrRequests, qrCodes.length > 0)}
 
 ${twoStep ? renderTwoStepCard({ user: twoStep, hasPasskey: passkeys.length > 0 }) : ""}
 
-${renderQrCodesCard(qrCodes)}
+${renderQrCodesCard(qrCodes, sessions, qrUses)}
 
 <div class="card">
   <div class="hd"><h2>${t("已连接的账户", "Connected accounts")}</h2></div>
@@ -1930,6 +2078,11 @@ const BUILTIN_CLIENT = "dashboard-fucloudflare";
 
 function fmtDate(sec) {
   return sec ? new Date(sec * 1000).toISOString().slice(0, 10) : "";
+}
+
+// To the minute, in the reader's own time once the page has run its script.
+function fmtDateTime(sec) {
+  return `<time data-at="${Number(sec) || 0}">${sec ? new Date(sec * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : ""}</time>`;
 }
 
 function adminEmailRows(u, providers) {
@@ -3395,7 +3548,7 @@ function policySummary(c, admins = []) {
 
 // ---- OAuth2 / OIDC Core Logic ----
 
-async function issueAuthCodeAndRedirect(env, pending, userId, amr) {
+async function issueAuthCodeAndRedirect(env, pending, userId, { amr, code: opened }) {
   const code = randomToken(32);
   const now = Math.floor(Date.now() / 1000);
   await env.AUTH_KV.put(
@@ -3411,6 +3564,7 @@ async function issueAuthCodeAndRedirect(env, pending, userId, amr) {
       code_challenge_method: pending.code_challenge_method || null,
       auth_time: now,
       amr: amr || ["pwd"],
+      ...(opened ? { opened } : {}),
     }),
     { expirationTtl: CODE_TTL }
   );
@@ -3563,7 +3717,7 @@ async function handleAuthorize(request, env, url) {
     if (!(await spend())) {
       return jsonResponse({ error: "invalid_request", error_description: "pending_id already used" }, 400);
     }
-    return endOnce(env, session, url, await issueAuthCodeAndRedirect(env, params, session.user.id, session.sess.amr));
+    return endOnce(env, session, url, await issueAuthCodeAndRedirect(env, params, session.user.id, session.sess));
   }
 
   // prompt=none cannot show the screen: the app hears that it needs a yes
@@ -3638,7 +3792,7 @@ async function handleAuthorizeConsent(request, env, url) {
     "INSERT OR REPLACE INTO consents (id, user_id, client_id, scope, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
   ).bind(consentId, session.user.id, pending.client_id, pending.scope, now, now).run();
 
-  const res = await issueAuthCodeAndRedirect(env, pending, session.user.id, session.sess.amr);
+  const res = await issueAuthCodeAndRedirect(env, pending, session.user.id, session.sess);
   if (session.sess.once) return endOnce(env, session, url, res);
   // "remember in this browser": a row the account page can list and revoke,
   // and a cookie (only on this browser, only sent to /authorize) holding it
@@ -3687,8 +3841,9 @@ async function userClaims(env, user, scope) {
 // are given for (`{ jti, ttl }`, an authorization code), noted as spent in
 // the same database write as the refresh token: both or neither, and one
 // trip to the database's primary instead of two. Null when it was spent
-// already: nothing is issued then.
-async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime, amr, spend = null) {
+// already: nothing is issued then. `opened`: the fixed QR code the sign-in was
+// made with, if any; the tokens carry it and end with it (see codeEnded).
+async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime, amr, spend = null, opened = null) {
   const now = Math.floor(Date.now() / 1000);
   const jti = randomToken(16);
 
@@ -3701,6 +3856,7 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
     jti,
     scope,
     role: user.role || "user",
+    ...(opened ? { opened } : {}),
   };
   const accessToken = await signJwt(env, accessPayload);
 
@@ -3737,7 +3893,7 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
   }
   await env.AUTH_KV.put(
     "refresh:" + refreshHash,
-    JSON.stringify({ jti: refreshJti, user_id: user.id, client_id: clientId, scope, expires_at: now + REFRESH_TTL }),
+    JSON.stringify({ jti: refreshJti, user_id: user.id, client_id: clientId, scope, expires_at: now + REFRESH_TTL, ...(opened ? { opened } : {}) }),
     { expirationTtl: REFRESH_TTL }
   );
   if (!spend) await noted.run();
@@ -3814,6 +3970,7 @@ async function handleToken(request, env, url) {
       user = await env.AUTH_DB.prepare("SELECT id, email, username, name, picture, role FROM users WHERE id = ?")
         .bind(codeData.user_id).first();
       if (!user) return jsonResponse({ error: "invalid_grant", error_description: "user not found" }, 400);
+      if (await codeEnded(env, codeData.opened)) return jsonResponse({ error: "invalid_grant", error_description: "session ended" }, 400);
       return null;
     })();
     if (refusal) {
@@ -3824,7 +3981,7 @@ async function handleToken(request, env, url) {
     const tokens = await mintTokenSet(env, issuer, user, effectiveClientId, codeData.scope, codeData.nonce, codeData.auth_time, codeData.amr, {
       jti: "auth_code:" + code,
       ttl: CODE_TTL,
-    });
+    }, codeData.opened);
     return tokens ? jsonResponse(tokens) : used();
   }
 
@@ -3839,6 +3996,7 @@ async function handleToken(request, env, url) {
     if (dbTok && dbTok.revoked === 1) {
       return jsonResponse({ error: "invalid_grant", error_description: "token revoked" }, 400);
     }
+    if (await codeEnded(env, rtData.opened)) return jsonResponse({ error: "invalid_grant", error_description: "session ended" }, 400);
     if (clientId && clientId !== rtData.client_id) {
       return jsonResponse({ error: "invalid_grant", error_description: "client_id mismatch" }, 400);
     }
@@ -3864,7 +4022,7 @@ async function handleToken(request, env, url) {
       return jsonResponse({ error: "invalid_grant", error_description: "access_revoked" }, 400);
     }
 
-    const tokens = await mintTokenSet(env, issuer, user, rtData.client_id, rtData.scope, null, null, ["rt"]);
+    const tokens = await mintTokenSet(env, issuer, user, rtData.client_id, rtData.scope, null, null, ["rt"], null, rtData.opened);
     return jsonResponse(tokens);
   }
 
@@ -3902,7 +4060,7 @@ async function handleUserinfo(request, env) {
   if (!payload || !payload.sub || !payload.jti || typeof payload.scope !== "string") {
     return jsonResponse({ error: "invalid_token" }, 401, { "www-authenticate": 'Bearer error="invalid_token"' });
   }
-  if (await env.AUTH_KV.get("revoked_jti:" + payload.jti)) {
+  if ((await env.AUTH_KV.get("revoked_jti:" + payload.jti)) || (await codeEnded(env, payload.opened))) {
     return jsonResponse({ error: "invalid_token" }, 401);
   }
   const user = await env.AUTH_DB.prepare("SELECT id, email, username, name, picture, role FROM users WHERE id = ?")
@@ -4408,14 +4566,7 @@ async function handleAccountPage(request, env) {
   const identities = await getUserProviders(env, session.user.id);
   const allProviders = await listConfiguredOAuthProviders(env);
 
-  const sessList = await env.AUTH_KV.list({ prefix: `sess_idx:${session.user.id}:` });
-  const sessions = [];
-  if (sessList && Array.isArray(sessList.keys)) {
-    for (const k of sessList.keys) {
-      const s = await env.AUTH_KV.get(k.name, { type: "json" });
-      if (s) sessions.push(Object.assign({}, s, { current: s.sid === session.sid }));
-    }
-  }
+  const sessions = (await sessionsOf(env, session.user.id)).map((s) => Object.assign({}, s, { current: s.sid === session.sid }));
   return htmlResponse(renderAccountPage({
     user: session.user,
     passkeys,
@@ -4426,6 +4577,7 @@ async function handleAccountPage(request, env) {
     twoStep: await fullUser(env, session.user.id),
     emails: await userEmails(env, session.user.id),
     qrCodes: await qrCodesOf(env, session.user.id),
+    qrUses: await qrUsesOf(env, session.user.id),
     qrRequests: await qrWaiting(env, session.user.id),
     skips: (((await env.AUTH_DB.prepare(
       "SELECT s.id, s.client_id, s.scope, s.ua, s.created_at, s.expires_at, s.last_used_at, c.name AS client_name FROM consent_skips s LEFT JOIN oauth_clients c ON c.client_id = s.client_id WHERE s.user_id = ? AND s.expires_at > ? ORDER BY s.created_at DESC"
@@ -4522,6 +4674,10 @@ async function handleLogout(request, env, url) {
 //   picture of a code. Three wrong numbers end the request.
 // - Only the browser that asked can collect the sign-in: it holds a secret
 //   in a cookie, the row its hash. A request is good once, for minutes.
+// - A fixed code whose owner turned `auto` on needs no yes: whoever holds its
+//   picture is signed in, as with a password. That still takes a POST of the
+//   page it opens (or of the sign-in page that scanned it), and the limits,
+//   the human check in front of it and every app's own rules stay.
 // - Every step is one conditional UPDATE. Those run on the database's
 //   primary, so two nodes never both let a step happen, and
 //   `meta.changes` says whether this one did. Waiting only reads, and reads
@@ -4545,11 +4701,24 @@ const QR_FIXED_WAITING = 3; // requests waiting on one fixed code
 const QR_FIXED_HOURLY = 20; // requests made with one fixed code in an hour
 const QR_REFUSED_FOR = 600; // an address refused on a fixed code waits this long
 const QR_CODES = 10; // fixed codes one user may have
+const QR_USES_KEPT = 20; // sign-ins remembered of each fixed code
 const QR_CODE_DAYS = [0, 1, 7, 30, 90, 365]; // 0: until it is revoked
 const QR_CODE_USES = [0, 1, 5, 20]; // 0: any number
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 const changed = (r) => !!(r && r.meta && r.meta.changes);
+
+// What the drawing and the reading of codes share.
+const QR_TABLES = `const QR_BLOCKS = [ // check bytes per block, then [blocks, data bytes] by size
+  [10, [1, 16]], [16, [1, 28]], [26, [1, 44]], [18, [2, 32]], [24, [2, 43]],
+  [16, [4, 27]], [18, [4, 31]], [22, [2, 38], [2, 39]], [22, [3, 36], [2, 37]], [26, [4, 43], [1, 44]],
+];
+const QR_ALIGN = [[], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34], [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50]];
+const QR_MASKS = [
+  (r, c) => (r + c) % 2 === 0, (r) => r % 2 === 0, (_r, c) => c % 3 === 0, (r, c) => (r + c) % 3 === 0,
+  (r, c) => ((r >> 1) + Math.floor(c / 3)) % 2 === 0, (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0,
+  (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0, (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0,
+];`;
 
 // What draws a code, in the page that shows it: no other service ever sees
 // what is in one, and the node is spared the work (choosing among the masks is
@@ -4559,17 +4728,7 @@ const changed = (r) => !!(r && r.meta && r.meta.changes);
 // `qrSvg(text)` is its picture: always dark on white with its quiet border, in
 // dark mode too (cameras do not all read a code turned light on dark).
 export const QR_DRAW_SCRIPT = `
-const QR_BLOCKS = [ // check bytes per block, then [blocks, data bytes] by size
-  [10, [1, 16]], [16, [1, 28]], [26, [1, 44]], [18, [2, 32]], [24, [2, 43]],
-  [16, [4, 27]], [18, [4, 31]], [22, [2, 38], [2, 39]], [22, [3, 36], [2, 37]], [26, [4, 43], [1, 44]],
-];
-const QR_ALIGN = [[], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34], [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50]];
-const QR_MASKS = [
-  (r, c) => (r + c) % 2 === 0, (r) => r % 2 === 0, (_r, c) => c % 3 === 0, (r, c) => (r + c) % 3 === 0,
-  (r, c) => ((r >> 1) + Math.floor(c / 3)) % 2 === 0, (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0,
-  (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0, (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0,
-];
-
+${QR_TABLES}
 function qrMatrix(text, mask = -1) {
   const data = new TextEncoder().encode(text);
   let v = 1, blocks, room;
@@ -4881,7 +5040,9 @@ async function handleQrFinish(request, env, url) {
   const no = qrRefusedFor(await pendingFor(env, pendingOf(row.return_to)));
   if (no) return jsonResponse({ error: no }, 400);
   if (!(await fullUser(env, row.user_id))) return jsonResponse({ error: "qr_gone" }, 409);
-  const code = row.code_id ? await qrRead(env, "SELECT name FROM qr_codes WHERE id = ?", row.code_id) : null;
+  // (`created_at` is when this very picture was made: renewing sets it anew)
+  const code = row.code_id ? await qrRead(env, "SELECT name, created_at FROM qr_codes WHERE id = ? AND secret_hash = ?", row.code_id, row.code_hash) : null;
+  if (row.code_id && !code) return jsonResponse({ error: "qr_gone" }, 409);
   const now = nowSec();
   const mark = randomToken(12);
   // once, and with a fixed code only while that code (this very secret of
@@ -4895,13 +5056,22 @@ async function handleQrFinish(request, env, url) {
     env.AUTH_DB.prepare(`UPDATE qr_codes SET uses = uses + 1, last_used_at = ?, last_ua = ?, last_ip = ?
       WHERE id = (SELECT code_id FROM qr_logins WHERE id = ? AND finish = ?)`)
       .bind(now, row.ua, row.ip, row.id, mark),
+    // what its owner sees of it later; the last ones of each code are kept
+    ...(row.code_id ? [
+      env.AUTH_DB.prepare(`INSERT INTO qr_uses (id, code_id, user_id, auto, once, app_name, ua, ip, country, created_at)
+        SELECT id, code_id, user_id, approver IS NULL, once, app_name, ua, ip, country, ? FROM qr_logins WHERE id = ? AND finish = ?`)
+        .bind(now, row.id, mark),
+      env.AUTH_DB.prepare("DELETE FROM qr_uses WHERE code_id = ? AND id NOT IN (SELECT id FROM qr_uses WHERE code_id = ? ORDER BY created_at DESC, id LIMIT ?)")
+        .bind(row.code_id, row.code_id, QR_USES_KEPT),
+    ] : []),
   ]);
   if (!changed(done)) return jsonResponse({ error: "qr_gone" }, 409);
-  const via = row.kind === "fixed" ? "code:" + String((code && code.name) || "") : "qr";
+  const via = code ? "code:" + String(code.name || "") : "qr";
+  const opened = code ? { id: row.code_id, made: Number(code.created_at) } : null;
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(row.return_to, "/account") },
     200,
-    { "set-cookie": await signIn(env, request, url, row.user_id, [QR_AMR], once, row.return_to, via) }
+    { "set-cookie": await signIn(env, request, url, row.user_id, [QR_AMR], once, row.return_to, via, opened) }
   );
 }
 
@@ -4994,8 +5164,16 @@ async function dropQrApprovals(env, sid) {
 // and the old one is dead at once.
 
 async function qrCodesOf(env, userId) {
-  const res = await env.AUTH_DB.prepare("SELECT id, name, created_at, expires_at, max_uses, uses, last_used_at, last_ua, last_ip FROM qr_codes WHERE user_id = ? ORDER BY created_at, id")
+  // (every column there is: `auto` may not have reached the copy here yet)
+  const res = await env.AUTH_DB.prepare("SELECT * FROM qr_codes WHERE user_id = ? ORDER BY created_at, id")
     .bind(userId).all().catch(() => null); // no table here yet: see ensureSchema
+  return ((res && res.results) || []).map((c) => Object.assign({}, c, { secret_hash: undefined, auto: Number(c.auto) === 1 }));
+}
+
+// The latest sign-ins made with each of the user's codes.
+async function qrUsesOf(env, userId) {
+  const res = await env.AUTH_DB.prepare("SELECT * FROM qr_uses WHERE user_id = ? ORDER BY created_at DESC, id LIMIT ?")
+    .bind(userId, QR_CODES * QR_USES_KEPT).all().catch(() => null);
   return (res && res.results) || [];
 }
 
@@ -5011,41 +5189,139 @@ async function qrWaiting(env, userId) {
   return ((res && res.results) || []).map((r) => ({ id: r.id, from: uaName(r.ua), ip: r.ip, country: r.country, at: r.created_at, code: r.name }));
 }
 
-// POST /account/qr/create {name, days, uses}, /renew {id}, /revoke {id}
+// ---- Ending what a fixed code opened ----
+//
+// A session opened with one, and every token an app got from that session,
+// says so: { id: the code, made: when that picture of it was made }. A row in
+// `qr_ended` ends all of them whose picture was made before `made_before`, at
+// once and wherever they are: also a sign-in that is being collected on
+// another node just now, a "this site only" one that is on no list, and an
+// app's next refresh. The entries of the sessions themselves are deleted
+// besides, so that they stay gone under an older version of this script,
+// which does not know the table.
+//
+// Not ended: what an app keeps of its own once it let somebody in, sessions
+// that one of these let in by agreeing to another device, and those opened
+// before the code was noted in them (`via` has its name alone).
+
+const QR_ALL_PICTURES = 99999999999; // (seconds) later than any was made
+
+const noTable = (e) => {
+  if (/no such table/i.test(String((e && e.message) || e))) return null; // see ensureSchema
+  throw e;
+};
+
+async function codeEnded(env, code) {
+  if (!code || !code.id) return false;
+  const row = await env.AUTH_DB.prepare("SELECT made_before FROM qr_ended WHERE code_id = ?").bind(String(code.id)).first().catch(noTable);
+  return !!row && !(Number(code.made) >= Number(row.made_before));
+}
+
+// The list of a user's sessions (a "this site only" one is on none).
+async function sessionEntries(env, userId) {
+  const prefix = `sess_idx:${userId}:`;
+  const names = [];
+  for (let cursor; ;) {
+    const page = await env.AUTH_KV.list(cursor ? { prefix, cursor } : { prefix });
+    for (const k of (page && page.keys) || []) names.push(k.name);
+    if (!page || page.list_complete !== false || !page.cursor) break;
+    cursor = page.cursor;
+  }
+  return (await Promise.all(names.map((n) => env.AUTH_KV.get(n, { type: "json" })))).filter(Boolean);
+}
+
+// The same without those that ended with their code.
+async function sessionsOf(env, userId) {
+  const all = await sessionEntries(env, userId);
+  const res = all.some((s) => s.code)
+    ? await env.AUTH_DB.prepare("SELECT code_id, made_before FROM qr_ended WHERE user_id = ?").bind(userId).all().catch(noTable) : null;
+  const ended = new Map(((res && res.results) || []).map((r) => [r.code_id, Number(r.made_before)]));
+  return all.filter((s) => !(s.code && ended.has(s.code.id) && !(Number(s.code.made) >= ended.get(s.code.id))));
+}
+
+// Deletes the entries of the sessions opened with this code's pictures made
+// before `before`; how many. They are over already (see above).
+async function dropCodeSessions(env, sessions, userId, codeId, before) {
+  const mine = sessions.filter((s) => s.code && s.code.id === codeId && !(Number(s.code.made) >= before));
+  await Promise.all(mine.map(async (s) => {
+    try {
+      await env.AUTH_KV.delete("session:" + s.sid);
+      await env.AUTH_KV.delete(`sess_idx:${userId}:${s.sid}`);
+      await dropQrApprovals(env, s.sid);
+    } catch (_) {
+      // storage out of reach: the row in qr_ended holds
+    }
+  }));
+  return mine.length;
+}
+
+// POST /account/qr/create {name, days, uses, auto}, /renew {id, sessions},
+// /revoke {id, sessions}, /auto {id, on}. `sessions`: end the ones opened with
+// the picture that stops working, too.
 async function handleQrCodes(request, env, url, action) {
   const gate = await sessionForPost(request, env, url);
   if (gate.error) return gate.error;
   const { session, body } = gate;
   const userId = session.user.id;
   const now = nowSec();
-  const drop = (id) => env.AUTH_DB.prepare("UPDATE qr_logins SET status = 'refused', tries = 3 WHERE code_id = ? AND user_id = ? AND status IN ('scanned', 'approved')").bind(id, userId);
-  const answer = (id, secret, name) => jsonResponse({ ok: true, id, name, address: `${url.origin}/qr/k#${id}.${secret}` });
+  const db = env.AUTH_DB;
+  // (`only`: which of the requests under way; tries full: called off, not refused)
+  const drop = (id, only = "") => db.prepare(`UPDATE qr_logins SET status = 'refused', tries = ? WHERE code_id = ? AND user_id = ? AND status IN ('scanned', 'approved') ${only}`).bind(QR_TRIES, id, userId);
+  const answer = (id, secret, name, auto, more = {}) => jsonResponse(Object.assign({ ok: true, id, name, auto, address: `${url.origin}/qr/k#${id}.${secret}` }, more));
   if (action === "create") {
     const name = String(body.name || "").trim().slice(0, 40);
-    const days = Number(body.days || 0), uses = Number(body.uses || 0);
+    const days = Number(body.days || 0), uses = Number(body.uses || 0), auto = body.auto === true;
     if (!name || !QR_CODE_DAYS.includes(days) || !QR_CODE_USES.includes(uses)) return jsonResponse({ error: "invalid_request" }, 400);
     const id = randomToken(9), secret = randomToken(24);
-    const r = await env.AUTH_DB.prepare(`INSERT INTO qr_codes (id, user_id, name, secret_hash, created_at, expires_at, max_uses)
-      SELECT ?, ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM qr_codes WHERE user_id = ?) < ?`)
+    const r = await db.prepare(`INSERT INTO qr_codes (id, user_id, name, secret_hash, created_at, expires_at, max_uses${auto ? ", auto" : ""})
+      SELECT ?, ?, ?, ?, ?, ?, ?${auto ? ", 1" : ""} WHERE (SELECT COUNT(*) FROM qr_codes WHERE user_id = ?) < ?`)
       .bind(id, userId, name, await qrSecretHash(secret), now, days ? now + days * 86400 : 0, uses, userId, QR_CODES).run();
-    return changed(r) ? answer(id, secret, name) : jsonResponse({ error: "qr_too_many_codes" }, 409);
+    return changed(r) ? answer(id, secret, name, auto) : jsonResponse({ error: "qr_too_many_codes" }, 409);
   }
   const id = String(body.id || "");
   const code = (await qrCodesOf(env, userId)).find((c) => c.id === id);
   if (!code) return jsonResponse({ error: "qr_code_gone" }, 404);
+  if (action === "auto") {
+    if (typeof body.on !== "boolean") return jsonResponse({ error: "invalid_request" }, 400);
+    const [r] = await db.batch([
+      db.prepare("UPDATE qr_codes SET auto = ? WHERE id = ? AND user_id = ?").bind(body.on ? 1 : 0, id, userId),
+      // off: one let in without a yes and not collected yet is not let in
+      ...(body.on ? [] : [drop(id, "AND status = 'approved' AND approver IS NULL")]),
+    ]);
+    return changed(r) ? jsonResponse({ ok: true, auto: body.on }) : jsonResponse({ error: "qr_code_gone" }, 404);
+  }
+  const ending = body.sessions === true;
+  // the rows are kept for as long as a token from before can be used
+  const end = (before) => [
+    db.prepare("DELETE FROM qr_ended WHERE ended_at < ?").bind(now - REFRESH_TTL - 86400),
+    db.prepare(`INSERT INTO qr_ended (code_id, user_id, made_before, ended_at) ${before} WHERE id = ? AND user_id = ?
+      ON CONFLICT (code_id) DO UPDATE SET made_before = excluded.made_before, ended_at = excluded.ended_at`).bind(now, id, userId),
+  ];
   if (action === "revoke") {
-    await env.AUTH_DB.batch([env.AUTH_DB.prepare("DELETE FROM qr_codes WHERE id = ? AND user_id = ?").bind(id, userId), drop(id)]);
-    return jsonResponse({ ok: true });
+    const steps = [
+      ...(ending ? end(`SELECT id, user_id, ${QR_ALL_PICTURES}, ? FROM qr_codes`) : []),
+      db.prepare("DELETE FROM qr_codes WHERE id = ? AND user_id = ?").bind(id, userId),
+      drop(id),
+      db.prepare("DELETE FROM qr_uses WHERE code_id = ? AND user_id = ?").bind(id, userId),
+    ];
+    await db.batch(steps);
+    const ended = ending ? await dropCodeSessions(env, await sessionEntries(env, userId), userId, id, QR_ALL_PICTURES) : 0;
+    return jsonResponse({ ok: true, ended });
   }
   // renewed: another secret, the same limits counted from now
   const secret = randomToken(24);
   const life = Number(code.expires_at) ? Number(code.expires_at) - Number(code.created_at) : 0;
-  const [r] = await env.AUTH_DB.batch([
-    env.AUTH_DB.prepare("UPDATE qr_codes SET secret_hash = ?, created_at = ?, expires_at = ?, uses = 0 WHERE id = ? AND user_id = ?")
+  const [r] = await db.batch([
+    // (never the same moment twice: it tells one picture from the next)
+    db.prepare("UPDATE qr_codes SET secret_hash = ?, created_at = max(created_at + 1, ?), expires_at = ?, uses = 0 WHERE id = ? AND user_id = ?")
       .bind(await qrSecretHash(secret), now, life ? now + life : 0, id, userId),
     drop(id),
+    ...(ending ? end("SELECT id, user_id, created_at, ? FROM qr_codes") : []),
   ]);
-  return changed(r) ? answer(id, secret, code.name) : jsonResponse({ error: "qr_code_gone" }, 404);
+  if (!changed(r)) return jsonResponse({ error: "qr_code_gone" }, 404);
+  const made = ending ? await qrReadPrimary(env, "SELECT made_before FROM qr_ended WHERE code_id = ?", id) : null;
+  const ended = made ? await dropCodeSessions(env, await sessionEntries(env, userId), userId, id, Number(made.made_before)) : 0;
+  return answer(id, secret, code.name, code.auto, { ended });
 }
 
 // Whose account it will be, for whoever holds the code: enough to know one's own.
@@ -5054,18 +5330,52 @@ function maskedName(user) {
   return s.length > 2 ? s[0] + "***" + s[s.length - 1] : (s[0] || "") + "***";
 }
 
-// POST /qr/k/ask {code: "<id>.<secret>"}: the device that opened a fixed code
-// asks to be let in. Its owner is asked; until they agree nothing happens.
-async function handleQrAsk(request, env, url) {
-  const body = await parseRequestParams(request);
-  const m = /^([A-Za-z0-9_-]{12})\.([A-Za-z0-9_-]{32})$/.exec(String(body.code || ""));
-  const hash = m ? await qrSecretHash(m[2]) : "";
+// The code a device holds, "<id>.<secret>": { code, hash }, or null when it is
+// none or none any more. `sure`: a no is asked of the primary once more.
+async function qrHeld(env, said, sure) {
+  const m = /^([A-Za-z0-9_-]{12})\.([A-Za-z0-9_-]{32})$/.exec(String(said || ""));
+  if (!m) return null;
+  const hash = await qrSecretHash(m[2]);
   const holds = (c) => !!c && timingSafeEqual(hash, c.secret_hash) && qrCodeLive(c);
   const find = "SELECT * FROM qr_codes WHERE id = ?";
-  let code = m && (await qrRead(env, find, m[1]));
-  if (code && !holds(code)) code = await qrReadPrimary(env, find, m[1]);
+  let code = await env.AUTH_DB.prepare(find).bind(m[1]).first();
+  if (sure && !holds(code)) code = await qrReadPrimary(env, find, m[1]);
+  return holds(code) ? { code, hash } : null;
+}
+
+// POST /qr/k/look {code}: whose account a code is for and whether its owner is
+// asked, for the page that opens it. Reads only, and only here: when it
+// cannot say, the page says so in general words.
+async function handleQrLook(request, env) {
+  const body = await parseRequestParams(request);
+  const held = await qrHeld(env, body.code, false);
+  if (!held) return jsonResponse({ error: "qr_code_gone" }, 404);
+  return jsonResponse({ account: maskedName(await fullUser(env, held.code.user_id)), auto: Number(held.code.auto) === 1 });
+}
+
+// POST /qr/k/ask {code}: the device that opened a fixed code asks to be let in.
+// POST /login/qr/scan {code, return_to, once}: the same from the sign-in page,
+// which read the code with its camera, for what that page was opened for. (An
+// address of its own: a node on an older version must not take the request and
+// leave out the rest of it.)
+//
+// Its owner is asked, and until they agree nothing happens. A code whose owner
+// chose so (`auto`) lets the device in without: the request is born approved,
+// with no approver, and is collected like any other.
+async function handleQrAsk(request, env, url, fromLogin) {
+  const body = await parseRequestParams(request);
+  const returnTo = fromLogin ? safeReturnTo(body.return_to, "/account") : "/account";
+  if (returnTo.length > 2048) return jsonResponse({ error: "invalid_request" }, 400);
+  const { once, error } = await onceFor(env, fromLogin && body.once, returnTo);
+  if (error) return error;
+  const waiting = await pendingFor(env, pendingOf(returnTo));
+  const no = qrRefusedFor(waiting);
+  if (no) return jsonResponse({ error: no }, 400);
   // one answer for a code that never was, was renewed, ran out or was revoked
-  if (!holds(code)) return jsonResponse({ error: "qr_code_gone" }, 404);
+  const held = await qrHeld(env, body.code, true);
+  if (!held) return jsonResponse({ error: "qr_code_gone" }, 404);
+  const { code, hash } = held;
+  const auto = Number(code.auto) === 1;
   const now = nowSec();
   const key = whereFrom(request).ip_key;
   // (a wrong number typed three times is a slip, not a no; limits count for
@@ -5074,31 +5384,435 @@ async function handleQrAsk(request, env, url) {
     return jsonResponse({ error: "qr_refused_lately" }, 429);
   }
   const secret = qrBrowser(request) || randomToken(24);
+  const life = auto ? QR_STEP_TTL : QR_FIXED_TTL;
   const row = await qrInsert(env, request, {
-    kind: "fixed", status: "scanned", browser_hash: await qrBrowserHash(secret), user_id: code.user_id, number: qrNumber(),
-    code_id: code.id, code_hash: hash, expires_at: now + QR_FIXED_TTL,
+    kind: "fixed", status: auto ? "approved" : "scanned", browser_hash: await qrBrowserHash(secret), user_id: code.user_id, number: auto ? null : qrNumber(),
+    code_id: code.id, code_hash: hash, return_to: returnTo, once: once ? 1 : 0,
+    app_name: waiting ? String(waiting.client.name || "").slice(0, 80) : "", expires_at: now + life,
   }, [
     ["(SELECT COUNT(*) FROM qr_logins WHERE code_id = ? AND code_hash = ? AND status = 'scanned' AND expires_at > ?) < ?", code.id, hash, now, QR_FIXED_WAITING],
     ["(SELECT COUNT(*) FROM qr_logins WHERE code_id = ? AND code_hash = ? AND created_at > ?) < ?", code.id, hash, now - 3600, QR_FIXED_HOURLY],
+    // the primary has the last word on whether the owner is asked
+    ...(auto ? [["EXISTS (SELECT 1 FROM qr_codes WHERE id = ? AND secret_hash = ? AND auto = 1)", code.id, hash]] : []),
   ]);
-  if (!row) return jsonResponse({ error: "qr_busy" }, 429);
+  if (!row) {
+    const still = auto && (await qrReadPrimary(env, "SELECT auto FROM qr_codes WHERE id = ? AND secret_hash = ?", code.id, hash));
+    return auto && !(still && Number(still.auto) === 1) ? jsonResponse({ error: "qr_no_longer_auto" }, 409) : jsonResponse({ error: "qr_busy" }, 429);
+  }
   return jsonResponse(
-    { id: row.id, number: row.number, account: maskedName(await fullUser(env, code.user_id)), expires_in: QR_FIXED_TTL },
+    { id: row.id, auto, ...(auto ? {} : { number: row.number }), account: maskedName(await fullUser(env, code.user_id)), expires_in: life },
     200,
     { "set-cookie": makeCookie(COOKIE_QR, secret, STATE_TTL, url) }
   );
 }
 
+// ---- Reading a code ----
+//
+// What the sign-in page loads (/qr/scan.js) once somebody wants to scan a
+// code there. Most browsers have no reader of their own for pages (Safari,
+// Firefox, Chrome on Windows and Linux), so this one brings its own, for the
+// codes drawn above: all of it runs in the page, and no picture leaves it.
+// `qrDecode` is apart for the tests.
+export const QR_READ_SCRIPT = `
+const GF_EXP = [], GF_LOG = [];
+for (let i = 0, x = 1; i < 255; i++) { GF_EXP[i] = x; GF_LOG[x] = i; x <<= 1; if (x & 256) x ^= 0x11d; }
+const gfMul = (a, b) => (a && b ? GF_EXP[(GF_LOG[a] + GF_LOG[b]) % 255] : 0);
+const gfDiv = (a, b) => (a ? GF_EXP[(GF_LOG[a] + 255 - GF_LOG[b]) % 255] : 0);
+const gfAt = (p, x) => { let y = 0; for (let i = p.length - 1; i >= 0; i--) y = gfMul(y, x) ^ p[i]; return y; };
+
+// One block (data, then its nc check bytes) put right in place; false when it
+// is too damaged. Reed-Solomon: Berlekamp-Massey, then each place tried.
+function rsFix(block, nc) {
+  const low = block.slice().reverse(); // lowest power first
+  const synd = () => Array.from({ length: nc }, (_, i) => gfAt(low, GF_EXP[i]));
+  const S = synd();
+  if (!S.some(Boolean)) return true;
+  let C = [1], B = [1], L = 0, gap = 1, b = 1;
+  for (let k = 0; k < nc; k++) {
+    let d = S[k];
+    for (let i = 1; i <= L; i++) d ^= gfMul(C[i] || 0, S[k - i]);
+    if (!d) { gap++; continue; }
+    const f = gfDiv(d, b), T = C.slice();
+    B.forEach((v, i) => { C[i + gap] = (C[i + gap] || 0) ^ gfMul(f, v); });
+    for (let i = 0; i < C.length; i++) C[i] = C[i] || 0;
+    if (2 * L <= k) { L = k + 1 - L; B = T; b = d; gap = 1; } else gap++;
+  }
+  if (2 * L > nc) return false;
+  const omega = Array.from({ length: nc }, (_, i) => { let v = 0; for (let j = 0; j <= i; j++) v ^= gfMul(C[j] || 0, S[i - j]); return v; });
+  const slope = C.slice(1).map((v, i) => (i % 2 ? 0 : v));
+  let found = 0;
+  for (let p = 0; p < low.length; p++) {
+    const back = GF_EXP[(255 - p) % 255];
+    if (gfAt(C, back)) continue;
+    const under = gfAt(slope, back);
+    if (!under) return false;
+    low[p] ^= gfMul(GF_EXP[p % 255], gfDiv(gfAt(omega, back), under));
+    found++;
+  }
+  if (found !== L || synd().some(Boolean)) return false;
+  low.reverse().forEach((v, i) => { block[i] = v; });
+  return true;
+}
+
+// The matrix that takes the four points src to dst (perspective).
+function warp(src, dst) {
+  const a = [];
+  src.forEach(([x, y], i) => {
+    const [u, v] = dst[i];
+    a.push([x, y, 1, 0, 0, 0, -u * x, -u * y, u], [0, 0, 0, x, y, 1, -v * x, -v * y, v]);
+  });
+  for (let c = 0; c < 8; c++) {
+    let p = c;
+    for (let r = c + 1; r < 8; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r;
+    if (Math.abs(a[p][c]) < 1e-9) return null;
+    [a[c], a[p]] = [a[p], a[c]];
+    for (let r = 0; r < 8; r++) {
+      if (r === c) continue;
+      const f = a[r][c] / a[c][c];
+      for (let k = c; k < 9; k++) a[r][k] -= f * a[c][k];
+    }
+  }
+  const h = a.map((row, i) => row[8] / row[i]);
+  return (x, y) => { const w = h[6] * x + h[7] * y + 1; return [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w]; };
+}
+
+// What a picture (one brightness byte per pixel) shows: { text } of a code,
+// { text: null } for a code that is not one of the kind drawn here (another
+// error correction level, larger than version 10, or no plain bytes), or
+// null when no code was read.
+function qrDecode(gray, w, h) {
+  let other = null;
+  const least = Math.min(w, h);
+  for (const half of [least >> 4, least >> 2]) {
+    const got = qrDecodeWith(gray, w, h, Math.max(8, half));
+    if (got && got.text !== null) return got;
+    other = other || got;
+  }
+  return other;
+}
+
+function qrDecodeWith(gray, w, h, half) {
+  // dark: darker than what is around it
+  const sum = new Float64Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let line = 0;
+    for (let x = 0; x < w; x++) { line += gray[y * w + x]; sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + line; }
+  }
+  const bin = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - half) * (w + 1), y1 = Math.min(h, y + half + 1) * (w + 1), rows = (y1 - y0) / (w + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - half), x1 = Math.min(w, x + half + 1);
+      const mean = (sum[y1 + x1] - sum[y1 + x0] - sum[y0 + x1] + sum[y0 + x0]) / (rows * (x1 - x0));
+      bin[y * w + x] = gray[y * w + x] < mean * 0.9 - 2 ? 1 : 0;
+    }
+  }
+  const dark = (x, y) => { x = Math.floor(x); y = Math.floor(y); return x < 0 || y < 0 || x >= w || y >= h ? -1 : bin[y * w + x]; };
+
+  // the three corner marks: dark, light, dark, light, dark as 1:1:3:1:1
+  const like = (r) => {
+    const m = (r[0] + r[1] + r[2] + r[3] + r[4]) / 7;
+    return m >= 1 && [1, 1, 3, 1, 1].every((k, i) => Math.abs(r[i] - k * m) < (i === 2 ? 1.5 : 0.8) * m);
+  };
+  // along one axis through a dark point: [centre, whole length], or null
+  const through = (x, y, dx, dy, most) => {
+    const side = (s) => {
+      const out = [0, 0, 0];
+      let i = s > 0 ? 0 : 1, k = 0;
+      for (const want of [1, 0, 1]) {
+        while (dark(x + s * i * dx, y + s * i * dy) === want && out[k] <= most) { out[k]++; i++; }
+        k++;
+      }
+      return out;
+    };
+    const f = side(1), b = side(-1);
+    const r = [b[2], b[1], b[0] + f[0], f[1], f[2]];
+    return like(r) ? [(f[0] - b[0]) / 2, r.reduce((p, q) => p + q)] : null;
+  };
+  const marks = [];
+  for (let y = 0; y < h; y += h > 500 ? 2 : 1) {
+    let r = [0, 0, 0, 0, 0], on = 0;
+    for (let x = 0; x <= w; x++) {
+      const d = x < w ? bin[y * w + x] : 1 - on;
+      if (d === on) { r[4]++; continue; }
+      // a run ended at x
+      if (on && like(r)) {
+        const cx = x - r[4] - r[3] - r[2] / 2;
+        const v = through(Math.floor(cx), y, 0, 1, r[2] * 2);
+        const cy = v ? y + v[0] : 0;
+        const u = v && through(Math.floor(cx), Math.floor(cy), 1, 0, r[2] * 2);
+        if (u && u[1] < v[1] * 2 && v[1] < u[1] * 2) {
+          const at = [Math.floor(cx) + u[0], Math.floor(cy) === y ? cy : y + v[0], (u[1] + v[1]) / 14];
+          const near = marks.find((k) => Math.abs(k[0] - at[0]) < k[2] * 2.5 && Math.abs(k[1] - at[1]) < k[2] * 2.5);
+          if (near) { const n = near[3]++; for (let i = 0; i < 3; i++) near[i] = (near[i] * n + at[i]) / (n + 1); } else marks.push([...at, 1]);
+        }
+      }
+      r = [r[1], r[2], r[3], r[4], 1];
+      on = d;
+    }
+  }
+  const best = marks.filter((k) => k[3] > 1).sort((p, q) => q[3] - p[3]).slice(0, 12);
+
+  // three of them in a right angle, the likeliest first
+  const away = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+  const sets = [];
+  for (let i = 0; i < best.length; i++) for (let j = i + 1; j < best.length; j++) for (let k = j + 1; k < best.length; k++) {
+    let [a, b, c] = [best[i], best[j], best[k]];
+    // a is the corner: the longest side is across from it
+    const [ab, ac, bc] = [away(a, b), away(a, c), away(b, c)];
+    if (ab > ac && ab > bc) [a, c] = [c, a]; else if (ac > bc) [a, b] = [b, a];
+    if ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0) [b, c] = [c, b];
+    const p = away(a, b), q = away(a, c), long = away(b, c);
+    const sizes = [a[2], b[2], c[2]];
+    const spread = Math.max(...sizes) / Math.min(...sizes);
+    const bent = Math.abs(p * p + q * q - long * long) / (2 * p * q), uneven = Math.max(p, q) / Math.min(p, q);
+    if (spread > 1.9 || bent > 0.5 || uneven > 1.9 || Math.min(p, q) < a[2] * 10) continue;
+    sets.push([bent + (uneven - 1) + (spread - 1), a, b, c]);
+  }
+  sets.sort((p, q) => p[0] - q[0]);
+  let other = null;
+  for (const [, a, b, c] of sets.slice(0, 6)) {
+    const got = qrReadAt(dark, a, b, c);
+    if (got && got.text !== null) return got;
+    other = other || got;
+  }
+  return other;
+}
+
+// The code whose corner marks are at tl, tr and bl.
+function qrReadAt(dark, tl, tr, bl) {
+  // a module's size: a mark is 3.5 of them from its centre to its edge
+  const edge = (p, dx, dy) => {
+    const len = Math.hypot(dx, dy), sx = dx / len, sy = dy / len;
+    let i = 0;
+    for (const want of [1, 0, 1]) while (dark(p[0] + sx * i, p[1] + sy * i) === want && i < 400) i += 0.5;
+    return i / 3.5;
+  };
+  const span = (p, q) => {
+    const dx = q[0] - p[0], dy = q[1] - p[1];
+    const m = (edge(p, dx, dy) + edge(p, -dx, -dy) + edge(q, dx, dy) + edge(q, -dx, -dy)) / 4;
+    return Math.hypot(dx, dy) / m;
+  };
+  const guess = ((span(tl, tr) + span(tl, bl)) / 2 + 7 - 17) / 4;
+  if (!(guess > 0.3 && guess < 41)) return null;
+  const first = Math.round(guess), sign = guess < first ? -1 : 1;
+  let other = null;
+  for (const v of [first, first + sign, first - sign]) {
+    if (v < 1 || v > 40) continue;
+    const n = 17 + 4 * v, d = n - 7;
+    const flat = (x, y) => [0, 1].map((k) => tl[k] + ((tr[k] - tl[k]) * (x - 3.5) + (bl[k] - tl[k]) * (y - 3.5)) / d);
+    const corners = [[3.5, 3.5], [n - 3.5, 3.5], [3.5, n - 3.5]], seen = [tl, tr, bl];
+    const maps = [];
+    // the small mark near the fourth corner says how the picture is tilted
+    if (v > 1) {
+      const ux = [0, 1].map((k) => (tr[k] - tl[k]) / d), uy = [0, 1].map((k) => (bl[k] - tl[k]) / d);
+      const mid = flat(n - 6.5, n - 6.5), size = Math.hypot(...ux), step = Math.max(1, size / 4);
+      let top = 0, spots = [];
+      for (const reach of [4, 9]) {
+        const r = Math.min(reach, n / 4) * size;
+        for (let oy = -r; oy <= r; oy += step) for (let ox = -r; ox <= r; ox += step) {
+          const x = mid[0] + ox, y = mid[1] + oy;
+          if (dark(x, y) !== 1) continue;
+          let fit = 0;
+          for (let i = -2; i <= 2; i++) for (let j = -2; j <= 2; j++) {
+            const ring = Math.max(Math.abs(i), Math.abs(j));
+            if (dark(x + ux[0] * i + uy[0] * j, y + ux[1] * i + uy[1] * j) === (ring === 1 ? 0 : 1)) fit++;
+          }
+          if (fit > top) { top = fit; spots = []; }
+          if (fit === top) spots.push([x, y]);
+        }
+        if (top >= 24) break;
+      }
+      if (top >= 20) {
+        // the spots of the best one: those next to the nearest to where it should be
+        spots.sort((p, q) => Math.hypot(p[0] - mid[0], p[1] - mid[1]) - Math.hypot(q[0] - mid[0], q[1] - mid[1]));
+        const near = spots.filter((p) => Math.hypot(p[0] - spots[0][0], p[1] - spots[0][1]) < size * 1.5);
+        const at = [0, 1].map((k) => near.reduce((s, p) => s + p[k], 0) / near.length);
+        maps.push(warp([...corners, [n - 6.5, n - 6.5]], [...seen, at]));
+      }
+    }
+    maps.push(flat);
+    for (const map of maps) {
+      if (!map) continue;
+      const got = qrReadGrid(dark, map, v, n);
+      if (got && got.text !== null) return got;
+      other = other || got;
+    }
+  }
+  return other;
+}
+
+function qrReadGrid(dark, map, v, n) {
+  const m = [];
+  for (let r = 0; r < n; r++) {
+    const row = [];
+    for (let c = 0; c < n; c++) {
+      let on = 0;
+      for (const [dx, dy] of [[0, 0], [0.2, 0], [-0.2, 0], [0, 0.2], [0, -0.2]]) {
+        const s = dark(...map(c + 0.5 + dx, r + 0.5 + dy));
+        if (s < 0) return null;
+        on += s;
+      }
+      row.push(on > 2 ? 1 : 0);
+    }
+    m.push(row);
+  }
+  // the dotted lines between the marks must be there
+  let dots = 0;
+  for (let i = 8; i < n - 8; i++) dots += (m[6][i] === (i % 2 ? 0 : 1)) + (m[i][6] === (i % 2 ? 0 : 1));
+  const line = dots / (2 * (n - 16));
+  if (line < 0.8) return null;
+  // error correction level and mask, written twice
+  let one = 0, two = 0;
+  for (let i = 14; i >= 0; i--) {
+    one = (one << 1) | (i < 6 ? m[i][8] : i < 8 ? m[i + 1][8] : m[n - 15 + i][8]);
+    two = (two << 1) | (i < 8 ? m[8][n - 1 - i] : i < 9 ? m[8][7] : m[8][14 - i]);
+  }
+  let info = 0, off = 99;
+  for (let x = 0; x < 32; x++) {
+    let f = x << 10;
+    for (let i = 14; i >= 10; i--) if ((f >> i) & 1) f ^= 0x537 << (i - 10);
+    f = ((x << 10) | f) ^ 0x5412;
+    for (const copy of [one, two]) {
+      let bits = 0;
+      for (let k = copy ^ f; k; k &= k - 1) bits++;
+      if (bits < off) { off = bits; info = x; }
+    }
+  }
+  if (off > 3) return null;
+  if (info >> 3 || v > QR_BLOCKS.length) return line > 0.95 && off < 2 ? { text: null } : null;
+
+  const al = QR_ALIGN[v - 1], mask = QR_MASKS[info & 7];
+  const small = (r, c) => al.some((r0) => al.some((c0) => !((r0 === 6 && (c0 === 6 || c0 === n - 7)) || (c0 === 6 && r0 === n - 7)) && Math.abs(r - r0) < 3 && Math.abs(c - c0) < 3));
+  const fixed = (r, c) => r === 6 || c === 6 || (r < 9 && (c < 9 || c >= n - 8)) || (r >= n - 8 && c < 9)
+    || (v > 6 && ((r < 6 && c >= n - 11) || (c < 6 && r >= n - 11))) || small(r, c);
+  const stream = [];
+  let byte = 0, bits = 0;
+  for (let right = n - 1, up = true; right > 0; right -= 2, up = !up) {
+    if (right === 6) right = 5;
+    for (let i = 0; i < n; i++) for (const c of [right, right - 1]) {
+      const r = up ? n - 1 - i : i;
+      if (fixed(r, c)) continue;
+      byte = (byte << 1) | (m[r][c] ^ (mask(r, c) ? 1 : 0));
+      if (++bits === 8) { stream.push(byte); byte = bits = 0; }
+    }
+  }
+  const [nc, ...groups] = QR_BLOCKS[v - 1];
+  const parts = groups.flatMap(([k, d]) => Array.from({ length: k }, () => ({ d, all: [] })));
+  let at = 0;
+  for (let i = 0; i < Math.max(...parts.map((p) => p.d)); i++) for (const p of parts) if (i < p.d) p.all.push(stream[at++]);
+  for (let i = 0; i < nc; i++) for (const p of parts) p.all.push(stream[at++]);
+  if (!parts.every((p) => rsFix(p.all, nc))) return null;
+  const data = parts.flatMap((p) => p.all.slice(0, p.d));
+  // the data: here always one run of bytes
+  at = 0;
+  const take = (k) => { let x = 0; while (k--) { x = (x << 1) | ((data[at >> 3] >> (7 - (at & 7))) & 1); at++; } return x; };
+  if (take(4) !== 4) return { text: null };
+  const len = take(v < 10 ? 8 : 16);
+  if (len > data.length - 2) return { text: null };
+  return { text: new TextDecoder().decode(Uint8Array.from({ length: len }, () => take(8))) };
+}
+`;
+const QR_SCAN_SCRIPT = `(function() {
+${QR_TABLES}
+${QR_READ_SCRIPT}
+// ---- the camera, and pictures ----
+let qrNative; // the browser's own reader, where it has one
+async function qrRead(canvas) {
+  if (qrNative === undefined) {
+    qrNative = null;
+    try { if (window.BarcodeDetector && (await BarcodeDetector.getSupportedFormats()).includes("qr_code")) qrNative = new BarcodeDetector({ formats: ["qr_code"] }); } catch (e) {}
+  }
+  if (qrNative) {
+    try { const found = (await qrNative.detect(canvas)).map((x) => x.rawValue); if (found.length) return found; } catch (e) { qrNative = null; }
+  }
+  const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+  const gray = new Uint8Array(canvas.width * canvas.height);
+  for (let i = 0; i < gray.length; i++) gray[i] = (data[i * 4] * 77 + data[i * 4 + 1] * 150 + data[i * 4 + 2] * 29) >> 8;
+  const one = qrDecode(gray, canvas.width, canvas.height);
+  return one ? [one.text] : [];
+}
+// Part of a picture (x, y, w, h) on the canvas, no side longer than most.
+function qrPut(canvas, from, x, y, w, h, most) {
+  const k = Math.min(1, most / Math.max(w, h));
+  canvas.width = Math.max(1, Math.round(w * k)); canvas.height = Math.max(1, Math.round(h * k));
+  const c = canvas.getContext("2d", { willReadFrequently: true });
+  c.fillStyle = "#fff"; c.fillRect(0, 0, canvas.width, canvas.height);
+  c.drawImage(from, x, y, w, h, 0, 0, canvas.width, canvas.height);
+}
+
+// Shows the camera in video and calls found(list) with the text of each code
+// seen (null: a code of another kind) until the function it returns is
+// called, which turns the camera off. failed(why): "none" (this browser
+// gives pages no camera), "denied", "missing" or "failed".
+window.qrCamera = function(video, found, failed) {
+  let off = false, stream = null, turn = 0;
+  const canvas = document.createElement("canvas");
+  const stop = () => { off = true; if (stream) stream.getTracks().forEach((k) => k.stop()); stream = null; video.srcObject = null; };
+  const look = async () => {
+    if (off) return;
+    const w = video.videoWidth, h = video.videoHeight, side = Math.min(w, h);
+    if (w && h && !document.hidden) {
+      // the whole picture and its middle in turn: a small code needs the detail
+      if (turn++ % 2) qrPut(canvas, video, (w - side) / 2, (h - side) / 2, side, side, 720); else qrPut(canvas, video, 0, 0, w, h, 720);
+      const list = await qrRead(canvas).catch(() => []);
+      if (off) return;
+      if (list.length) found(list);
+    }
+    if (!off) setTimeout(look, 120);
+  };
+  (async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return failed("none");
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+      if (off) return s.getTracks().forEach((k) => k.stop());
+      stream = s;
+      const track = s.getVideoTracks()[0];
+      // seen as in a mirror, unless it is the camera at a phone's back
+      video.style.transform = track.getSettings && track.getSettings().facingMode === "environment" ? "" : "scaleX(-1)";
+      track.onended = () => { if (!off) { stop(); failed("failed"); } };
+      video.srcObject = s;
+      await video.play();
+      look();
+    } catch (e) {
+      if (off) return;
+      stop();
+      failed(e && e.name === "NotAllowedError" ? "denied" : e && (e.name === "NotFoundError" || e.name === "OverconstrainedError") ? "missing" : "failed");
+    }
+  })();
+  return stop;
+};
+
+// The codes in a picture somebody picked, as in found() above.
+window.qrPicture = async function(file) {
+  const img = new Image();
+  const url = await new Promise((done, no) => { const r = new FileReader(); r.onload = () => done(r.result); r.onerror = no; r.readAsDataURL(file); });
+  await new Promise((done, no) => { img.onload = done; img.onerror = no; img.src = url; });
+  const canvas = document.createElement("canvas"), w = img.naturalWidth, h = img.naturalHeight;
+  let kind = [];
+  for (const most of [800, 1600, 480]) {
+    qrPut(canvas, img, 0, 0, w, h, most);
+    const list = await qrRead(canvas);
+    if (list.some((x) => x !== null)) return list;
+    if (list.length) kind = list;
+  }
+  return kind;
+};
+})();
+`;
+
 // ---- Its pages ----
 
 const QR_SVG = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2v2M20 14v2M14 20h2M20 20h-1"/></svg>';
 
+const SCAN_SVG = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M4 12h16"/></svg>';
+
 // In a page that waits: asks every two seconds how its request stands, for
 // as long as it is looked at, and collects the sign-in once it is approved.
 // `say(state, data)` paints it; `back` is where a request already collected goes.
-// The answer stops the wait.
+// `soon`: it is approved already, so ask at once. The answer stops the wait.
 const QR_WAIT_SCRIPT = `
-  function qrWait(id, seconds, back, say) {
+  function qrWait(id, seconds, back, say, soon) {
     var over = false, ends = Date.now() + seconds * 1000, busyNow = false, timer = 0;
     async function ask(path) {
       var r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: id }) });
@@ -5133,7 +5847,7 @@ const QR_WAIT_SCRIPT = `
       timer = setTimeout(tick, 2000);
     }
     document.addEventListener("visibilitychange", tick);
-    timer = setTimeout(tick, 1500);
+    timer = setTimeout(tick, soon ? 0 : 1500);
     return function() { if (!over) { over = true; clearTimeout(timer); document.removeEventListener("visibilitychange", tick); } };
   }`;
 
@@ -5167,7 +5881,8 @@ function renderQrPage({ row, state, user, codeName, csrfToken, away }) {
   <ul class="scopes">
     ${line("设备", "Device", escapeHtml(uaName(row.ua)))}
     ${line("位置", "Place", `${row.country ? `<span data-cc="${escapeHtml(row.country)}">${escapeHtml(row.country)}</span> · ` : ""}<span class="mono">${escapeHtml(row.ip || "?")}</span>`)}
-    ${fixed ? line("用的授权码", "Your code", escapeHtml(codeName || "?")) : line("登录到", "Signs in to", app)}
+    ${fixed ? line("用的授权码", "Your code", escapeHtml(codeName || "?")) : ""}
+    ${!fixed || row.app_name ? line("登录到", "Signs in to", app) : ""}
     ${line("请求时间", "Asked", `<span data-ago="${Math.max(0, nowSec() - Number(row.created_at))}"></span>`)}
   </ul>
   ${away ? `<div class="alert">${t("那台设备和你现在的位置不在同一个国家或地区，请确认真的是你。", "That device is in another country than you are now. Make sure it is really yours.")}</div>` : ""}
@@ -5231,14 +5946,15 @@ function renderQrAskPage({ user }) {
 <div class="login">
   <h1>${t("用授权码登录", "Sign in with this code")}</h1>
   <div id="k-ask">
-    <p class="sub">${t("按下面的按钮后，码的主人会在已登录的设备上看到这次请求，同意后这台设备就登录他的账户。", "Press the button and the code's owner sees the request on a device that is signed in. Once they agree, this device is signed in to their account.")}</p>
-    ${user ? `<p class="sub">${t("这台设备现在登录的是", "This device is signed in as")} <b style="color:var(--strong);font-weight:500">${escapeHtml(user.email || user.username || user.id)}</b>${t("，同意后会换成码主人的账户。", "; it changes to the owner's account once they agree.")}</p>` : ""}
+    <p class="sub" id="k-asks">${t("按下面的按钮后，码的主人会在已登录的设备上看到这次请求，同意后这台设备就登录码主人的账户。", "Press the button and the code's owner sees the request on a device that is signed in. Once they agree, this device is signed in to their account.")}</p>
+    <p class="sub hidden" id="k-auto"></p>
+    ${user ? `<p class="sub">${t("这台设备现在登录的是", "This device is signed in as")} <b style="color:var(--strong);font-weight:500">${escapeHtml(user.email || user.username || user.id)}</b>${t("，登录后会换成码主人的账户。", "; it changes to the owner's account after this.")}</p>` : ""}
     <div id="k-err" class="alert hidden" role="alert"></div>
-    <button type="button" id="k-go" class="pri wide-btn">${t("请求登录", "Ask to sign in")}</button>
+    <button type="button" id="k-go" class="pri wide-btn"><span id="k-label">${t("请求登录", "Ask to sign in")}</span></button>
   </div>
   <div id="k-wait" class="hidden" aria-live="polite">
     <p class="qr-number" id="k-number"></p>
-    <p class="sub">${t("在已登录的设备上打开账户页", "On a device that is signed in, open the account page")} <span class="mono" id="k-where"></span>${t("，点开顶部的登录请求，输入上面的数字。这个页面不用关。", ", open the request at the top and type the number above. Keep this page open.")}</p>
+    <p class="sub" id="k-how">${t("在已登录的设备上打开账户页", "On a device that is signed in, open the account page")} <span class="mono" id="k-where"></span>${t("，点开顶部的登录请求，输入上面的数字。这个页面不用关。", ", open the request at the top and type the number above. Keep this page open.")}</p>
     <p class="sub" id="k-who"></p>
   </div>
 </div>
@@ -5253,14 +5969,15 @@ document.addEventListener("DOMContentLoaded", function() {
   // "#<id>.<secret>" of the code; "#w.<id>" once asked, so that a reload goes on waiting
   var code = location.hash.slice(1), asked = code.indexOf("w.") === 0;
   function err(text) { $("k-err").textContent = text; $("k-err").classList.remove("hidden"); $("k-ask").classList.remove("hidden"); $("k-wait").classList.add("hidden"); $("k-go").disabled = false; }
-  function wait(id, seconds) {
+  function wait(id, seconds, auto) {
     $("k-ask").classList.add("hidden"); $("k-wait").classList.remove("hidden");
+    $("k-number").classList.toggle("hidden", !!auto); $("k-how").classList.toggle("hidden", !!auto);
     qrWait(id, seconds, "/account", function(state, d) {
       if (state === "scanned") { $("k-number").textContent = d.number; return; }
       if (state === "done") return;
       $("k-go").classList.toggle("hidden", asked);
       err(state === "refused" ? L("对方没有同意这次登录。", "The owner did not agree.") : state === "expired" ? L("等太久了，这次请求已过期。请重新扫一次码。", "This took too long and the request expired. Scan the code again.") : E(d.error, "登录没有成功，请再试一次。", "The sign-in did not work. Try again."));
-    });
+    }, auto);
   }
   $("k-go").onclick = async function() {
     this.disabled = true; $("k-err").classList.add("hidden");
@@ -5268,10 +5985,20 @@ document.addEventListener("DOMContentLoaded", function() {
     try { r = await checked("/qr/k/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: code }) }); d = CHECK(r) ? { error: "human_check_failed" } : await r.json(); } catch (e) {}
     if (!r || !r.ok) return err(E(d.error, "没有成功，请再试一次", "That did not work, try again"));
     history.replaceState(null, "", "/qr/k#w." + d.id);
-    $("k-number").textContent = d.number;
-    $("k-who").textContent = L("同意后登录的是 " + d.account + " 的账户。", "Once agreed, this device is signed in to the account of " + d.account + ".");
-    wait(d.id, d.expires_in);
+    $("k-number").textContent = d.number || "";
+    $("k-who").textContent = d.auto ? L("正在登录 " + d.account + " 的账户…", "Signing in to the account of " + d.account + "…")
+      : L("同意后登录的是 " + d.account + " 的账户。", "Once agreed, this device is signed in to the account of " + d.account + ".");
+    wait(d.id, d.expires_in, d.auto);
   };
+  // whose code it is, and whether its owner is asked: said before anything is pressed
+  if (code && !asked) fetch("/qr/k/look", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: code }) }).then(function(r) { return r.ok ? r.json() : null; }).then(function(d) {
+    if (!d) return;
+    $("k-auto").classList.remove("hidden");
+    if (!d.auto) { $("k-auto").textContent = L("码的主人是 " + d.account + "。", "The code's owner is " + d.account + "."); return; }
+    $("k-asks").classList.add("hidden");
+    $("k-auto").textContent = L("这张码不用主人确认，按下面的按钮就会登录 " + d.account + " 的账户。", "This code needs no yes from its owner: the button signs this device in to the account of " + d.account + ".");
+    $("k-label").textContent = L("登录", "Sign in");
+  }).catch(function() {});
   if (asked) wait(code.slice(2), ${QR_FIXED_TTL});
   else if (!code) { $("k-go").classList.add("hidden"); err(L("这个地址不完整，请重新扫码。", "This address is incomplete. Scan the code again.")); }
   // another code opened in the same tab
@@ -5323,17 +6050,25 @@ document.addEventListener("DOMContentLoaded", function() {
 </script>`;
 }
 
-function renderQrCodesCard(codes) {
+function renderQrCodesCard(codes, sessions = [], uses = []) {
   const rows = codes.map((c) => {
     const live = qrCodeLive(c);
-    const uses = Number(c.uses) || 0, max = Number(c.max_uses) || 0;
+    const used = Number(c.uses) || 0, max = Number(c.max_uses) || 0;
+    const open = sessions.filter((s) => s.code && s.code.id === c.id);
+    // opened before sessions said which code: only its name is known
+    const old = sessions.filter((s) => !s.code && s.via === "code:" + c.name);
+    const data = { id: c.id, name: c.name, open: open.length, old: old.length, me: open.some((s) => s.current) };
+    const log = uses.filter((u) => u.code_id === c.id).slice(0, 10).map((u) => `<li>${fmtDateTime(u.created_at)} · ${escapeHtml(uaName(u.ua))} · ${escapeHtml(u.ip || "?")}${u.country ? ` · <span data-cc="${escapeHtml(u.country)}">${escapeHtml(u.country)}</span>` : ""}${u.app_name ? ` · ${escapeHtml(u.app_name)}` : ""}${Number(u.once) === 1 ? ` · ${t("仅授权本网站", "this site only")}` : ""}${Number(u.auto) === 1 ? ` · ${t("免确认", "no yes asked")}` : ""}</li>`).join("");
     return `
-    <div class="row">
-      <div><b>${escapeHtml(c.name)} ${live ? "" : `<span class="tag">${t("已失效", "No longer valid")}</span>`}</b>
-        <small>${t("创建于", "made")} ${fmtDate(c.created_at)} · ${Number(c.expires_at) ? t("到期", "until") + " " + fmtDate(c.expires_at) : t("长期有效", "no end date")} · ${max ? t(`已用 ${uses}/${max} 次`, `${uses} of ${max} uses`) : t(`用过 ${uses} 次`, `${uses} uses`)}</small>
-        ${c.last_used_at ? `<small>${t("上次登录", "last sign-in")} ${fmtDate(c.last_used_at)} · ${escapeHtml(uaName(c.last_ua))} · ${escapeHtml(c.last_ip || "?")}</small>` : ""}</div>
-      <div style="display:flex;gap:6px"><button type="button" class="sm" data-qr="renew" data-id="${escapeHtml(c.id)}">${t("换新", "Renew")}</button>
-        <button type="button" class="outbad sm" data-qr="revoke" data-id="${escapeHtml(c.id)}">${t("停用", "Revoke")}</button></div>
+    <div class="row" style="align-items:flex-start">
+      <div style="min-width:0"><b>${escapeHtml(c.name)} ${live ? "" : `<span class="tag">${t("已失效", "No longer valid")}</span>`}${c.auto ? ` <span class="tag pri">${t("免确认", "No yes needed")}</span>` : ""}</b>
+        <small>${t("创建于", "made")} ${fmtDate(c.created_at)} · ${Number(c.expires_at) ? t("到期", "until") + " " + fmtDate(c.expires_at) : t("长期有效", "no end date")} · ${max ? t(`已用 ${used}/${max} 次`, `${used} of ${max} uses`) : t(`用过 ${used} 次`, `${used} uses`)}</small>
+        ${c.last_used_at ? `<small>${t("上次登录", "last sign-in")} ${fmtDate(c.last_used_at)} · ${escapeHtml(uaName(c.last_ua))} · ${escapeHtml(c.last_ip || "?")}</small>` : ""}
+        <small>${open.length ? t(`现在有 ${open.length} 个会话是用它登录的`, `${open.length} open session${open.length === 1 ? "" : "s"} signed in with it`) : t("现在没有用它登录的会话", "no open session signed in with it")}</small>
+        ${log ? `<details class="uses"><summary>${t("最近的登录", "Latest sign-ins")}</summary><ul>${log}</ul></details>` : ""}
+        <label class="check"><input type="checkbox" data-qr="auto" data-code="${escapeHtml(JSON.stringify(data))}" autocomplete="off"${c.auto ? " checked" : ""}><span>${t("免确认，扫了直接登录", "Sign in at once, without my yes")}</span></label></div>
+      <div style="display:flex;gap:6px;flex:none"><button type="button" class="sm" data-qr="renew" data-code="${escapeHtml(JSON.stringify(data))}">${t("换新", "Renew")}</button>
+        <button type="button" class="outbad sm" data-qr="revoke" data-code="${escapeHtml(JSON.stringify(data))}">${t("停用", "Revoke")}</button></div>
     </div>`;
   }).join("") || `<p class="empty">${t("还没有授权码。", "No codes yet.")}</p>`;
   const dayText = { 0: ["长期有效", "No end date"], 1: ["1 天", "1 day"], 7: ["7 天", "7 days"], 30: ["30 天", "30 days"], 90: ["90 天", "90 days"], 365: ["1 年", "1 year"] };
@@ -5341,7 +6076,7 @@ function renderQrCodesCard(codes) {
   const select = (id, values, text) => ["zh", "en"].map((l, i) => `<select id="${id}-${l}" data-l="${l}">${values.map((v) => `<option value="${v}">${text(v)[i]}</option>`).join("")}</select>`).join("");
   return `
 <div class="card">
-  <div class="hd"><div><h2>${t("授权二维码", "Sign-in codes")}</h2><small style="color:var(--sub)">${t("一张固定的二维码，可以保存或打印。新设备用相机扫它，就能请求登录你的账户，每次都要你在已登录的设备上输入数字同意。", "A fixed QR code to save or print. A new device scans it to ask to sign in to your account; each time you agree on a device that is signed in, by typing a number.")}</small></div>
+  <div class="hd"><div><h2>${t("授权二维码", "Sign-in codes")}</h2><small style="color:var(--sub)">${t("一张固定的二维码，可以保存或打印。新设备用相机扫它，就能请求登录你的账户。平时每次都要你在已登录的设备上输入数字同意，打开免确认的那张会直接登录。", "A fixed QR code to save or print. A new device scans it to ask to sign in to your account; each time you agree on a device that is signed in, by typing a number. One set to need no yes signs in at once.")}</small></div>
     <button type="button" id="qr-new" class="pri sm">${t("新建授权码", "New code")}</button></div>
   <div class="bd">
     <div id="qrc-msg" class="alert hidden" style="margin-top:12px" role="alert"></div>
@@ -5349,23 +6084,36 @@ function renderQrCodesCard(codes) {
       <label for="qr-name">${t("名称", "Name")}</label><input id="qr-name" maxlength="40" required>
       <label>${t("有效期", "Valid for")}</label>${select("qr-days", QR_CODE_DAYS, (v) => dayText[v])}
       <label>${t("最多登录几次", "Sign-ins at most")}</label>${select("qr-uses", QR_CODE_USES, (v) => (v ? [`${v} 次`, `${v}`] : ["不限", "No limit"]))}
+      <label class="check"><input type="checkbox" id="qr-auto" autocomplete="off"><span>${t("免确认，扫了直接登录", "Sign in at once, without my yes")}</span></label>
+      <p class="sub warn hidden" id="qr-auto-warn" style="margin:6px 0 0">${t(AUTO_WARN[0], AUTO_WARN[1])}</p>
       <div style="display:flex;gap:8px;margin-top:14px"><button type="submit" class="pri">${t("生成", "Make it")}</button><button type="button" id="qr-cancel">${t("取消", "Cancel")}</button></div>
     </form>
     <div id="qr-made" class="hidden" style="padding:12px 0 16px;text-align:center">
       <b id="qr-made-name" style="font-weight:500;color:var(--strong)"></b>
       <div class="qr-tile" id="qr-made-code"></div>
       <p class="sub" style="margin:0 0 12px">${t("现在就保存，关掉后不会再显示，只能换一张新的。", "Save it now: it is not shown again, only renewed.")}</p>
+      <p class="sub warn hidden" id="qr-made-warn" style="margin:0 0 12px">${t(AUTO_WARN[0], AUTO_WARN[1])}</p>
       <div style="display:flex;gap:8px;justify-content:center"><button type="button" class="pri" id="qr-save">${t("保存图片", "Save the picture")}</button><button type="button" id="qr-done">${t("好了", "Done")}</button></div>
     </div>
     ${rows}
   </div>
-</div>`;
+</div>
+<dialog id="qr-dlg"><form method="dialog"><h2 id="qr-dlg-title"></h2><div id="qr-dlg-text"></div>
+  <label class="check hidden" id="qr-dlg-also"><input type="checkbox" id="qr-dlg-tick" autocomplete="off"><span id="qr-dlg-also-text"></span></label>
+  <div id="qr-dlg-note"></div>
+  <div class="actions"><button type="submit" value="">${t("取消", "Cancel")}</button><button type="submit" value="yes" id="qr-dlg-yes"></button></div></form></dialog>`;
 }
+
+// Said wherever a code is, or becomes, one that needs no yes.
+const AUTO_WARN = ["拿到这张图的人，不管是谁，都能直接登录你的账户，和知道密码的效果一样。不要发给别人，也不要贴在别人看得到的地方。", "Anyone who has this picture can sign in to your account right away, just as with your password. Do not send it to anybody or leave it where others can see it."];
 
 // The card's script (it shares csrfToken, E and L with the account page).
 const QR_CODES_SCRIPT = `
   (function() {
     ${QR_DRAW_SCRIPT}
+    ${QR_PLACE_SCRIPT}
+    document.querySelectorAll(".uses [data-cc]").forEach(function(e) { e.textContent = placeName(e.getAttribute("data-cc")); });
+    document.querySelectorAll("time[data-at]").forEach(function(e) { e.textContent = new Date(e.getAttribute("data-at") * 1000).toLocaleString(document.documentElement.getAttribute("data-lang") === "en" ? "en" : "zh-CN", { dateStyle: "medium", timeStyle: "short" }); });
     var $ = function(id) { return document.getElementById(id); };
     function say(text) { $("qrc-msg").textContent = text; $("qrc-msg").classList.toggle("hidden", !text); }
     function val(id) { return $(id + "-" + (document.documentElement.getAttribute("data-lang") === "en" ? "en" : "zh")).value; }
@@ -5379,18 +6127,32 @@ const QR_CODES_SCRIPT = `
     var made = null;
     function show(d) {
       made = d; say("");
+      $("qr-made-warn").classList.toggle("hidden", !d.auto);
       $("qr-form").classList.add("hidden"); $("qr-new").classList.add("hidden");
       $("qr-made-name").textContent = d.name; $("qr-made-code").innerHTML = made.svg = qrSvg(d.address);
       $("qr-made").classList.remove("hidden"); $("qr-made").scrollIntoView({ block: "center" });
       window.qrWatch();
     }
     $("qr-new").onclick = function() { $("qr-form").classList.remove("hidden"); $("qr-name").focus(); };
+    $("qr-auto").onchange = function() { $("qr-auto-warn").classList.toggle("hidden", !this.checked); };
+    // asks in the page: null when called off, else whether the box was ticked
+    function sure(title, texts, yes, also, notes) {
+      var dlg = $("qr-dlg"), fill = function(id, list) { $(id).textContent = ""; list.filter(Boolean).forEach(function(x) { var p = document.createElement("p"); p.textContent = x; $(id).append(p); }); };
+      $("qr-dlg-title").textContent = title; fill("qr-dlg-text", texts);
+      $("qr-dlg-yes").textContent = yes; $("qr-dlg-yes").className = "danger";
+      $("qr-dlg-tick").checked = false; $("qr-dlg-also").classList.toggle("hidden", !also); $("qr-dlg-also-text").textContent = also || "";
+      fill("qr-dlg-note", []);
+      $("qr-dlg-tick").onchange = function() { fill("qr-dlg-note", this.checked ? notes || [] : []); };
+      dlg.returnValue = "";
+      dlg.showModal();
+      return new Promise(function(done) { dlg.onclose = function() { done(dlg.returnValue === "yes" ? { also: $("qr-dlg-tick").checked } : null); }; });
+    }
     $("qr-cancel").onclick = function() { $("qr-form").classList.add("hidden"); };
     $("qr-done").onclick = function() { location.reload(); };
     $("qr-form").onsubmit = async function(e) {
       e.preventDefault();
       var b = this.querySelector("button[type=submit]"); b.disabled = true;
-      var r = await post("/account/qr/create", { name: $("qr-name").value, days: +val("qr-days"), uses: +val("qr-uses") });
+      var r = await post("/account/qr/create", { name: $("qr-name").value, days: +val("qr-days"), uses: +val("qr-uses"), auto: $("qr-auto").checked });
       b.disabled = false;
       if (r.ok) show(r.d); else say(E(r.d.error, "没有成功，请再试一次", "That did not work, try again"));
     };
@@ -5406,14 +6168,25 @@ const QR_CODES_SCRIPT = `
     document.addEventListener("click", async function(e) {
       var b = e.target.closest && e.target.closest("[data-qr]");
       if (!b) return;
-      var act = b.getAttribute("data-qr");
-      if (!confirm(act === "renew"
-        ? L("换一张新的？旧的二维码马上失效。", "Make a new one? The old picture stops working at once.")
-        : L("停用这张授权码？之后不能再用它请求登录。已经登录的设备不受影响，可以在登录会话里撤销。", "Revoke this code? It can no longer be used to ask. Devices already signed in stay so; revoke them under Sessions."))) return;
+      var act = b.getAttribute("data-qr"), c = JSON.parse(b.getAttribute("data-code")), also = null, body = { id: c.id };
+      if (act === "auto") {
+        body.on = b.checked;
+        if (b.checked && !(await sure(L("打开免确认？", "Sign in without your yes?"), [L(${scriptJson(AUTO_WARN[0])}, ${scriptJson(AUTO_WARN[1])}), L("已经保存或打印过的「" + c.name + "」也会变成这样。随时可以关掉或停用。", "This goes for every copy of \u201c" + c.name + "\u201d already saved or printed. You can turn it off or revoke it any time.")], L("打开", "Turn it on")))) { b.checked = false; return; }
+      } else {
+        also = await sure(act === "renew" ? L("给「" + c.name + "」换一张新的？", "A new picture for \u201c" + c.name + "\u201d?") : L("停用「" + c.name + "」？", "Revoke \u201c" + c.name + "\u201d?"),
+          [act === "renew" ? L("旧的二维码马上失效。", "The old picture stops working at once.") : L("这张二维码马上失效，之后不能再用它登录。", "This code stops working at once.")],
+          act === "renew" ? L("换新", "Renew") : L("停用", "Revoke"),
+          L("同时退出用它登录的会话", "Also end the sessions signed in with it") + (c.open ? L("（现在 " + c.open + " 个）", " (" + c.open + " now)") : ""),
+          [c.me ? L("你现在这个会话也是用它登录的，会一起退出，之后要重新登录。", "The session you are using is one of them: you will have to sign in again.") : "",
+            L("用它授权给应用的令牌也会失效。应用里已经登录好的（比如管理面板、邮箱）不受影响，要到应用里退出。", "Tokens apps got through it end too. What an app keeps signed in by itself (the dashboard, the mail) stays: sign out there."),
+            c.old ? L("另外有 " + c.old + " 个更早的会话只记了授权码的名字，分不清是不是这张，这次不会退出，可以在下面的登录会话里撤销。", c.old + " older session(s) noted only the code's name, so whether they are of this one is not known. They stay; revoke them under Sessions below.") : ""]);
+        if (!also) return;
+        body.sessions = also.also;
+      }
       b.disabled = true;
-      var r = await post("/account/qr/" + act, { id: b.getAttribute("data-id") });
+      var r = await post("/account/qr/" + act, body);
       b.disabled = false;
-      if (!r.ok) return say(E(r.d.error, "没有成功，请再试一次", "That did not work, try again"));
+      if (!r.ok) { if (act === "auto") b.checked = !b.checked; return say(E(r.d.error, "没有成功，请再试一次", "That did not work, try again")); }
       if (act === "renew") show(r.d); else location.reload();
     });
   })();
@@ -5450,8 +6223,10 @@ export default {
       "/account/email/remove",
       "/account/email/primary",
       "/login/qr/begin",
+      "/login/qr/scan",
       "/login/qr/poll",
       "/login/qr/finish",
+      "/qr/k/look",
       "/qr/k/ask",
     ]);
     if (method === "POST" && csrfProtectedPostPaths.has(path) && !verifySameOrigin(request, url)) {
@@ -5523,14 +6298,19 @@ export default {
     if (path === "/qr/claim" && method === "POST") return handleQrClaim(request, env, url);
     if (path === "/qr/approve" && method === "POST") return handleQrApprove(request, env, url);
     if (path === "/qr/refuse" && method === "POST") return handleQrRefuse(request, env, url);
-    if (path === "/qr/k/ask" && method === "POST") return handleQrAsk(request, env, url);
+    if (path === "/login/qr/scan" && method === "POST") return handleQrAsk(request, env, url, true);
+    if (path === "/qr/k/ask" && method === "POST") return handleQrAsk(request, env, url, false);
+    if (path === "/qr/k/look" && method === "POST") return handleQrLook(request, env);
+    if (path === "/qr/scan.js" && method === "GET") {
+      return new Response(QR_SCAN_SCRIPT, { headers: securityHeaders({ "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" }) });
+    }
     if (path === "/qr/k" && method === "GET") {
       const session = await getSession(request, env);
       return htmlResponse(renderQrAskPage({ user: session && session.user }));
     }
     const qrMatch = /^\/qr\/([A-Za-z0-9_-]{22})$/.exec(path);
     if (qrMatch && method === "GET") return handleQrPage(request, env, url, qrMatch[1]);
-    const qrCodesMatch = /^\/account\/qr\/(create|renew|revoke)$/.exec(path);
+    const qrCodesMatch = /^\/account\/qr\/(create|renew|revoke|auto)$/.exec(path);
     if (qrCodesMatch && method === "POST") return handleQrCodes(request, env, url, qrCodesMatch[1]);
     if (path === "/account/qr/waiting" && method === "GET") {
       const session = await getSession(request, env);

@@ -138,7 +138,7 @@ addEventListener("fcf:passed", () => reconnect());
 
 ## 登录前的人机验证
 
-面板的密码登录，和内置认证服务的密码登录、注册、扫码登录（`/login/qr/begin`）、授权码登录（`/qr/k/ask`）自带验证，不用写规则：每次都要点一下，票据的 `o` 是 `fucf_sign_in`。
+面板的密码登录，和内置认证服务的密码登录、注册、扫码登录（`/login/qr/begin`）、授权码登录（`/qr/k/ask`，在登录页扫的是 `/login/qr/scan`）自带验证，不用写规则：每次都要点一下，票据的 `o` 是 `fucf_sign_in`。
 通行密钥、单点登录、API 令牌不问。系统设置里的“登录验证”（`sign_in_check`）可以关掉。
 
 ## 和反渗透确认一起出现时
