@@ -251,7 +251,8 @@ console.log("this site only: ok");
     }
     const film = `${out}/camera.y4m`;
     writeFileSync(film, Buffer.concat([Buffer.from(`YUV4MPEG2 W${w} H${h} F10:1 Ip A1:1 C420jpeg\n`), ...[1, 2, 3].flatMap(() => [Buffer.from("FRAME\n"), grey])]));
-    const seeing = await chromium.launch({ args: [`--host-resolver-rules=MAP ${host} 127.0.0.1:${new URL(origin).port || 80}`, "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-video-capture=${film}`,
+    // (the full browser: the small headless one has no camera, nor the last switch)
+    const seeing = await chromium.launch({ channel: "chromium", args: [`--host-resolver-rules=MAP ${host} 127.0.0.1:${new URL(origin).port || 80}`, "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-video-capture=${film}`,
       // (a page over plain http is given no camera)
       `--unsafely-treat-insecure-origin-as-secure=${site}`] });
     const ctx = await seeing.newContext({ viewport: desk, locale: "zh-CN" }), page = await ctx.newPage();
@@ -259,7 +260,10 @@ console.log("this site only: ok");
     await page.goto(ask(), { waitUntil: "networkidle" });
     await page.click("label.once span");
     const [req] = await Promise.all([page.waitForRequest((q) => q.url().startsWith(back), { timeout: 30000 }).catch(() => null), page.click("#btn-scan")]);
-    if (!req || !new URL(req.url()).searchParams.get("code")) bad("the camera gave the app no code; at " + page.url() + ": " + await text(page));
+    if (!req || !new URL(req.url()).searchParams.get("code")) {
+      const can = await page.evaluate(async () => ({ secure: isSecureContext, media: !!navigator.mediaDevices, seen: navigator.mediaDevices ? (await navigator.mediaDevices.enumerateDevices()).map((d) => d.kind) : [], says: document.getElementById("scan-text")?.textContent })).catch(String);
+      bad("the camera gave the app no code: " + JSON.stringify(can));
+    }
     const left = (await ctx.cookies(site)).map((c) => c.name).filter((n) => /^fucf_auth_(sid|once)/.test(n));
     if (left.length) bad("this site only, and yet: " + left.join(", "));
     // the preview, on a page that finds another device's code... none here, so it goes on looking
