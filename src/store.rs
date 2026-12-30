@@ -1444,11 +1444,17 @@ fn gc_tombstones(d: &mut Data, now_ms: u64, durable_ttl_ms: u64, ephemeral_ttl_m
     prune(&mut d.tombstones.workflows, durable_ttl_ms);
     prune(&mut d.tombstones.workflow_instances, durable_ttl_ms);
     prune(&mut d.tombstones.auth_services, durable_ttl_ms);
-    prune(&mut d.tombstones.access_marks, durable_ttl_ms);
     prune(&mut d.tombstones.vuln_configs, durable_ttl_ms);
     prune(&mut d.tombstones.vuln_rule_sets, durable_ttl_ms);
     prune(&mut d.tombstones.purges, ephemeral_ttl_ms);
     prune(&mut d.tombstones.acme_challenges, ephemeral_ttl_ms);
+    // (every sign-out leaves one in the end, and one that came back would end
+    // nothing: it was of a session whose cookies are long over)
+    let (mut gone, mut said): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut d.tombstones.access_marks).into_iter().partition(|(id, _)| id.starts_with("gone:"));
+    prune(&mut gone, ephemeral_ttl_ms);
+    prune(&mut said, durable_ttl_ms);
+    said.append(&mut gone);
+    d.tombstones.access_marks = said;
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -5101,6 +5107,7 @@ fn merge_payload_data(
     changed |= merge_collection(&mut rev, clock, &mut d.workflow_instances, &mut d.tombstones.workflow_instances, payload.workflow_instances, payload.tombstones.workflow_instances, crate::workers::workflows::Instance::key, |i| &i.sync, |i| &mut i.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.auth_services, &mut d.tombstones.auth_services, payload.auth_services, payload.tombstones.auth_services, |a| a.id.clone(), |a| &a.sync, |a| &mut a.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.access_marks, &mut d.tombstones.access_marks, payload.access_marks, payload.tombstones.access_marks, |a| a.id.clone(), |a| &a.sync, |a| &mut a.sync);
+    crate::edge::access::rules::in_order(d);
     changed |= merge_collection(&mut rev, clock, &mut d.vuln_configs, &mut d.tombstones.vuln_configs, payload.vuln_configs, payload.tombstones.vuln_configs, |c| c.id.clone(), |c| &c.sync, |c| &mut c.sync);
     changed |= merge_collection(&mut rev, clock, &mut d.vuln_rule_sets, &mut d.tombstones.vuln_rule_sets, payload.vuln_rule_sets, payload.tombstones.vuln_rule_sets, |v| v.id.clone(), |v| &v.sync, |v| &mut v.sync);
 

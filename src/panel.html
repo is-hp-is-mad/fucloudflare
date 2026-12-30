@@ -474,7 +474,8 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .axf-o{align-self:center}
 .axf-e{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .axf-e:first-child{margin-top:0}
-.axf-m{display:none}
+.axf-m,.axl{display:none}
+.axf-m+.axf-e{margin-top:0}
 .axf-a{position:relative}
 .axf-a::before{content:"";position:absolute;left:0;right:7px;top:50%;border-top:1.5px solid var(--ax-line);transform:translateY(-50%)}
 .axf-a::after{content:"";position:absolute;right:1px;top:50%;border:4px solid transparent;border-left:6px solid var(--ax-line);border-right:0;transform:translateY(-50%)}
@@ -488,10 +489,11 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .axf>li.ax-off{opacity:.5}
 .axf>li.ax-thru>.axf-a,.axf>li.ax-thru>.axf-o{opacity:.5}
 .axr b{font-weight:600;color:var(--text-color-kumo-strong)}
+.axr .axr-g{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:0 10px}
 .axr small{display:block;margin-top:2px;font-size:12.5px;line-height:1.6;color:var(--text-color-kumo-subtle);white-space:normal}
-.axr small i{font-style:normal;color:var(--text-color-kumo-placeholder);margin-right:5px}
-.axr small span+i{margin-left:14px}
-.axr{min-width:220px}
+.axr small i{font-style:normal;color:var(--text-color-kumo-placeholder)}
+.axr{min-width:180px}
+.axr.nw{min-width:0}
 @media (max-width:760px){
 .axf>li{grid-template-columns:30px minmax(0,1fr)}
 .axf>li>.axf-l{grid-column:1/-1}
@@ -505,6 +507,7 @@ input[readonly]{background:var(--color-kumo-recessed);color:var(--text-color-kum
 .axf-a::after{right:0}
 .axf-a span{display:none}
 .axf-o{margin-top:10px;align-self:stretch}
+.axf-m+.axf-e{margin-top:6px}
 .axf-m{display:block;font-size:12px;color:var(--text-color-kumo-subtle)}
 }
 /* the way back to the list, above the title of an object's page */
@@ -712,6 +715,20 @@ textarea.code{min-height:min(62vh,640px);line-height:1.6;tab-size:2;white-space:
   button.lk,a.lk{min-height:34px;padding:6px 8px}
   .npill .x{min-width:28px;min-height:28px;margin:-6px -8px -6px -4px}
   td.act button.lk+button.lk{margin-left:4px}
+}
+/* Access: its tables are lists on a phone (axTable) */
+@media (max-width:760px){
+  .axt .tw{overflow:visible}
+  .axt table,.axt tbody,.axt tr,.axt td{display:block;width:auto;min-width:0}
+  .axt thead{display:none}
+  .axt tbody tr{padding:14px 20px;border-top:1px solid var(--color-kumo-hairline)}
+  .axt tbody tr:first-child{border-top:0}
+  .axt tbody td{padding:3px 0;border:0;max-width:none}
+  .axt tbody td.act{position:static;display:flex;flex-wrap:wrap;gap:4px 14px;padding-top:8px;text-align:left;background:none;box-shadow:none}
+  .axt tbody tr:hover>td.act{background:none}
+  .axt td.act .lk,.axt td.act button.lk+button.lk{margin-left:0}
+  .axt tr.ie-tr{padding:0}
+  .axl{display:inline;margin-right:8px;font-style:normal;font-size:12.5px;color:var(--text-color-kumo-placeholder)}
 }
 /* Phones: the top bar's buttons keep only their icons (each has its name in aria-label and title) */
 @media (max-width:600px){
@@ -6325,7 +6342,7 @@ async function axLoad() {
   return C.ax = { ...rules, people: (people && people.people) || [], people_more: !!(people && people.more), providers: (people && people.providers) || [], bad, clients: list, apps, missed };
 }
 const axPerson = id => (C.ax.people || []).find(p => p.id === id);
-const axLabel = p => p.username && p.email ? `${p.username}（${p.email}）` : p.username || p.email || p.id;
+const axLabel = p => p.username && p.email ? `${p.username} · ${p.email}` : p.username || p.email || p.id;
 const axProvider = id => ((C.ax.providers || []).find(p => p.id === id) || { name: id }).name;
 // the names of things in a rule, as text that is already escaped
 function axApp(ref) {
@@ -6358,7 +6375,7 @@ function axWords(r) {
     how: r.methods && r.methods.length ? axOr(r.methods.map(axMethod)) : "任何方式",
     from: r.from && r.from.length ? (r.from_outside ? axT("这些地方以外：") : "") + axOr(r.from.map(axPlace)) : "任何地方",
     apps: axList(r.apps.map(axApp)),
-    then: r.action === "block" ? "拒绝" : r.action === "allow" ? "直接放行" : axT("再过") + " " + (r.steps_all ? r.steps.map(axStep).join(" 和 ") : axOr(r.steps.map(axStep))) + (r.step_max_age ? axT(`（${axAge(r.step_max_age)}内过的才算）`) : ""),
+    then: r.action === "block" ? "拒绝" : r.action === "allow" ? "直接放行" : axT("再过") + " " + (r.steps_all ? r.steps.map(axStep).join(" + ") : axOr(r.steps.map(axStep))) + (r.step_max_age ? axT(`（${axAge(r.step_max_age)}内过的才算）`) : ""),
   };
 }
 const AX_TONE = { allow: "ok", block: "bad", require: "warn" };
@@ -6421,16 +6438,16 @@ function axOwnNo(t) {
 }
 const axOpen = t => !!(t.application && t.application.decision === "bypass");
 function axVerdict(t, p) {
-  const r = C.ax.rules.find(x => x.id === t.rule), by = r ? `由规则 <b data-noi18n>${esc(r.name)}</b> 决定。` : "没有规则符合，按应用自己的设置。";
-  const who = `${axNo(axLabel(p))} 用${axMethod(AX.method)}登录${axApp(AX.app)}`;
-  const say = (cls, text, more, extra) => `<div class="axv" role="status"><p><span class="st ${cls}">${text}</span>${who}。${more}</p>${extra ? `<p class="hint">${extra}</p>` : ""}</div>`;
+  const r = C.ax.rules.find(x => x.id === t.rule), by = r ? `决定它的规则：<b data-noi18n>${esc(r.name)}</b>` : "没有规则符合，按应用自己的设置。";
+  const who = [axNo(axLabel(p)), axMethod(AX.method), axApp(AX.app)].map(x => `<span>${x}</span>`).join(' <span aria-hidden="true">→</span> ');
+  const say = (cls, text, more, extra) => `<div class="axv" role="status"><p><span class="st ${cls}">${text}</span>${who}</p><p>${more}</p>${extra ? `<p class="hint">${extra}</p>` : ""}</div>`;
   if (axOpen(t)) return say("ok", "放行", "这个 Access 应用不要求登录，规则不管它。");
   const no = axOwnNo(t);
   if (no) return say("bad", "拒绝", no + "，还没轮到登录规则。");
   if (t.effect === "block") return say("bad", "拒绝", by);
   if (t.effect === "unknown") return say("bad", "拒绝", by, { from: "规则要看从哪里登录，而这个位置查不出来。填上国家或 IP 再试。", method: "规则要看怎么登录的，而这个查不出来。" }[t.lacking] || "规则要看的东西查不出来，查不出来就不放行。");
   if (t.effect === "step") {
-    const all = r && r.steps_all, steps = t.missing.map(axStep), what = all ? steps.join(" 和 ") : axOr(steps), stuck = all ? t.lack.length : t.lack.length === t.missing.length;
+    const all = r && r.steps_all, steps = t.missing.map(axStep), what = all ? steps.join(" + ") : axOr(steps), stuck = all ? t.lack.length : t.lack.length === t.missing.length;
     if (!stuck) return say("warn", "还差一步", by, `过了 ${what} 才放行。`);
     return say("bad", "拒绝", by, `要过 ${what}，这个账号还没有设置${all && t.lack.length < t.missing.length ? "其中的 " + axList(t.lack.map(axStep)) : ""}。` +
       (t.may_enroll ? "现在开放着设置时间，下次登录时可以当场设置。" : `只凭这次登录不能补设，免得密码被偷的人自己设一个；可以在<a href="${axHref("people")}">用户与会话</a>里给它开放设置时间。`));
@@ -6483,16 +6500,19 @@ function axFlow(app, t) {
 }
 
 // ---- applications
+// A table that on a phone is a list: a row's cells under each other, the ones that need it (`l`) with their label, the
+// buttons below.
+const axTable = (cols, rows, ...more) => `<div class="axt">${table(cols.map(c => c.l ? { ...c, fmt: r => `<i class="axl">${c.label}</i>${c.fmt(r)}` } : c), rows, ...more)}</div>`;
 async function axAppsPage() {
   const d = C.ax, count = ref => d.rules.filter(r => r.enabled && axAbout(r, ref)).length;
   const own = [[d.panel_client, "fucf 面板"], ["auth", "认证服务自己的页面"]];
   const rows = [...own.map(([ref, name]) => ({ ref, name })), ...d.clients.filter(c => ![d.panel_client, d.access_client].includes("client:" + c.client_id)).map(c => ({ ref: "client:" + c.client_id, name: c.name, custom: 1 }))];
   const client = r => d.clients.find(c => "client:" + c.client_id === r.ref);
-  const oidc = card(`用 fucf 账号登录的应用 <span class="cnt">${rows.length}</span>`, d.auth_service.host ? `<a class="btn sm" href="https://${esc(d.auth_service.host)}/admin" target="_blank" rel="noopener">在认证服务里管理</a>` : "", table([
+  const oidc = card(`用 fucf 账号登录的应用 <span class="cnt">${rows.length}</span>`, d.auth_service.host ? `<a class="btn sm" href="https://${esc(d.auth_service.host)}/admin" target="_blank" rel="noopener">在认证服务里管理</a>` : "", axTable([
     { label: "名称", fmt: r => r.custom ? axNo(r.name) : r.name },
-    { label: "登录方式", fmt: r => { const c = client(r); return c && c.login_methods.length ? axList(c.login_methods.map(axMethod)) : "全部"; } },
-    { label: "谁能进", fmt: r => { const c = client(r); return !c ? "本人和管理员" : c.allow_url ? "由外部接口决定" : c.allow_all ? "所有账号" : `名单里的 ${c.allow_list.length} 项`; } },
-    { label: "登录规则", fmt: r => `${count(r.ref)} 条` },
+    { label: "登录方式", l: 1, fmt: r => { const c = client(r); return c && c.login_methods.length ? axList(c.login_methods.map(axMethod)) : "全部"; } },
+    { label: "谁能进", l: 1, fmt: r => { const c = client(r); return !c ? "本人和管理员" : c.allow_url ? "由外部接口决定" : c.allow_all ? "所有账号" : `名单里的 ${c.allow_list.length} 项`; } },
+    { label: "登录规则", l: 1, fmt: r => `${count(r.ref)} 条` },
   ], rows, r => `<a class="lk" href="${axHref("flow", r.ref)}">看流程</a>`));
   return [await accessAppsCard(count) + oidc];
 }
@@ -6500,19 +6520,19 @@ async function axAppsPage() {
 // ---- the rules
 async function axRulesPage() {
   const d = C.ax, n = d.rules.length;
-  const rules = card(`登录规则 <span class="cnt">${n}</span>`, btn("axRuleEdit", "添加规则", {}, "pri sm"), table([
-    { label: "顺序", fmt: r => r.at + 1 },
-    { label: "规则", cls: "axr", fmt: r => { const w = axWords(r); return `<b data-noi18n>${esc(r.name)}</b><small><i>谁</i><span>${w.who}</span><i>登录方式</i><span>${w.how}</span><i>应用</i><span>${w.apps}</span>${r.from && r.from.length ? `<i>从哪里</i><span>${w.from}</span>` : ""}</small>`; } },
+  const rules = card(`登录规则 <span class="cnt">${n}</span>`, btn("axRuleEdit", "添加规则", {}, "pri sm"), axTable([
+    { label: "顺序", l: 1, fmt: r => r.at + 1 },
+    { label: "规则", cls: "axr", fmt: r => { const w = axWords(r); return `<b data-noi18n>${esc(r.name)}</b><small class="axr-g"><i>谁</i><span>${w.who}</span><i>登录方式</i><span>${w.how}</span><i>应用</i><span>${w.apps}</span>${r.from && r.from.length ? `<i>从哪里</i><span>${w.from}</span>` : ""}</small>`; } },
     { label: "结果", cls: "axr", fmt: r => `<span class="tag ${AX_TONE[r.action]}">${{ require: "再验证", block: "拒绝", allow: "放行" }[r.action]}</span>${r.action === "require" ? `<small>${axWords(r).then}</small>` : ""}` },
     { label: "状态", fmt: r => r.enabled ? '<span class="st ok">启用</span>' : '<span class="st">停用</span>' },
   ], d.rules.map((r, at) => ({ ...r, at })), r => btn("axRuleMove", "上移", { id: r.id, by: -1 }, "lk", r.at ? "" : "disabled") + btn("axRuleMove", "下移", { id: r.id, by: 1 }, "lk", r.at < n - 1 ? "" : "disabled") +
     lk("axRuleToggle", r.enabled ? "停用" : "启用", { id: r.id }) + rowActs("axRuleEdit", "axRuleDel", { id: r.id }),
   "<b>还没有登录规则</b>没有规则时，一切照应用自己的设置。规则可以细到一个账号的一种登录方式，比如某个账号用密码登录面板时，必须再过身份验证器。") +
     '<p class="hint">从上往下，第一条启用并且符合的规则说了算，所以管得细的放上面。保存之后，已经登录的会话在下一次请求时也按新规则来，不用等它们过期。</p>');
-  const groups = card(`名单 <span class="cnt">${d.groups.length}</span>`, btn("axGroupEdit", "添加名单", {}, "sm"), table([
-    { label: "名称", fmt: g => axNo(g.name) },
-    { label: "里面有谁", cls: "axr", fmt: g => axList(g.members.map(axWho)) },
-    { label: "用它的规则", fmt: g => `${d.rules.filter(r => [...r.who, ...(r.except || [])].includes("group:" + g.id)).length} 条` },
+  const groups = card(`名单 <span class="cnt">${d.groups.length}</span>`, btn("axGroupEdit", "添加名单", {}, "sm"), axTable([
+    { label: "名称", cls: "nw", fmt: g => axNo(g.name) },
+    { label: "里面有谁", l: 1, cls: "axr", fmt: g => axList(g.members.map(axWho)) },
+    { label: "用它的规则", l: 1, fmt: g => `${d.rules.filter(r => [...r.who, ...(r.except || [])].includes("group:" + g.id)).length} 条` },
   ], d.groups, g => rowActs("axGroupEdit", "axGroupDel", { id: g.id }), "<b>还没有名单</b>几个账号总是一起出现在规则里时，把它们放进一个名单。"));
   return [rules + groups];
 }
@@ -6527,9 +6547,10 @@ const axPeopleOpts = have => axWith(C.ax.people.map(p => [p.id, axLabel(p)]), ha
 function axCheckHtml(c) {
   const P = { nodes_without_rules: p => `这些节点的版本还不认识登录规则：${axNo(p.nodes.join("、"))}。经过它们的会话不受规则管，先升级它们更稳妥。`,
     people_unknown: () => "账号没有全部读到，不能确定会影响谁。",
+    no_administrators: () => "认证服务里没有管理员账号，说不准会不会把管理面板的人挡在外面。",
     no_admin: p => p.app === "auth" ? "没有一个管理员能再打开认证服务的管理页。" : "没有一个管理员能再用单点登录进面板。" };
   const out = c.affected.filter(a => a.no_way_in);
-  const why = a => axList([...new Set(a.ways.map(w => w.what === "lack" ? `没设置${axList(w.steps.map(axStep))}` : w.what === "block" ? "被规则拒绝" : w.what === "where" ? "要看从哪里登录" : "查不出来"))]);
+  const why = a => axList([...new Set(a.ways.filter(w => w.what !== "ok" && w.what !== "step").map(w => w.what === "lack" ? `没设置${axList(w.steps.map(axStep))}` : w.what === "block" ? "被规则拒绝" : w.what === "where" ? "要看从哪里登录" : "查不出来"))]);
   const rows = out.slice(0, 50).map(a => `<li>${axNo(a.name)}${a.admin ? "（管理员）" : ""} 进不了 ${axApp(a.app)}：${why(a)}</li>`).join("");
   return `${c.problems.map(p => `<p><span class="st bad">注意</span> ${(P[p.code] || (() => esc(p.code)))(p)}</p>`).join("")}
     ${rows ? `<p>按现在的设置，这些账号会进不去：</p><ul>${rows}</ul>${out.length > 50 ? `<p>还有 ${out.length - 50} 项没列出来。</p>` : ""}<p class="hint">缺验证方式的账号，先让它们登录认证服务设置好再保存；也可以保存后在“用户与会话”里开放设置时间。</p>` : ""}
@@ -6557,12 +6578,12 @@ const axClean = r => { const { at, ...v } = r; return v; };
 // ---- accounts and what they have open
 async function axPeoplePage() {
   const d = C.ax, now = Date.now() / 1000;
-  return [card(`账号 <span class="cnt">${d.people.length}</span>`, findBox("axPeople", d.people.length, "搜索账号"), table([
-    { label: "账号", fmt: p => axNo(axLabel(p)) },
-    { label: "身份", fmt: p => p.role === "admin" ? '<span class="tag pri">管理员</span>' : "普通账号" },
-    { label: "能怎么登录", fmt: p => axList(p.methods.map(axMethod)) || '<span class="hint">没有登录方式</span>' },
-    { label: "有哪些验证", fmt: p => axList([p.totp ? "身份验证器" : "", p.passkeys ? `${p.passkeys} 个通行密钥` : ""].filter(Boolean)) || '<span class="hint">没有第二步</span>' },
-    { label: "开放设置", fmt: p => p.enroll_until && p.enroll_until > now ? `<span class="st warn">开放到 ${when(new Date(p.enroll_until * 1000).toISOString())}</span>` : '<span class="hint">—</span>' },
+  return [card(`账号 <span class="cnt">${d.people.length}</span>`, findBox("axPeople", d.people.length, "搜索账号"), axTable([
+    { label: "账号", cls: "axr", fmt: p => `<b data-noi18n>${esc(p.username || p.email || p.id)}</b>${p.username && p.email ? `<small data-noi18n>${esc(p.email)}</small>` : ""}` },
+    { label: "身份", cls: "nw", fmt: p => p.role === "admin" ? '<span class="tag pri">管理员</span>' : "普通账号" },
+    { label: "能怎么登录", l: 1, fmt: p => axList(p.methods.map(axMethod)) || '<span class="hint">没有登录方式</span>' },
+    { label: "有哪些验证", l: 1, fmt: p => (axList([p.totp ? "身份验证器" : "", p.passkeys ? `${p.passkeys} 个通行密钥` : ""].filter(Boolean)) || '<span class="hint">没有第二步</span>') +
+      (p.enroll_until && p.enroll_until > now ? `<br><span class="st warn">开放设置到 ${when(new Date(p.enroll_until * 1000).toISOString())}</span>` : "") },
   ], d.people, p => lk("axSessions", "会话", { id: p.id }) + `<a class="lk" href="${axHref("flow")}" data-ax-try="${esc(p.id)}">试登录</a>` + lk("axEnroll", p.enroll_until ? "改设置时间" : "开放设置", { id: p.id }) + lk("axEnd", "全部下线", { id: p.id }, "bad"),
   "<b>没有账号</b>账号在认证服务里注册。", "axPeople") +
     (d.people_more ? '<p class="hint">账号太多，只列出最早的 2000 个。</p>' : "") +
@@ -6576,30 +6597,28 @@ async function axMethodsPage() {
   const rows = [["密码", "账号自己的密码", p => p.password, "password"], ["通行密钥", "指纹、面容或安全钥匙", p => p.passkeys > 0, "passkey"], ["身份验证器验证码", "只作第二步，不能单独登录", p => p.totp, "totp"],
     ["手机上确认的二维码", "用已经登录的手机扫码确认", null, "qr:phone"], ["固定二维码", "账号自己生成、要确认的码", p => p.qr_codes > p.qr_auto, "qr:code"], ["免确认的固定二维码", "扫了就登录，不用确认", p => p.qr_auto > 0, "qr:auto"],
     ...d.providers.map(x => [axNo(x.name), "第三方账号", p => p.providers.includes(x.id), "oauth:" + x.id])];
-  const methods = card("登录方式", '<a class="btn sm" href="#/authsvc">认证服务设置</a>', table([
+  const methods = card("登录方式", '<a class="btn sm" href="#/authsvc">认证服务设置</a>', axTable([
     { label: "方式", fmt: r => r[0] }, { label: "说明", fmt: r => r[1] },
-    { label: "有它的账号", fmt: r => r[2] ? `${has(r[2])} 个` : '<span class="hint">—</span>' },
-    { label: "提到它的规则", fmt: r => `${used(r[3])} 条` },
+    { label: "有它的账号", l: 1, fmt: r => r[2] ? `${has(r[2])} 个` : '<span class="hint">—</span>' },
+    { label: "提到它的规则", l: 1, fmt: r => `${used(r[3])} 条` },
   ], rows) + '<p class="hint">第三方登录要先在认证服务里填好客户端 ID 和密钥，才会出现在这里。</p>');
   return [methods + await accessProviderCard()];
 }
 
 // ---- what was decided
 const AX_WHAT = { in: ["ok", "放行"], step: ["warn", "要求再验证"], passed: ["ok", "过了验证"], refused: ["bad", "拒绝"] };
-const axWhy = l => ({ block: "规则拒绝", app: "应用自己的设置", none: "账号没有设置这种验证", cut: "规则变了，连接断开", step: "还差一步验证", "unknown:from": "查不出从哪里来", "unknown:method": "查不出怎么登录的", "unknown:who": "查不出是谁", "unknown:rules": "规则没读到" })[l.why] || (l.why ? axNo(l.why) : "");
+const axWhy = l => ({ block: "规则拒绝", app: "应用自己的设置", none: "账号没有设置这种验证", cut: "不再放行，连接断开", step: "还差一步验证", "unknown:from": "查不出从哪里来", "unknown:method": "查不出怎么登录的", "unknown:who": "查不出是谁", "unknown:rules": "规则没读到" })[l.why] || (l.why ? axNo(l.why) : "");
 async function axLogPage() {
   const v = await api("GET", "/access/log?fleet=1&limit=300"), d = C.ax;
   const name = l => { const r = d.rules.find(x => x.id === l.rule); return r ? axNo(r.name) : l.rule ? "已删除的规则" : ""; };
   const miss = (v.nodes || []).filter(n => n.missing).map(n => n.node);
-  return [card(`最近的登录判定 <span class="cnt">${v.log.length}</span>`, findBox("axLog", v.log.length, "搜索账号、应用、规则"), table([
-    { label: "时间", cls: "nw", fmt: l => when(new Date(l.at).toISOString()) },
+  return [card(`最近的登录判定 <span class="cnt">${v.log.length}</span>`, findBox("axLog", v.log.length, "搜索账号、应用、规则"), axTable([
+    { label: "时间", cls: "axr nw", fmt: l => `${when(new Date(l.at).toISOString())}${l.node ? `<small data-noi18n>${esc(l.node)}</small>` : ""}` },
     { label: "结果", fmt: l => { const [c, t] = AX_WHAT[l.what] || ["", l.what]; return `<span class="st ${c}">${t}</span>`; } },
-    { label: "账号", fmt: l => axNo(l.name || l.uid) },
-    { label: "应用", fmt: l => axApp(l.app) },
-    { label: "怎么登录的", fmt: l => axMethod(l.first) + (l.steps && l.steps.length ? "，过了 " + axList(l.steps.map(axStep)) : "") },
-    { label: "原因", fmt: l => [axWhy(l), name(l) && `规则 ${name(l)}`].filter(Boolean).join("，") || '<span class="hint">—</span>' },
-    { label: "从哪里", fmt: l => axNo(l.ip) + (l.country ? " " + countryName(l.country) : "") },
-    { label: "节点", fmt: l => axNo(l.node || "") },
+    { label: "账号", cls: "axr", fmt: l => `${axNo(l.name || l.uid)}<small>${axNo(l.ip)}${l.country ? " " + countryName(l.country) : ""}</small>` },
+    { label: "应用", l: 1, fmt: l => l.app ? axApp(l.app) : '<span class="hint">—</span>' },
+    { label: "怎么登录的", l: 1, fmt: l => axMethod(l.first) + (l.steps && l.steps.length ? "，过了 " + axList(l.steps.map(axStep)) : "") },
+    { label: "原因", l: 1, cls: "axr", fmt: l => [axWhy(l), name(l) && `规则 ${name(l)}`].filter(Boolean).join("，") || '<span class="hint">—</span>' },
   ], v.log, null, "<b>还没有记录</b>有登录规则之后，每次放行、要求再验证和拒绝都会记在这里。", "axLog") +
     (miss.length ? `<p class="hint">这些节点没有回答：${axNo(miss.join("、"))}</p>` : "") +
     '<p class="hint">各节点各记各的，打开这页时汇总，每个节点留最近 2000 条。已登录的普通请求被放行时不记；同一个会话反复被拒绝，5 分钟内只记一次。</p>')];
@@ -6616,7 +6635,7 @@ async function axSettingsPage() {
   const back = card("进不来的时候", "",
     '<p>面板自己的邮箱加密码登录不受登录规则管。规则设错了，用它进来，在“登录规则”里停用那条就行。</p>' +
     '<p>连面板密码也没有时，在任意对等节点上用 API 令牌把规则清空：</p>' +
-    `<pre>curl -X PUT http://127.0.0.1:8787/client/v4/access/rules \\\n  -H "Authorization: Bearer $(cat DATA_DIR/api_token)" \\\n  -H "Content-Type: application/json" \\\n  -d '{"rules": [], "confirm": true}'</pre>` +
+    `<pre class="src">curl -X PUT http://127.0.0.1:8787/client/v4/access/rules \\\n  -H "Authorization: Bearer $(cat DATA_DIR/api_token)" \\\n  -H "Content-Type: application/json" \\\n  -d '{"rules": [], "confirm": true}'</pre>` +
     '<p class="hint">回滚到没有登录规则的旧版本时，旧版本不认识规则，为了不让它放人进来，有规则启用期间认证服务在它那里是关闭的：登录会停，而不是绕过规则。要回滚又要保持能登录，先把规则都停用。</p>');
   return [reach + back + await accessKeysCard()];
 }
@@ -6653,16 +6672,14 @@ async function accessAppsCard(count) {
   const missed = C.ax.missed, rows = C.accessApps = C.ax.apps.map(a => ({ ...RULES.access.load(a), zone_id: a.zone_id, zone_name: a.zone_name }));
   const R = RULES.access, f = k => R.fields.find(x => x.k === k);
   const cols = [
-    { label: "名称", fmt: r => esc(r.name) },
-    { label: "主机名", fmt: r => `<span class="mono">${esc(r.domain)}</span>` },
-    { label: "路径", fmt: colFmt("paths", f("paths")) },
+    { label: "名称", cls: "axr", fmt: r => `<b data-noi18n>${esc(r.name)}</b><small data-noi18n>${esc(r.domain)}${r.paths && r.paths.length ? esc(" " + r.paths.join("、")) : ""}</small>` },
     { label: "动作", fmt: colFmt("decision", f("decision")) },
     { label: "启用", fmt: colFmt("enabled", f("enabled")) },
-    { label: "登录规则", fmt: r => `${count("access:" + r.id)} 条` },
+    { label: "登录规则", l: 1, fmt: r => `${count("access:" + r.id)} 条` },
     { label: "域名", fmt: r => `<a href="#/zone/${esc(r.zone_id)}/security">${esc(r.zone_name)}</a>` },
   ];
   return card(`Access 应用 <span class="cnt">${rows.length}</span>`, zones.length ? btn("accessAppEdit", "添加", {}, "pri sm") : "",
-    table(cols, rows, r => `<a class="lk" href="${axHref("flow", "access:" + r.id)}">看流程</a>` + rowActs("accessAppEdit", "accessAppDel", { id: r.id }), "<b>还没有 Access 应用</b>应用按主机名和路径决定哪些地方要先登录、谁能进；它属于主机名所在的域名，在这里或那个域名的安全页里都能建。") +
+    axTable(cols, rows, r => `<a class="lk" href="${axHref("flow", "access:" + r.id)}">看流程</a>` + rowActs("accessAppEdit", "accessAppDel", { id: r.id }), "<b>还没有 Access 应用</b>应用按主机名和路径决定哪些地方要先登录、谁能进；它属于主机名所在的域名，在这里或那个域名的安全页里都能建。") +
     '<p class="hint">主机名可以连路径写（如 chat.example.com/admin/*）。规则只写允许的邮箱，就只有这些邮箱登录后能进，别的人登录了也是 403。</p>' +
     // a zone whose apps could not be read: the list is not the whole list
     (missed.length ? `<div class="note warn">这些域名的应用没读到，列表不全：${missed.map(esc).join("、")}</div>` : ""));
@@ -6679,7 +6696,7 @@ Object.assign(A, {
     const ages = axWith(AX_AGES.map(([n, t]) => [String(n), t]), [String(r.step_max_age || 0)], n => axAge(Number(n)));
     openForm(i >= 0 ? "编辑登录规则" : "添加登录规则", [
       { k: "name", label: "名称", hint: "给自己看的，如“小明用密码要再过验证器”" },
-      { k: "pos", label: "位置", type: "select", options: after, hint: "从上往下，第一条符合的说了算" },
+      { k: "pos", label: "排在哪里", type: "select", options: after, hint: "从上往下，第一条符合的说了算" },
       { k: "enabled", label: "启用", type: "check" },
       { type: "head", label: "谁" },
       { k: "whom", label: "账号", type: "select", options: [["some", "选出来的账号"], ["everyone", "所有账号"]] },
@@ -7431,10 +7448,8 @@ const I18N_EN = {
   "应用不接受这种登录方式": "The app does not take this way of signing in",
   "这个账号不在应用允许的名单里": "This account is not on the app's list",
   "这个账号不符合 Access 应用自己的包含、排除条件": "This account does not fit the Access application's own include and exclude lists",
-  "由规则": "Decided by the rule",
-  "决定。": ".",
+  "决定它的规则：": "The rule that decides: ",
   "没有规则符合，按应用自己的设置。": "No rule fits; the app's own settings decide.",
-  "{} 用{}登录{}": "{} signs in with {} to {}",
   "这个 Access 应用不要求登录，规则不管它。": "This Access application needs no sign-in; rules do not apply to it.",
   "，还没轮到登录规则。": "; the sign-in rules were not asked.",
   "规则要看从哪里登录，而这个位置查不出来。填上国家或 IP 再试。": "The rule depends on where the sign-in comes from, and that place is not known. Fill in a country or an address and try again.",
@@ -7494,6 +7509,7 @@ const I18N_EN = {
   "已删除的账号 {}": "Deleted account {}",
   "这些节点的版本还不认识登录规则：{}。经过它们的会话不受规则管，先升级它们更稳妥。": "These nodes run a version that does not know sign-in rules yet: {}. Sessions that go through them are under no rule; it is safer to upgrade them first.",
   "账号没有全部读到，不能确定会影响谁。": "Not all accounts could be read, so who is affected is not certain.",
+  "认证服务里没有管理员账号，说不准会不会把管理面板的人挡在外面。": "The auth service has no administrator account, so whether the people who run the panel would be shut out cannot be told.",
   "没有一个管理员能再打开认证服务的管理页。": "No administrator could open the auth service's admin page any more.",
   "没有一个管理员能再用单点登录进面板。": "No administrator could sign in to the panel with single sign-on any more.",
   "没设置{}": "has not set up {}",
@@ -7519,7 +7535,7 @@ const I18N_EN = {
   "{} 个通行密钥": "{} passkeys",
   "没有第二步": "no second step",
   "开放设置": "Setup time",
-  "开放到 {}": "Open until {}",
+  "开放设置到 {}": "Setup open until {}",
   "会话": "Sessions",
   "试登录": "Try a sign-in",
   "改设置时间": "Change setup time",
@@ -7544,7 +7560,7 @@ const I18N_EN = {
   "过了验证": "Check passed",
   "规则拒绝": "Refused by the rule",
   "账号没有设置这种验证": "The account has no such check",
-  "规则变了，连接断开": "The rules changed; connection closed",
+  "不再放行，连接断开": "No longer let in; connection closed",
   "还差一步验证": "One check short",
   "查不出从哪里来": "Where from is not known",
   "查不出怎么登录的": "How they signed in is not known",
@@ -7578,6 +7594,7 @@ const I18N_EN = {
   "面板自己的邮箱加密码登录不受登录规则管。规则设错了，用它进来，在“登录规则”里停用那条就行。": "The panel's own e-mail and password sign-in is under no sign-in rule. If a rule went wrong, sign in with it and turn that rule off under \"Sign-in rules\".",
   "连面板密码也没有时，在任意对等节点上用 API 令牌把规则清空：": "Without a panel password either, clear the rules with the API token on any peer node:",
   "回滚到没有登录规则的旧版本时，旧版本不认识规则，为了不让它放人进来，有规则启用期间认证服务在它那里是关闭的：登录会停，而不是绕过规则。要回滚又要保持能登录，先把规则都停用。": "An older version from before sign-in rules does not know them. So that it lets nobody past them, the auth service is off there while a rule is on: sign-ins stop rather than go round the rules. To roll back and keep sign-ins going, turn the rules off first.",
+  "排在哪里": "Where in the list",
   "放在最前面": "Put it first",
   "放在“{}”后面": "Put it after \"{}\"",
   "编辑登录规则": "Edit sign-in rule",

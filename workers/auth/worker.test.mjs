@@ -1499,8 +1499,8 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   const w = policyWorld({ LINUXDO_CLIENT_ID: "ld-client-123", LINUXDO_CLIENT_SECRET: "ld-secret-456" });
   const boss = await w.reg("boss");
   await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE username = 'boss'").run();
-  const alice = await w.reg("alice");
-  const carol = await w.reg("carol");
+  let alice = await w.reg("alice");
+  let carol = await w.reg("carol");
   const dave = await w.reg("dave");
   const ids = Object.fromEntries(((await w.env.AUTH_DB.prepare("SELECT id, username FROM users").all()).results).map((u) => [u.username, u.id]));
   const adminCsrf = await w.csrfOf(boss, "/admin");
@@ -1516,7 +1516,7 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   assert.equal(carolClaims.email_verified, false, "claims do not call it verified");
 
   // a provider that says the address is verified: it counts
-  await viaLinuxdo(w, alice, { id: 501, username: "alice-ld", email: "Alice.Work@example.com", email_verified: true });
+  alice = await viaLinuxdo(w, alice, { id: 501, username: "alice-ld", email: "Alice.Work@example.com", email_verified: true });
   assert.deepEqual(await emailsOf(w, "alice"), { "alice@example.com": [0, "register"], "alice.work@example.com": [1, "oauth:linuxdo"] });
   assert.equal((await w.authorize(alice)).status, 403, "still not by the sign-up address");
   assert.equal((await policy(["alice.work@example.com", "carol"])).status, 200);
@@ -1543,7 +1543,7 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   assert.deepEqual(await emailsOf(w, "alice"), { "alice.work@example.com": [1, "oauth:linuxdo"] });
 
   // a provider that does not say verified: kept, not verified; a later sign-in with another address replaces it
-  await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.ld@example.com" });
+  carol = await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.ld@example.com" });
   assert.deepEqual(await emailsOf(w, "carol"), { "carol.ld@example.com": [0, "oauth:linuxdo"], "carol@example.com": [0, "register"] });
   await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol@example.com", email_verified: true });
   assert.deepEqual(await emailsOf(w, "carol"), { "carol@example.com": [1, "register oauth:linuxdo"] });
@@ -1560,7 +1560,7 @@ test("Addresses: a list matches a user name or a verified address, never one onl
   assert.equal((await emailsOf(w, "carol"))["carol.untrusted@example.com"][0], 0, "no longer trusted: not verified");
   await viaLinuxdo(w, null, { id: 502, username: "carol-ld", email: "carol@example.com", email_verified: true });
   // unlinking drops what came only from the provider and keeps what sign-up gave too
-  await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.other@example.com" });
+  carol = await viaLinuxdo(w, carol, { id: 502, username: "carol-ld", email: "carol.other@example.com" });
   await w.post(carol, "/account/identity/unlink", { provider: "linuxdo" });
   assert.deepEqual(await emailsOf(w, "carol"), { "carol@example.com": [1, "register"] });
 
@@ -3618,9 +3618,15 @@ test("Signing out here, and every other way a session ends early, is told for th
   assert.deepEqual(told(again), []);
   assert.notEqual(now, alice);
   assert.equal((await claimOf(await w.authorize(now))).sid, c.sid);
+  assert.equal(await w.env.AUTH_KV.get("session:" + alice.split("=")[1]), null, "and the one it took over is no line of its own on the account page: revoking that would shut this one out");
   const out = await w.call("/logout", { method: "POST", headers: { cookie: now, origin: w.base } });
   assert.deepEqual(told(out).map((x) => x.slice(0, 2)), [[c.sid, uid]]);
   assert.ok(told(out)[0][2] >= ends);
+  // the list's line that cannot be deleted does not keep it from being told
+  const third = await w.login("alice"), del = w.env.AUTH_KV.delete.bind(w.env.AUTH_KV);
+  w.env.AUTH_KV.delete = async (k) => { if (k.startsWith("sess_idx:")) throw new Error("no store"); return del(k); };
+  assert.equal(told(await w.call("/logout", { method: "POST", headers: { cookie: third, origin: w.base } })).length, 1);
+  w.env.AUTH_KV.delete = del;
   // one nobody knows says nothing (or anybody could fill the list)
   assert.deepEqual(told(await w.call("/logout", { method: "POST", headers: { cookie: "fucf_auth_sid=made-up-by-somebody-else", origin: w.base } })), []);
   // nor a sign-out refused

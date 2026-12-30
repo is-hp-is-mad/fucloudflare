@@ -243,7 +243,8 @@ async fn what_two_nodes_save_at_once_both_stay() {
         if a_first { rules(&a, true).await; service(&b, vars()).await } else { service(&b, vars()).await; rules(&a, true).await }
         meet(&a, &b).await;
         assert_eq!((state(&a), state(&b)), ((false, true, true), (false, true, true)));
-        assert_eq!(b.auth_service().unwrap().vars.len(), 1);
+        // (the service's record is one: of two saves at the same moment the later one's settings stay)
+        assert_eq!(b.auth_service().unwrap().vars.len(), usize::from(a_first));
 
         // a rule here; somebody signed out, and somebody given time, there
         let more = async |s: &Store| {
@@ -269,7 +270,7 @@ async fn what_two_nodes_save_at_once_both_stay() {
         assert_eq!((state(&a), state(&b)), ((true, true, false), (true, true, false)));
 
         // a rule here, the service switched off there: off, also once the rule goes
-        if a_first { rules(&a, true).await; service(&b, Update { enabled: Some(false), ..Default::default() }).await } else { service(&b, Update { enabled: Some(false), ..Default::default() }).await; rules(&a, true).await }
+        if a_first { rules(&a, true).await; service(&b, Update { enabled: Some(false), ..Default::default() }).await } else { service(&b, Update { enabled: Some(false), ..Default::default() }).await; meet(&a, &b).await; rules(&a, true).await }
         meet(&a, &b).await;
         assert_eq!((state(&a), state(&b)), ((false, false, true), (false, false, true)));
         rules(&b, false).await;
@@ -297,19 +298,23 @@ async fn ended_sessions_are_known_on_every_node_and_the_list_stays_short() {
     a.sign_ins_over(vec![one(1, "u", now + 86_400)]).await.unwrap();
     b.sign_ins_over(vec![one(2, "u", now + 86_400), ("no such \u{1F600} name".into(), "u".into(), now + 9)]).await.unwrap();
     meet().await;
+    assert_eq!(a.version(), b.version(), "the same, in whatever order they heard of them");
     for s in [&a, &b] {
         assert_eq!(s.snapshot().access_gone.len(), 2);
         assert!(s.snapshot().access_rules.is_none(), "not a rule: old and new sessions stay readable to both builds");
     }
     // kept over a restart, and for as long as a cookie could last, not longer
     drop(open("a"));
-    let kept = a.with_data(|d| d.access_marks[0].at);
+    let kept = a.with_data(|d| d.access_marks.iter().find(|m| m.id == "gone:s1").unwrap().at);
     assert_eq!(kept, now + 87_000);
     a.sign_ins_over(vec![one(3, "u", u64::MAX)]).await.unwrap();
+    // an ended one named again with less time left stays as long as it was
+    a.sign_ins_over(vec![one(1, "u", now + 60)]).await.unwrap();
+    assert_eq!(a.with_data(|d| d.access_marks.iter().find(|m| m.id == "gone:s1").unwrap().at), kept);
     assert!(a.with_data(|d| d.access_marks.iter().all(|m| m.at <= super::super::unix_now() + MAX_STEP_AGE + 600)));
 
     // one that says nothing any more goes with the next that is written, on every node
-    a.auth_service_async(move |d, _, _| { d.access_marks[0].at = now - 1; Ok(()) }).await.unwrap();
+    a.auth_service_async(move |d, _, _| { d.access_marks.iter_mut().find(|m| m.id == "gone:s1").unwrap().at = now - 1; Ok(()) }).await.unwrap();
     a.sign_ins_over(vec![one(4, "v", now + 60)]).await.unwrap();
     meet().await;
     for s in [&a, &b] {
@@ -327,5 +332,6 @@ async fn ended_sessions_are_known_on_every_node_and_the_list_stays_short() {
         assert!(r.over("u", now - 5) && !r.over("v", now - 5));
         assert!(s.snapshot().access_rules.is_some());
     }
+    assert_eq!(a.version(), b.version());
     let _ = std::fs::remove_dir_all(&dir);
 }

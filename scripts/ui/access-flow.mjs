@@ -39,8 +39,8 @@ let cert;
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=example.com", "-addext", "subjectAltName=DNS:example.com,DNS:*.example.com", "-keyout", dir + "/key.pem", "-out", dir + "/cert.pem"], { stdio: "ignore" });
   cert = await api("POST", `/zones/${zone}/custom_certificates`, { certificate: readFileSync(dir + "/cert.pem", "utf8"), private_key: readFileSync(dir + "/key.pem", "utf8") });
 }
-await api("PUT", "/auth_service", { enabled: true, host: HOST, vars: { ISSUER: site } });
-const browser = await chromium.launch({ args: [`--host-resolver-rules=MAP *.example.com 127.0.0.1:${port}`], ...(process.env.UI_CHROMIUM ? { executablePath: process.env.UI_CHROMIUM } : {}) });
+const { d1_database_id: db } = await api("PUT", "/auth_service", { enabled: true, host: HOST, vars: { ISSUER: site } });
+const browser = await chromium.launch({ args: [`--host-resolver-rules=MAP *.example.com 127.0.0.1:${port}`] });
 const back = "http://127.0.0.1:8787/client/v4/auth/oauth/callback";
 const ask = `${site}/authorize?` + new URLSearchParams({ response_type: "code", client_id: "dashboard-fucloudflare", redirect_uri: back, scope: "openid email", state: "ui",
   code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256" });
@@ -59,6 +59,7 @@ const shot = (page, name) => page.screenshot({ path: `${out}/access-${name}.png`
   }
   await page.context().close();
 }
+await api("POST", `/d1/database/${db}/query`, { sql: "UPDATE users SET role = 'admin' WHERE username = 'xiaoming'" });
 const people = (await api("GET", "/access/people")).people;
 const ming = people.find(p => p.username === "xiaoming") || bad("the account is not in the list");
 const signIn = async page => {

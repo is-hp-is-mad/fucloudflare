@@ -966,15 +966,16 @@ async function signIn(env, request, url, userId, amr, once, returnTo, via = "", 
       if (!once) cookies.push(clearCookie(name, url));
     }
   }
-  // This browser's session here before, whose cookie goes now: nobody could
-  // sign out of it any more. The same account takes over what was opened with
-  // it, somebody else does not.
+  // This browser's session here before, whose cookie goes now: it goes too,
+  // as nobody could sign out of it any more. The same account takes over what
+  // was opened with it, somebody else does not.
   const before = once ? null : await loadSession(env, parseCookies(request)[COOKIE_SID]);
   const same = !!before && before.sess.user_id === userId;
   const sid = await createSession(env, request, userId, amr, once, via, code, qr, same ? famOf(before.sess) : "");
-  if (before && !same) {
-    signInOver(env, before.sess);
-    await Promise.all([env.AUTH_KV.delete("session:" + before.sid), env.AUTH_KV.delete(`sess_idx:${before.sess.user_id}:${before.sid}`)]);
+  if (before) {
+    if (!same) signInOver(env, before.sess);
+    await env.AUTH_KV.delete("session:" + before.sid);
+    await dropIndex(env, before.sess.user_id, before.sid);
   }
   cookies.push(once
     ? makeCookie(await onceCookieName(once), sid, STATE_TTL, url)
@@ -1032,6 +1033,12 @@ function famOf(sess) {
 function signInOver(env, sess, userId = "") {
   const fam = famOf(sess);
   if (env.ENDED_SIGN_INS && fam && !sess.once) env.ENDED_SIGN_INS.push([fam, String(sess.user_id || userId), Number(sess.expires_at) || nowSec() + SESSION_TTL]);
+}
+
+// A session's line in its account's list goes too. One that stays by a fault
+// of the store says less than an answer that never came would lose.
+async function dropIndex(env, userId, sid) {
+  try { await env.AUTH_KV.delete(`sess_idx:${userId}:${sid}`); } catch (e) { console.error("sessions: a line of the list stays until it expires: " + (e && e.message)); }
 }
 
 // What the account page says of how a session was opened (`via` above).
@@ -5268,7 +5275,7 @@ async function handleLogout(request, env, url) {
     await dropQrApprovals(env, sid);
     if (sess && sess.user_id) {
       signInOver(env, sess);
-      await env.AUTH_KV.delete(`sess_idx:${sess.user_id}:${sid}`);
+      await dropIndex(env, sess.user_id, sid);
     }
   }
   const accept = request.headers.get("accept") || "";
@@ -7082,7 +7089,7 @@ async function route(request, env) {
     signInOver(env, targetSess);
     await env.AUTH_KV.delete("session:" + targetSid);
     await dropQrApprovals(env, targetSid);
-    await env.AUTH_KV.delete(`sess_idx:${session.user.id}:${targetSid}`);
+    await dropIndex(env, session.user.id, targetSid);
     return jsonResponse({ ok: true });
   }
 

@@ -1972,7 +1972,7 @@ echo "https://example.com${path}?verify=${exp}-${mac}"
 
 像 Cloudflare Access 那样，让某个主机名或某些路径先登录才能打开：边缘自己跑 OpenID Connect 授权码流程（带 PKCE、state 和 nonce），
 身份提供方用机群自己的（比如随仓的 `workers/auth/` 认证 Worker，或任何标准的 OIDC 服务），登录后按应用的规则决定谁能进，
-再把登录者的邮箱和一个签名过的令牌交给源站。面板：账户 → Access 设置（管理员）；域名 → 安全 → Access 应用。
+再把登录者的邮箱和一个签名过的令牌交给源站。面板：Access（管理员：登录流程图、应用、登录规则、用户与会话、登录方式、日志、设置）；域名 → 安全 → Access 应用。
 
 ### 配置身份提供方（账户级，只有管理员）
 
@@ -2041,6 +2041,20 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
 - 普通用户管理自己域名的应用，只读用户只能看。令牌权限：应用是 Access: Apps and Policies Read / Write（域名级），
   设置和密钥是 Access: Organizations, Identity Providers, and Groups Read / Write（账户级）。
 
+### 登录规则
+
+内置认证服务的登录规则细到"这个账号、用这种方式、登录这个应用时，必须再过这种验证"：面板 Access → 登录规则，流程图页可以拿一个账号试一次。
+从上到下第一条启用并且符合的规则说了算；规则要看的东西查不出来时不放行。对登录、换令牌、每个带 Access 会话的请求（网页、接口、Worker 的 fetch、WebSocket）、
+单点登录进来的面板会话都算数，所有节点一样，改完之后已经登录的会话在下一次请求时也按新规则来。
+面板自己的邮箱加密码登录和节点的 API 令牌不受规则管，被挡在外面时从这里进来改。
+字段、报错和退回旧版本时会怎样，见 [docs/api.md](docs/api.md) 的 "Sign-in rules"。
+
+### 退出
+
+用内置认证服务登录的站点跟着那次登录走：在认证服务退出（或在账户页把那台设备下线、把二维码连同会话一起停用），用它打开的所有站点在每个节点上都退出，开着的 WebSocket 断开；
+别的浏览器和设备不受影响。面板、邮箱和其他自己保存会话的 OAuth 应用不会跟着退出。"仅授权本网站"的登录在认证服务没有会话，到应用的 `session_duration`、站点自己的退出或管理员的"全部下线"为止。
+旧版本发出的会话说不出属于哪次登录，升级之后每个站点要重新登录一次。
+
 ### 访客看到什么
 
 - 没有有效会话的页面访问（GET / HEAD，`Accept` 含 `text/html` 或 `Sec-Fetch-Mode: navigate`，不是 WebSocket 升级）：302 到登录主机，
@@ -2057,7 +2071,7 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
   身份提供方会说授权码已失效，访客被送回原来要去的页面重新登录一次（身份提供方那边还登录着就是瞬间的事），一分钟内只自动重来一次，
   再失败才显示报错页；用过的授权再被请求只会跳回它对应的页面，不再发会话。
 - `/cdn-cgi/access/get-identity` 返回当前主机上的登录者（`sub`、`email`、`name`、`groups`、`apps`），没登录 401。
-  `/cdn-cgi/access/logout` 清掉本主机的 Cookie，如果身份提供方有 `end_session_endpoint` 还给一个同时退出的链接。
+  `/cdn-cgi/access/logout` 清掉本主机的 Cookie，其他站点不受影响；如果身份提供方有 `end_session_endpoint` 还给一个同时退出的链接，用内置认证服务时给去那里退出的链接。
 
 ### 源站看到什么
 

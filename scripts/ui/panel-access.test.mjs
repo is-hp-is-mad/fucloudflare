@@ -71,8 +71,8 @@ test("every page of the area draws, says what is there, and marks its own tab", 
   for (const [hash, wants] of [
     ["#/access", ["登录流程", "有人登录 fucf 面板", "要再过", "再过 身份验证器验证码"]],
     ["#/access/apps", ["Access 应用", "chat.example.com", "探针", "看流程", "名单里的 1 项"]],
-    ["#/access/rules", ["小明（ming@example.com）", "谁小明（ming@example.com）登录方式密码应用fucf 面板", "所有账号，例外：所有管理员", "这些地方以外：", "家里人", "邮箱是", "停用"]],
-    ["#/access/people", ["小明", "<b>bob</b>", "2 个通行密钥", "免确认的固定二维码", "开放到"]],
+    ["#/access/rules", ["小明 · ming@example.com", "谁小明 · ming@example.com登录方式密码应用fucf 面板", "所有账号，例外：所有管理员", "这些地方以外：", "家里人", "邮箱是", "停用"]],
+    ["#/access/people", ["小明", "<b>bob</b>", "2 个通行密钥", "免确认的固定二维码", "开放设置到"]],
     ["#/access/methods", ["GitHub", "身份验证器验证码", "身份提供方", "回调地址"]],
     ["#/access/log", ["ming@example.com", "账号没有设置这种验证", "规则 小明用密码要再过验证器", "这些节点没有回答：jp", "GitHub，过了 身份验证器验证码"]],
     ["#/access/settings", ["规则管得到哪里", "管得到", "进不来的时候", '"confirm": true', "签名密钥"]],
@@ -109,7 +109,7 @@ test("the flow shows the rules about the app in order, and where a tried sign-in
   P.set(P.$('[data-ax="who"]'), "u1");
   await P.until(() => P.$(".axv"), "the verdict");
   assert.deepEqual(P.calls.at(-1), ["POST", "/access/rules/test", { user_id: "u1", app: PANEL, method: "password", steps: [], ip: "", country: "" }]);
-  assert.match(P.$(".axv").textContent, /拒绝.*小明.*用密码登录fucf 面板。由规则 小明用密码要再过验证器 决定。.*还没有设置.*开放设置时间/s);
+  assert.match(P.$(".axv").textContent, /拒绝.*小明.*密码 → fucf 面板.*决定它的规则：小明用密码要再过验证器.*还没有设置.*开放设置时间/s);
   assert.deepEqual(P.$$(".axf>li").map(l => l.className), ["ax-thru", "ax-thru", "ax-at", "ax-off", "ax-off"]);
   // another app: the address follows, and what is tried stays
   P.set(P.$('[data-ax="app"]'), "access:a1");

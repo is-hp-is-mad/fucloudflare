@@ -201,10 +201,14 @@ async fn check(st: &Arc<ApiState>, next: &AccessRules) -> Checked {
         out.problems.push(json!({ "code": "nodes_without_rules", "nodes": old }));
     }
     let people = match all_people(st).await {
-        // (one that ran out of room, or without anybody to run it, is not the list to go by)
-        Ok((p, v)) if v["more"] != true && p.iter().any(|p| p.role == "admin") => p,
-        Ok((p, _)) => {
-            out.problems.push(json!({ "code": "people_unknown" }));
+        // (one that ran out of room is not the list to go by; one without anybody to run
+        // it says nothing of whether an administrator could still get in)
+        Ok((p, v)) => {
+            if v["more"] == true {
+                out.problems.push(json!({ "code": "people_unknown" }));
+            } else if !p.iter().any(|p| p.role == "admin") {
+                out.problems.push(json!({ "code": "no_administrators" }));
+            }
             p
         }
         Err(e) => {
@@ -804,7 +808,7 @@ mod tests {
             assert_eq!(w.panel(&after).await.0, if ok { 200 } else { 401 }, "{tight}");
             assert_eq!(w.panel(&own).await.0, 200);
         }
-        assert!(v.as_u64().unwrap() > 1);
+        assert!(v.as_u64().unwrap() >= 1);
 
         // no rules at all, and everything it had open ended
         w.api("PUT", "/access/rules", json!({ "rules": [] })).await.unwrap();

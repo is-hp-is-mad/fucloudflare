@@ -202,6 +202,14 @@ fn mark(d: &mut Data, clock: &crate::sync::clock::HlcClock, node: &str, id: Stri
         Some(x) => *x = m,
         None => d.access_marks.push(m),
     }
+    in_order(d);
+}
+
+/// The marks in one order on every node, whatever order they came in: the
+/// nodes compare what they have as it is written, and people sign out at
+/// two of them at once all the time.
+pub fn in_order(d: &mut Data) {
+    d.access_marks.sort_by(|a, b| a.id.cmp(&b.id));
 }
 
 /// Sessions of the auth service ended before their time: whatever they
@@ -213,8 +221,10 @@ pub fn sign_ins_over(d: &mut Data, clock: &crate::sync::clock::HlcClock, node: &
             continue;
         }
         if d.access_marks.iter().filter(|m| m.who == uid && m.counts(now)).count() < GONE_KEPT {
-            // (a little longer than the cookies, for clocks that are apart)
-            mark(d, clock, node, format!("gone:{sid}"), Some((until.min(now + MAX_STEP_AGE) + 600, uid)));
+            // (a little longer than the cookies, for clocks that are apart; never shorter than was said before)
+            let id = format!("gone:{sid}");
+            let before = d.access_marks.iter().find(|m| m.id == id).map_or(0, |m| m.at);
+            mark(d, clock, node, id, Some(((until.min(now + MAX_STEP_AGE) + 600).max(before), uid)));
             continue;
         }
         mark(d, clock, node, format!("ended:{uid}"), Some((now, String::new())));

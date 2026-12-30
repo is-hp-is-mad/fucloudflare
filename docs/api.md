@@ -2955,7 +2955,8 @@ GET    /access/log               the latest decisions: ?fleet=1 of every node, ?
   goes for a passkey, a QR code or a linked account: every step a rule asks this account for, for
   any app and in any place, is to be passed before one is added.
 - **Not locking yourself out**: `PUT` answers 409 (code 1210) with `result.problems` when no
-  administrator could sign in any more (`no_admin`), when the accounts could not all be read
+  administrator could sign in any more (`no_admin`), when the auth service has none
+  (`no_administrators`), when the accounts could not all be read
   (`people_unknown`) or when nodes run a build without rules (`nodes_without_rules`), and saves
   with `"confirm": true`. The way back in is under no rule: the panel's own e-mail and password
   sign-in, and the node's API token (`FUCF_API_TOKEN`) with
@@ -2974,6 +2975,32 @@ GET    /access/log               the latest decisions: ?fleet=1 of every node, ?
   somebody switches the service on there. Panel sessions that are open already it does accept, as
   it did before. Remove the rules first when a rollback is to keep
   sign-ins going.
+
+#### How long a sign-in lasts, and signing out
+
+- With the built-in auth service, a session on a site behind Access belongs to the session of the
+  auth service it was opened with. Signing out there ends every site that was opened with it, on
+  every node, within the second or so the configuration takes to reach it; open WebSockets are cut.
+  Other browsers and devices of the same account stay signed in.
+- The same happens when that session ends in any other way before its time: revoked on the auth
+  service's account page, revoked together with a QR code, or replaced by another account's sign-in
+  in the same browser. The cookie never outlives the auth service's own session (7 days at most).
+- `POST /access/people/{id}/end` ends everything of an account, on all its devices. More than 50
+  sessions of one account that ended early at a time are not told apart any more: everything it had
+  open is over then.
+- "This site only" (仅授权本网站) leaves no session at the auth service: it lasts for the
+  application's `session_duration`, or until the site's own `/cdn-cgi/access/logout` or
+  `people/{id}/end`.
+- `/cdn-cgi/access/logout` signs out of that one site only; the auth service and other sites stay
+  signed in.
+- A session that does not say which sign-in it belongs to (given out by an older build) is over ten
+  minutes after it was given out: after the update to this build, every site asks once more. While
+  nodes still run an older build, a sign-out that one of those answers ends no site.
+- A node that is cut off from the others hears of a sign-out when it is back in touch, like of any
+  other change of the configuration.
+- Another identity provider tells the edge of no sign-out: its sessions last for `session_duration`.
+- Apps with a session of their own (the panel, Mail, any other OAuth client) keep it when somebody
+  signs out at the auth service, as before.
 
 #### Applications (per zone)
 

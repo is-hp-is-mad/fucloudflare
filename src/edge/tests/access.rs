@@ -1152,3 +1152,36 @@ async fn signing_out_at_our_own_auth_service_ends_what_was_opened_with_that_sign
         assert_eq!(get(&token, api).await.status, want, "{sign} {iat} {issuer}");
     }
 }
+
+/// Two applications on one host share a cookie, and it names one sign-in:
+/// what the other application was opened with another one does not go with it.
+#[tokio::test]
+async fn a_cookie_holds_only_what_was_opened_with_the_same_sign_in() {
+    let (env, p, admin) = setup_access(admin_app()).await;
+    as_our_own(&env, &p).await;
+    let mut second = admin_app();
+    second["name"] = json!("second");
+    second["paths"] = json!(["/second"]);
+    env.store.save_item::<AccessApp>(&env.zone, None, second, true).unwrap();
+    let t = crate::edge::access::unix_now();
+    // ... with the cookie the host has so far
+    let open = async |path: &str, sid: &str, cookie: Option<&str>| {
+        let (authorize, flow) = start(&env, "example.com", path).await;
+        let mut claims = p.claims(&query_of(&authorize, "nonce"), "alice@example.com");
+        claims["sub"] = json!("u-alice");
+        claims["fucf"] = json!({ "first": "password", "steps": {}, "at": t, "role": "user", "emails": ["alice@example.com"], "sid": sid, "until": t + 86_400 });
+        let r = finish(&env, &p, &authorize, &flow, json!({ "access_token": "at", "id_token": p.id_token(&claims) })).await;
+        let to = split_url(r.header("location").unwrap()).1;
+        let extra = cookie.map(|c| format!("Cookie: fucf_access={c}\r\n")).unwrap_or_default();
+        cookie_set(&send(&env, "GET", "example.com", &to, &extra, "").await, "fucf_access").expect("a session")
+    };
+    let status = async |s: &str, path: &str| send(&env, "GET", "example.com", path, &format!("Cookie: fucf_access={s}\r\nAccept: application/json\r\n"), "").await.status;
+    let one = open("/admin", "s-one", None).await;
+    let both = open("/second", "s-one", Some(&one)).await;
+    assert_eq!((status(&both, "/admin").await, status(&both, "/second").await), (200, 200), "the same sign-in: both");
+    let other = open("/second", "s-two", Some(&one)).await;
+    assert_eq!((status(&other, "/admin").await, status(&other, "/second").await), (401, 200), "asked once more: that sign-in could not end it");
+    env.store.sign_ins_over(vec![("s-one".into(), "u-alice".into(), t + 86_400)]).await.unwrap();
+    assert_eq!((status(&both, "/admin").await, status(&other, "/second").await), (401, 200));
+    assert!(claims_of(&both)["aud"].to_string().contains(&admin));
+}

@@ -1174,9 +1174,15 @@ async fn authorized(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderM
         return redirect(&grant.ret);
     }
     let Some(settings) = &snap.access_settings else { return page(503, "Sign-in unavailable · 无法登录", "<p>Sign-in is not set up. · 登录尚未配置。</p>") };
-    // the sessions this host's cookie holds for other applications of the same visitor stay
+    // the sessions this host's cookie holds for other applications of the same visitor stay, where
+    // they stand on the same sign-in (the cookie names one, and with it they all end)
+    let same_sign_in = |s: &Session| {
+        let sid = |s: Option<&Sign>| s.map(|s| s.sid.clone()).unwrap_or_default();
+        let over = Held::new(&s.identity, s.fucf.as_ref(), s.iat, "", From { ip: None, country: "" }).sign_in_over(&snap, now);
+        !over && sid(s.fucf.as_ref()) == sid(grant.sign.as_ref())
+    };
     let mut apps: BTreeMap<String, u64> = BTreeMap::new();
-    if let Some(old) = cookies(headers, COOKIE).find_map(|t| keys::read_session(&ring, t, host, now)).filter(|s| s.identity.sub == grant.id.sub) {
+    if let Some(old) = cookies(headers, COOKIE).find_map(|t| keys::read_session(&ring, t, host, now)).filter(|s| s.identity.sub == grant.id.sub && same_sign_in(s)) {
         for a in &old.aud {
             let end = old.ends(a);
             if *a != app.meta.id && end > now && signing_into(&snap, a, host).is_some() {
