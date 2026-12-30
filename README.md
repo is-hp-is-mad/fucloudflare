@@ -1972,7 +1972,7 @@ echo "https://example.com${path}?verify=${exp}-${mac}"
 
 像 Cloudflare Access 那样，让某个主机名或某些路径先登录才能打开：边缘自己跑 OpenID Connect 授权码流程（带 PKCE、state 和 nonce），
 身份提供方用机群自己的（比如随仓的 `workers/auth/` 认证 Worker，或任何标准的 OIDC 服务），登录后按应用的规则决定谁能进，
-再把登录者的邮箱和一个签名过的令牌交给源站。面板：账户 → Access 设置（管理员）；域名 → 安全 → Access 应用。
+再把登录者的邮箱和一个签名过的令牌交给源站。面板：Access（管理员：登录流程图、应用、登录规则、用户与会话、登录方式、日志、设置）；域名 → 安全 → Access 应用。
 
 ### 配置身份提供方（账户级，只有管理员）
 
@@ -2041,6 +2041,20 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
 - 普通用户管理自己域名的应用，只读用户只能看。令牌权限：应用是 Access: Apps and Policies Read / Write（域名级），
   设置和密钥是 Access: Organizations, Identity Providers, and Groups Read / Write（账户级）。
 
+### 登录规则
+
+内置认证服务的登录规则细到"这个账号、用这种方式、登录这个应用时，必须再过这种验证"：面板 Access → 登录规则，流程图页可以拿一个账号试一次。
+从上到下第一条启用并且符合的规则说了算；规则要看的东西查不出来时不放行。对登录、换令牌、每个带 Access 会话的请求（网页、接口、Worker 的 fetch、WebSocket）、
+单点登录进来的面板会话都算数，所有节点一样，改完之后已经登录的会话在下一次请求时也按新规则来。
+面板自己的邮箱加密码登录和节点的 API 令牌不受规则管，被挡在外面时从这里进来改。
+字段、报错和退回旧版本时会怎样，见 [docs/api.md](docs/api.md) 的 "Sign-in rules"。
+
+### 退出
+
+用内置认证服务登录的站点跟着那次登录走：在认证服务退出（或在账户页把那台设备下线、把二维码连同会话一起停用），用它打开的所有站点在每个节点上都退出，开着的 WebSocket 断开；
+别的浏览器和设备不受影响。面板、邮箱和其他自己保存会话的 OAuth 应用不会跟着退出。"仅授权本网站"的登录在认证服务没有会话，到应用的 `session_duration`、站点自己的退出或管理员的"全部下线"为止。
+旧版本发出的会话说不出属于哪次登录，升级之后每个站点要重新登录一次。
+
 ### 访客看到什么
 
 - 没有有效会话的页面访问（GET / HEAD，`Accept` 含 `text/html` 或 `Sec-Fetch-Mode: navigate`，不是 WebSocket 升级）：302 到登录主机，
@@ -2057,7 +2071,7 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
   身份提供方会说授权码已失效，访客被送回原来要去的页面重新登录一次（身份提供方那边还登录着就是瞬间的事），一分钟内只自动重来一次，
   再失败才显示报错页；用过的授权再被请求只会跳回它对应的页面，不再发会话。
 - `/cdn-cgi/access/get-identity` 返回当前主机上的登录者（`sub`、`email`、`name`、`groups`、`apps`），没登录 401。
-  `/cdn-cgi/access/logout` 清掉本主机的 Cookie，如果身份提供方有 `end_session_endpoint` 还给一个同时退出的链接。
+  `/cdn-cgi/access/logout` 清掉本主机的 Cookie，其他站点不受影响；如果身份提供方有 `end_session_endpoint` 还给一个同时退出的链接，用内置认证服务时给去那里退出的链接。
 
 ### 源站看到什么
 
@@ -2449,7 +2463,7 @@ curl -s -X PATCH $BASE/zones/$ZONE/settings/non_secret_request_headers -H "Autho
 ### OAuth 2.0 / OIDC 认证服务与 Kumo 主题界面
 
 - **OAuth 2.0 / OIDC 认证服务（`workers/auth/`）**：随仓提供的自托管认证程序，基于 KV、D1 与 WebCrypto 实现完整的 OIDC Discovery / JWKS / Authorization Code + PKCE 流程，支持 Passkeys（WebAuthn）、Linux.do Connect / GitHub / Google 等第三方登录，以及与管理面板集成的 SSO（`/client/v4/oauth/config`、`/client/v4/auth/oauth/login`）。应用跳来登录时可以勾“仅授权本网站”：这次登录只用来授权那个应用，不在认证站留下登录状态，下一个应用会重新要求登录。登录页可以用手机扫码登录（已登录的手机扫一下，输入电脑上显示的两位数字再同意）；账户页还能做固定的“授权二维码”，新设备扫它请求登录，每次都要主人在已登录的设备上同意；主人可以给某一张打开“免确认”，那张扫了就直接登录（默认关，拿到图的人都能登录）。登录页也能用本机摄像头或一张图片扫这种二维码，可以配合“仅授权本网站”。停用或换新时可以勾选同时退出用它登录的会话（细节和限制见 `docs/api.md` 的 Sign-in by QR code）。它既能当普通 Worker 部署，也内置在二进制里（下一条）。
-- **内置认证服务**：`workers/auth/worker.js` 编进二进制，作为系统脚本 `builtin:auth` 跑在机群自己的 Workers 运行时上，代码随二进制更新，行为和 JS 测试与单独部署时相同。设置是账户级的一个对象（随配置同步）：开关、主机、变量、密钥（只写不读，接口只列名字）和它专用的 KV 命名空间与 D1 数据库（都叫 `fucf-auth (built-in)`，开启时自动创建，在 Workers & 存储里能看到，服务存在时删不掉）。主机必须在本机群托管的域名里，绑定方式与 Worker 自定义域相同（代理的 `AAAA 100::` 记录、没有证书覆盖时自动申请、同样的“替换已有记录”选项和拒绝条件）；主机的全部路径都交给它，先于路由，`/cdn-cgi/` 仍归边缘。脚本拿到的 `env`：`ISSUER`（默认 `https://主机`）、`PANEL_ORIGIN`（首次保存设置的节点的面板地址）、变量、密钥，以及绑定 `AUTH_KV`、`AUTH_DB`。只有管理员（面板登录、节点令牌或管理员的 Global API Key）能看和改，API 令牌一律不行。面板入口：账户导航里的“认证服务”。接口见 `docs/api.md` 的 “The built-in auth service”。
+- **内置认证服务**：`workers/auth/worker.js` 编进二进制，作为系统脚本 `builtin:auth` 跑在机群自己的 Workers 运行时上，代码随二进制更新，行为和 JS 测试与单独部署时相同。设置是账户级的一个对象（随配置同步）：开关、主机、变量、密钥（只写不读，接口只列名字）和它专用的 KV 命名空间与 D1 数据库（都叫 `fucf-auth (built-in)`，开启时自动创建，在 KV 和 D1 数据库页能看到，服务存在时删不掉）。主机必须在本机群托管的域名里，绑定方式与 Worker 自定义域相同（代理的 `AAAA 100::` 记录、没有证书覆盖时自动申请、同样的“替换已有记录”选项和拒绝条件）；主机的全部路径都交给它，先于路由，`/cdn-cgi/` 仍归边缘。脚本拿到的 `env`：`ISSUER`（默认 `https://主机`）、`PANEL_ORIGIN`（首次保存设置的节点的面板地址）、变量、密钥，以及绑定 `AUTH_KV`、`AUTH_DB`。只有管理员（面板登录、节点令牌或管理员的 Global API Key）能看和改，API 令牌一律不行。面板入口：账户导航里的“认证服务”。接口见 `docs/api.md` 的 “The built-in auth service”。
 - **认证服务登录一次写几回存储**：KV 和 D1 的每次写入都要送到主节点并等第二份副本，离主节点远的节点上每回是几百毫秒，登录的人都得等。已经登录、应用受信任（或以前同意过）时，`/authorize` 直接发码，不再把请求存一份又删掉（只写授权码一回）；`/token` 先只读地校验，再用一次 D1 批量写同时记下“授权码已用”和刷新令牌（要么都写要么都不写），加上刷新令牌本身一回 KV。一次登录从八回写入减到三回。授权码的 KV 条目不再主动删除，留到过期（5 分钟），所以用过的码再来换会得到“code already used”而不是“invalid or expired code”；一次性仍由 `spent_tokens` 的唯一键保证，校验没通过的尝试同样把码作废。新隔离环境启动时只在有账户缺邮箱记录时才写 `user_emails`。
 - **从 Worker 迁移到内置服务**：`POST /client/v4/auth_service/migrate`。来源 Worker 要有 `AUTH_KV` 和 `AUTH_DB` 两个绑定（缺哪个就报哪个）。默认只预演（`dry_run`），列出要复制的 KV 键数、每张表的行数、变量和密钥的名字、主机怎么改，什么都不动。正式执行：复制 KV 里没过期的键（值、过期时间、元数据）和整个 D1 数据库（表、索引、触发器、视图、所有行，一次事务，像普通写入一样同步到对端），再在同一次配置变更里写入变量（名字含 `SECRET`、`PASSWORD`、`TOKEN`、`PRIVATE` 或以 `_KEY` 结尾的变成密钥）并把主机改指内置服务（原来是自定义域的原地改指，记录不断；原来走路由的删掉路由、建自定义域，挡路的记录要 `override_existing_dns_record`）。内置存储里已有数据时要 `overwrite` 才执行。旧 Worker、它的 KV 和 D1 都不动；`POST /client/v4/auth_service/rollback` 在一次变更里关掉内置服务、把主机交还给旧 Worker（默认是迁移来源）。复制和切换之间发生的登录、刷新令牌会丢（写进了旧存储），请挑空闲时迁移。
   - 迁移步骤：1）预演 `{"from_script": "auth"}`，核对键数、行数和主机；2）执行 `{"from_script": "auth", "dry_run": false}`；3）检查 `https://主机/.well-known/openid-configuration` 的 issuer、登录一次、试一次面板单点登录；4）有问题就 `rollback`，旧 Worker 原样接手（迁移后在内置服务里产生的新数据不会回到旧存储）。

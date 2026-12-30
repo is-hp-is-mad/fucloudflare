@@ -25,6 +25,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) mod access_rules;
+
 pub struct ApiState {
     pub store: Arc<Store>,
     pub token: String,
@@ -336,6 +338,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .merge(hyperdrive_routes())
         .merge(auth_service_routes())
         .merge(access_routes())
+        .merge(access_rules::routes())
         .merge(tunnel_routes())
         .merge(analytics_engine_routes())
         .merge(vuln_patch_routes())
@@ -966,6 +969,13 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         return crate::mcp_auth::unauthorized(req.headers(), st.panel_host.as_deref());
     }
     let who = match who {
+        // one that came through single sign-on is under the sign-in rules at every
+        // request; how it is told is as for a session that ended, with why
+        Ok(Some(who)) if who.via == Via::Session && path != "/account/logout" && access_rules::stops(&st, &who, &from.ip) => {
+            let mut resp = ApiError(StatusCode::UNAUTHORIZED, 10000, "Authentication error".into()).into_response();
+            resp.headers_mut().insert("fucf-session", HeaderValue::from_static("rule"));
+            return resp;
+        }
         Ok(Some(who)) => who,
         Ok(None) => {
             let mut resp = ApiError(StatusCode::UNAUTHORIZED, 10000, "Authentication error".into()).into_response();
@@ -1379,8 +1389,13 @@ async fn oauth_callback(
     let Some(email) = email else {
         return oauth_error_redirect("userinfo_missing_email", true);
     };
+    // our own auth service says how they signed in, for the rules (crate::edge::access::rules)
+    let ours = st.store.snapshot().auth_issuer.as_deref() == Some(cfg.issuer_url.trim().trim_end_matches('/'));
+    let on = tok_json["id_token"].as_str().filter(|_| ours).and_then(|t| crate::oauth::id_token_claims(t, &nonce)).and_then(|c| {
+        Some(crate::auth::SignOn { sub: c["sub"].as_str().filter(|s| !s.is_empty())?.to_string(), sign: serde_json::from_value(c["fucf"].clone()).ok() })
+    });
 
-    let handoff = match accounts_blocking(&st, move |accounts| Ok(accounts.oauth_handoff(&email, &from)?)).await {
+    let handoff = match accounts_blocking(&st, move |accounts| Ok(accounts.oauth_handoff(&email, on, &from)?)).await {
         Ok(code) => code,
         Err(e) => {
             let why = match e.1 {
@@ -3099,7 +3114,7 @@ fn auth_service_routes() -> Router<Arc<ApiState>> {
 async fn auth_service_call(st: &Arc<ApiState>, body: Value) -> Result<Value, ApiError> {
     use crate::workers::auth_service as svc;
     let snap = st.store.snapshot();
-    let found = st.store.with_data(|d| svc::current(d).and_then(|a| a.script().map(|s| (a.host.clone(), s))));
+    let found = st.store.with_data(|d| svc::current(d).and_then(|a| svc::builtin_script(d).map(|s| (a.host, s))));
     let Some((host, mut script)) = found else {
         return Err(ApiError(StatusCode::CONFLICT, 1000, "the built-in sign-in service is not on".into()));
     };
@@ -3430,7 +3445,7 @@ struct BuiltinAccessBody {
 }
 
 /// The OAuth client Access signs people in with at the built-in provider.
-const ACCESS_CLIENT_ID: &str = "fucf-access";
+use crate::workers::auth_service::ACCESS_CLIENT as ACCESS_CLIENT_ID;
 
 /// Point Access at the fleet's built-in OIDC provider
 /// (crate::workers::auth_service): register the client `fucf-access` there,
@@ -5460,12 +5475,11 @@ async fn d1_query(State(st): St, axum::Extension(who): Who, Path(db_id): Path<St
         .map_err(bad)?;
     let d1 = d1_store(&st)?;
     own_database(&d1, &who, &db_id)?;
-    let mut res = tokio::task::spawn_blocking(move || d1.query(&db_id, &req.sql, params, false, false, None))
+    // (its `columns` say their order: a row is an object, whose keys are sorted)
+    let res = tokio::task::spawn_blocking(move || d1.query(&db_id, &req.sql, params, false, false, None))
         .await
         .map_err(|e| bad(e.to_string()))?
         .map_err(bad)?;
-    // (the order of the columns, for a Worker)
-    res.as_object_mut().map(|r| r.remove("columns"));
     if !st.role.is_accelerate() {
         wake_push(&st);
     }
@@ -5865,6 +5879,7 @@ async fn local_view(st: &Arc<ApiState>, kind: crate::fleetview::Kind, q: &HashMa
             v
         }
         Kind::Launch => launch_view(st),
+        Kind::AccessLog => access_rules::own_log(st, q),
         Kind::CacheAnalysis => crate::edge::cacheanalysis::view(&st.edge.reqlog, &zone()?),
         Kind::Scraping => {
             let zone = st.store.get_zone(&zone()?)?;
@@ -8504,6 +8519,11 @@ pub(crate) mod tests {
         let (sc, b) = call(&mut app, "POST", &format!("/client/v4/d1/database/{db_id}/raw"), br#"{"sql":"SELECT id, name FROM items"}"#.to_vec()).await;
         assert_eq!(sc, StatusCode::OK);
         assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["result"], json!([["id", "name"], [1, "alpha"]]));
+        // rows as objects: the columns are named in the order the statement has them
+        let (sc, b) = call(&mut app, "POST", &format!("/client/v4/d1/database/{db_id}/query"), br#"{"sql":"SELECT name, id FROM items"}"#.to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        let r = &serde_json::from_slice::<Value>(&b).unwrap()["result"][0];
+        assert_eq!((&r["columns"], &r["results"]), (&json!(["name", "id"]), &json!([{ "id": 1, "name": "alpha" }])));
 
         // 3. Worker upload + bindings + scheduled trigger route
         let worker_js = br#"export default { async scheduled(ctrl, env, ctx) { await env.KV.put("ran", ctrl.cron); } }"#.to_vec();

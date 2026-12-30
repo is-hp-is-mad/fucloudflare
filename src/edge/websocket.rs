@@ -71,6 +71,65 @@ pub struct H3Side(pub Arc<Mutex<Option<tokio::io::DuplexStream>>>);
 pub enum ClientSide {
     Hyper(hyper::upgrade::OnUpgrade),
     Pipe(tokio::io::DuplexStream),
+    /// Another one, broken off once the future is done (a session behind
+    /// it that no longer counts, see super::access::hold).
+    Until(Box<ClientSide>, Cut),
+}
+
+/// Done when a connection is to break off.
+pub type Cut = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// A connection that ends when its [`Cut`] is done.
+struct CutOff {
+    io: Box<dyn Io>,
+    /// `None`: it is over.
+    cut: Option<Cut>,
+    /// Who reads: told of the cut, also when somebody else noticed it.
+    reader: Option<std::task::Waker>,
+}
+
+impl CutOff {
+    fn over(&mut self) -> bool {
+        let waker = self.reader.as_ref().unwrap_or(std::task::Waker::noop());
+        let over = self.cut.as_mut().is_none_or(|c| c.as_mut().poll(&mut std::task::Context::from_waker(waker)).is_ready());
+        if over {
+            self.cut = None;
+        }
+        over
+    }
+}
+
+fn cut_off() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "no longer let in")
+}
+
+impl AsyncRead for CutOff {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        self.reader = Some(cx.waker().clone());
+        if self.over() {
+            return std::task::Poll::Ready(Err(cut_off()));
+        }
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CutOff {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        // (asked here too: whoever reads may be waiting for an origin that takes nothing)
+        if self.over() {
+            if let Some(w) = self.reader.take() {
+                w.wake();
+            }
+            return std::task::Poll::Ready(Err(cut_off()));
+        }
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -82,6 +141,10 @@ impl ClientSide {
         match self {
             ClientSide::Hyper(on) => on.await.ok().map(|u| Box::new(hyper_util::rt::TokioIo::new(u)) as Box<dyn Io>),
             ClientSide::Pipe(p) => Some(Box::new(p)),
+            ClientSide::Until(side, cut) => {
+                let io = Box::pin(side.ready()).await?;
+                Some(Box::new(CutOff { io, cut: Some(cut), reader: None }))
+            }
         }
     }
 }

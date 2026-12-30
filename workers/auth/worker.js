@@ -898,6 +898,7 @@ async function loadSession(env, sid) {
   const now = Math.floor(Date.now() / 1000);
   if (sess.expires_at && sess.expires_at < now) return null;
   if (await codeEnded(env, sess.code)) return null;
+  if (endedFor(env, sess.user_id, sess.created_at)) return null;
   const user = await env.AUTH_DB.prepare(
     "SELECT id, email, username, name, picture, role, created_at FROM users WHERE id = ?"
   ).bind(sess.user_id).first();
@@ -954,7 +955,7 @@ async function onceFor(env, once, returnTo) {
 // Signs `userId` in; the Set-Cookie values that say so to the browser. The
 // newest sign-in answers the request in `returnTo`: one made earlier for that
 // request alone ends here, or it would go on answering in its place.
-async function signIn(env, request, url, userId, amr, once, returnTo, via = "", code = null) {
+async function signIn(env, request, url, userId, amr, once, returnTo, via = "", code = null, qr = "") {
   const cookies = [];
   const pendingId = pendingOf(returnTo);
   if (pendingId) {
@@ -965,7 +966,17 @@ async function signIn(env, request, url, userId, amr, once, returnTo, via = "", 
       if (!once) cookies.push(clearCookie(name, url));
     }
   }
-  const sid = await createSession(env, request, userId, amr, once, via, code);
+  // This browser's session here before, whose cookie goes now: it goes too,
+  // as nobody could sign out of it any more. The same account takes over what
+  // was opened with it, somebody else does not.
+  const before = once ? null : await loadSession(env, parseCookies(request)[COOKIE_SID]);
+  const same = !!before && before.sess.user_id === userId;
+  const sid = await createSession(env, request, userId, amr, once, via, code, qr, same ? famOf(before.sess) : "");
+  if (before) {
+    if (!same) signInOver(env, before.sess);
+    await env.AUTH_KV.delete("session:" + before.sid);
+    await dropIndex(env, before.sess.user_id, before.sid);
+  }
   cookies.push(once
     ? makeCookie(await onceCookieName(once), sid, STATE_TTL, url)
     : makeCookie(COOKIE_SID, sid, SESSION_TTL, url));
@@ -983,8 +994,9 @@ async function endOnce(env, session, url, res) {
 
 // `via`: what the account page says of it: "qr" or "code:<name>" for a sign-in
 // by QR code. `code`: the fixed code it was opened with, { id, made } (see
-// codeEnded), so that it can be ended with that code.
-async function createSession(env, request, userId, amr = ["pwd"], once = "", via = "", code = null) {
+// codeEnded), so that it can be ended with that code. `qr`: which kind of QR
+// code it was, for the sign-in rules (see openedBy). `fam`: see famOf.
+async function createSession(env, request, userId, amr = ["pwd"], once = "", via = "", code = null, qr = "", fam = "") {
   const sid = randomToken(24);
   const csrfToken = randomToken(24);
   const now = Math.floor(Date.now() / 1000);
@@ -1001,9 +1013,32 @@ async function createSession(env, request, userId, amr = ["pwd"], once = "", via
   };
   if (once) sess.once = once;
   if (code) sess.code = code;
+  if (qr) sess.qr = qr;
+  if (fam) sess.fam = fam;
   await env.AUTH_KV.put("session:" + sid, JSON.stringify(sess), { expirationTtl: ttl });
-  if (!once) await env.AUTH_KV.put(`sess_idx:${userId}:${sid}`, JSON.stringify(Object.assign({ sid, ua: sess.ua, ip: sess.ip, created_at: now }, via ? { via } : {}, code ? { code } : {})), { expirationTtl: ttl });
+  if (!once) await env.AUTH_KV.put(`sess_idx:${userId}:${sid}`, JSON.stringify(Object.assign({ sid, ua: sess.ua, ip: sess.ip, created_at: now }, via ? { via } : {}, code ? { code } : {}, fam ? { fam } : {})), { expirationTtl: ttl });
   return sid;
+}
+
+// What the sites behind Access know a session by: a part of its id that says
+// nothing of the rest, or what the session it took over from was known by.
+function famOf(sess) {
+  return String(sess.fam || (sess.sid ? "s" + String(sess.sid).slice(0, 14) : ""));
+}
+
+// A session ended before its time: every site behind Access that was opened
+// with it ends too. The node this runs on tells the fleet (it takes the header
+// off the answer, see ENDED_HEADER in src/edge/access/rules.rs). Not for a
+// sign-in for one request alone, which ends as soon as that is answered.
+function signInOver(env, sess, userId = "") {
+  const fam = famOf(sess);
+  if (env.ENDED_SIGN_INS && fam && !sess.once) env.ENDED_SIGN_INS.push([fam, String(sess.user_id || userId), Number(sess.expires_at) || nowSec() + SESSION_TTL]);
+}
+
+// A session's line in its account's list goes too. One that stays by a fault
+// of the store says less than an answer that never came would lose.
+async function dropIndex(env, userId, sid) {
+  try { await env.AUTH_KV.delete(`sess_idx:${userId}:${sid}`); } catch (e) { console.error("sessions: a line of the list stays until it expires: " + (e && e.message)); }
 }
 
 // What the account page says of how a session was opened (`via` above).
@@ -1407,6 +1442,11 @@ const ERROR_TEXT = {
   totp_not_enabled: ["先设置验证器应用。", "Set up an authenticator app first."],
   empty_allow_list: ["白名单是空的，这样谁都进不去。", "The list is empty: nobody could get in."],
   access_revoked: ["你已不在这个应用的白名单里。", "You are no longer on this app's list."],
+  rule_sign_in_again: ["登录规则要看你是怎么登录的，请重新登录一次。", "A sign-in rule depends on how you signed in. Please sign in again."],
+  rule_step_first: ["登录规则要求先通过一项验证，才能改账户的登录方式。", "A sign-in rule asks for one more check before the ways to sign in can be changed."],
+  rule_step_missing: ["登录规则要求的验证你还没有设置，现在也不能自己设置。请联系管理员在面板的 Access 里给你开放设置时间，或者用通行密钥登录后再设置。", "A sign-in rule asks for a check your account has not set up, and you cannot set it up now. Ask an administrator to open the time for it under Access in the panel, or sign in with a passkey first."],
+  rule_refused: ["登录规则不允许这样操作。", "The sign-in rules do not allow this."],
+  email_in_rule: ["登录规则里用到了这个邮箱，只有管理员能去掉它。", "A sign-in rule names this address. Only an administrator can take it off."],
   qr_busy: ["请求太多了，过一会儿再试。", "Too many requests. Try again in a while."],
   qr_gone: ["这次请求已过期、已被用过或已取消，请重新扫码。", "This request has expired, was used or was called off. Scan a new code."],
   qr_not_fresh: ["这个应用要求重新验证身份，不能用扫码，请用下面的其他方式登录。", "This app asks you to confirm who you are again, so a QR code will not do. Sign in another way."],
@@ -1462,6 +1502,9 @@ const HEAD_SCRIPT = `(function(){var d=document.documentElement;
 try{var m=localStorage.getItem("cf_theme")||"auto";var dk=m==="dark"||(m==="auto"&&matchMedia("(prefers-color-scheme:dark)").matches);d.setAttribute("data-mode",dk?"dark":"light");
 var l=localStorage.getItem("fucf_lang");if(l!=="zh"&&l!=="en")l=/^zh/i.test(navigator.language||"zh")?"zh":"en";d.setAttribute("data-lang",l);d.lang=l==="en"?"en":"zh-CN";}catch(e){d.setAttribute("data-mode","light");d.setAttribute("data-lang","zh");}})();`;
 
+// A page's script whose request a sign-in rule holds back for one more step
+// goes and asks for it (ownCallStopped).
+const STEP_SCRIPT = `(function(){var f=window.fetch;window.fetch=async function(){var r=await f.apply(this,arguments);if(r.status===403){try{var d=await r.clone().json();if(d&&d.error==="rule_step_first"&&/^\\/mfa\\?/.test(d.redirect||""))location.href=d.redirect}catch(e){}}return r}})();`;
 const SWITCH_SCRIPT = `(function(){var d=document.documentElement;
 var order=["auto","light","dark"],names={auto:["跟随系统","Auto"],light:["浅色","Light"],dark:["深色","Dark"]};
 function mode(){try{return localStorage.getItem("cf_theme")||"auto"}catch(e){return "auto"}}
@@ -1496,7 +1539,7 @@ function renderShell(title, bodyHtml, { wide = false, cls = wide ? "wide" : "", 
 <main class="${cls}">
 ${bodyHtml}
 </main>
-<script>${SWITCH_SCRIPT}</script>
+<script>${SWITCH_SCRIPT}${STEP_SCRIPT}</script>
 </body>
 </html>`;
 }
@@ -1945,7 +1988,7 @@ function renderAccountPage({ user, passkeys, identities, sessions, allProviders,
     return `
       <div class="row">
         <div><b>${escapeHtml(p.name)}</b><small>${t("未连接", "Not connected")}</small></div>
-        <a class="btn sm" href="/login/oauth/${encodeURIComponent(p.id)}?return_to=%2Faccount">${t("连接", "Connect")}</a>
+        <a class="btn sm" href="/login/oauth/${encodeURIComponent(p.id)}?return_to=%2Faccount&link=1">${t("连接", "Connect")}</a>
       </div>`;
   }).join("") || `<p class="empty">${t("还没有配置第三方登录。", "No external sign-in providers are configured.")}</p>`;
 
@@ -2104,6 +2147,8 @@ async function requireAdmin(request, env) {
   const session = await getSession(request, env);
   if (!session) return { error: jsonResponse({ error: "login_required" }, 401) };
   if (session.user.role !== "admin") return { error: jsonResponse({ error: "admin_only" }, 403) };
+  const ruled = await strictGate(request, env, session);
+  if (ruled) return { error: await ownCallStopped(request, env, session, ruled, "/admin") };
   return { session };
 }
 
@@ -2123,7 +2168,7 @@ function internalCall(request, env) {
   const got = request.headers.get("x-fucf-internal");
   return typeof key === "string" && key.length >= 32 && !!got && timingSafeEqual(String(got), key);
 }
-const INTERNAL_ACTIONS = ["clients-list", "client-policy", "client-create", "client-update", "client-secret-reset"];
+const INTERNAL_ACTIONS = ["clients-list", "client-policy", "client-create", "client-update", "client-secret-reset", "rules-people", "rules-check", "person-sessions"];
 // apps fucf itself signs in with (the panel's single sign-on, Access): a new
 // secret, or a redirect URI taken away, would lock it out
 const FUCF_CLIENTS = ["dashboard-fucloudflare", "fucf-access"];
@@ -2183,6 +2228,46 @@ async function handleAdminApi(request, env, url) {
       const admins = await adminsWithEmails(env);
       const clients = ((await db.prepare("SELECT * FROM oauth_clients ORDER BY created_at").all()).results) || [];
       return jsonResponse({ ok: true, clients: clients.map((c) => clientView(c, admins)) });
+    }
+    // for the panel's Access pages: who there is and what each could sign in
+    // and confirm with (names and kinds, never a secret)
+    case "rules-people": {
+      const sure = async (sql) => (await db.prepare(sql).all()).results || [];
+      const all = (sql) => sure(sql).catch(() => []);
+      const users = await sure("SELECT id, email, username, name, role, password_hash IS NOT NULL AS pw, totp_enabled, created_at FROM users ORDER BY created_at LIMIT 2001");
+      const by = {};
+      const of = (uid) => (by[uid] = by[uid] || { emails: [], passkeys: 0, providers: [], qr_codes: 0, qr_auto: 0 });
+      for (const r of await all("SELECT user_id, email FROM user_emails WHERE verified = 1 ORDER BY created_at, email")) of(r.user_id).emails.push(normEmail(r.email));
+      for (const r of await all("SELECT user_id, COUNT(*) AS n FROM passkeys GROUP BY user_id")) of(r.user_id).passkeys = Number(r.n);
+      for (const r of await all("SELECT DISTINCT user_id, provider FROM federated_identities")) of(r.user_id).providers.push(String(r.provider));
+      for (const r of await all(`SELECT user_id, COUNT(*) AS n, SUM(auto) AS a FROM qr_codes WHERE (expires_at = 0 OR expires_at > ${now}) AND (max_uses = 0 OR uses < max_uses) GROUP BY user_id`)) Object.assign(of(r.user_id), { qr_codes: Number(r.n), qr_auto: Number(r.a) || 0 });
+      return jsonResponse({
+        ok: true, more: users.length > 2000,
+        people: users.slice(0, 2000).map((u) => Object.assign({ id: u.id, email: u.email || "", username: u.username || "", name: u.name || "", role: u.role || "user",
+          password: Number(u.pw) === 1, totp: Number(u.totp_enabled) === 1, created_at: u.created_at }, of(u.id))),
+        providers: (await listConfiguredOAuthProviders(env)).map((p) => ({ id: p.id, name: p.name })),
+      });
+    }
+    // what an app itself would say to this account signed in this way
+    case "rules-check": {
+      const user = await fullUser(env, String(body.user_id || ""));
+      const client = await db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(String(body.client_id || "")).first();
+      if (!user || !client) return jsonResponse({ ok: true, user: !!user, client: !!client });
+      const first = String(body.first || ""), policy = clientPolicy(client);
+      const amr = [{ password: "pwd", passkey: "hwk" }[first] || (first.startsWith("qr") ? QR_AMR : first.replace(/^oauth:/, ""))];
+      return jsonResponse({
+        ok: true, user: true, client: true, name: client.name,
+        method: methodIn(policy.loginMethods, firstFactor(amr)), listed: await accessAllowed(env, client, user),
+        mfa: await mfaNeeded(env, user, { amr, mfa_via: parseList(body.steps) }, policy),
+      });
+    }
+    case "person-sessions": {
+      const uid = String(body.user_id || "");
+      const list = (await sessionsOf(env, uid)).filter((s) => !endedFor(env, uid, s.created_at)).sort((a, b) => b.created_at - a.created_at).slice(0, 100);
+      return jsonResponse({ ok: true, sessions: await Promise.all(list.map(async (s) => {
+        const sess = (await env.AUTH_KV.get("session:" + s.sid, { type: "json" })) || {};
+        return { ua: uaName(s.ua), ip: s.ip || "", created_at: s.created_at, first: openedBy(sess), steps: stepsOf(sess), via: s.via || "" };
+      })) });
     }
     case "registration": {
       if (body.value !== "open" && body.value !== "closed") return jsonResponse({ error: "invalid_request" }, 400);
@@ -2343,6 +2428,421 @@ async function handleAdminApi(request, env, url) {
     default:
       return jsonResponse({ error: "invalid_request" }, 400);
   }
+}
+
+// ---- fucf's sign-in rules ----
+//
+// While this is fucf's built-in service, the fleet's administrators may set
+// rules in the panel: "this account, signed in this way, must pass that as
+// well before it gets into this app". They arrive as FUCF_ACCESS_RULES
+// (src/edge/access/rules.rs has the format and the whole story) and hold
+// besides what each app here says for itself. Without the variable, as when
+// this file runs as a Worker of its own, there are none.
+//
+// They are asked wherever something is given out: a code for an app, tokens
+// for a code or for a refresh token, the claims of an access token, this
+// service's own pages, and (`strictGate`) whatever would change how an
+// account can sign in. What is known of a sign-in for that is kept with the
+// session, the code and the refresh token: how it was opened, when, and
+// which steps were passed since.
+//
+// What cannot be told is a no: a rule that asks how somebody signed in does
+// not let a session through that does not say.
+
+const RULES_AUTH = "auth"; // this service's own pages, among the apps
+const RULES_EMAILS_KEPT = 20;
+
+// ==== sign-in rules, the decision (the same as `decide` in src/edge/access/rules.rs)
+// true, false, or null: not known.
+function ruleAny(list) {
+  let out = false;
+  for (const x of list) {
+    if (x === true) return true;
+    if (x === null) out = null;
+  }
+  return out;
+}
+function ruleNames(sel, f, groups, inGroup) {
+  if (sel === "everyone") return true;
+  const i = String(sel).indexOf(":");
+  if (i < 0) return null;
+  const kind = sel.slice(0, i), value = sel.slice(i + 1);
+  const mail = (found) => (found ? true : f.more ? null : false);
+  if (kind === "user") return f.uid === value;
+  if (kind === "email") return mail(f.emails.includes(value));
+  if (kind === "domain") return mail(f.emails.some((e) => e.includes("@") && e.slice(e.lastIndexOf("@") + 1) === value));
+  if (kind === "role") return f.role ? f.role === value : null;
+  if (kind === "group" && !inGroup) {
+    const g = groups.find((x) => x.id === value);
+    return g ? ruleAny(g.members.map((m) => ruleNames(m, f, groups, true))) : null;
+  }
+  return null;
+}
+function ruleMethod(named, first) {
+  if (!first) return null;
+  if (named === first || first.startsWith(named + ":")) return true;
+  return named.startsWith(first + ":") ? null : false;
+}
+// An address as [bits, value], or null.
+function ruleIp(text) {
+  const four = (s) => {
+    const p = s.split(".");
+    if (p.length !== 4 || !p.every((x) => /^(0|[1-9][0-9]{0,2})$/.test(x) && Number(x) < 256)) return null;
+    return p.reduce((n, x) => n * 256n + BigInt(x), 0n);
+  };
+  const s = String(text || "").trim().toLowerCase();
+  if (!s.includes(":")) {
+    const v = four(s);
+    return v === null ? null : [32, v];
+  }
+  let t = s;
+  const dot = t.lastIndexOf(":");
+  if (t.slice(dot + 1).includes(".")) {
+    const v = four(t.slice(dot + 1));
+    if (v === null) return null;
+    t = t.slice(0, dot + 1) + (v >> 16n).toString(16) + ":" + (v & 0xffffn).toString(16);
+  }
+  const sides = t.split("::");
+  if (sides.length > 2) return null;
+  const parts = (x) => (x ? x.split(":") : []);
+  const a = parts(sides[0]), b = sides.length === 2 ? parts(sides[1]) : [];
+  if (sides.length === 2 ? a.length + b.length > 7 : a.length !== 8) return null;
+  const all = a.concat(new Array(8 - a.length - b.length).fill("0"), b);
+  if (!all.every((x) => /^[0-9a-f]{1,4}$/.test(x))) return null;
+  return [128, all.reduce((n, x) => n * 65536n + BigInt("0x" + x), 0n)];
+}
+function ruleInNet(ip, net) {
+  const slash = net.indexOf("/");
+  const base = ruleIp(slash < 0 ? net : net.slice(0, slash));
+  if (!base || !ip) return null;
+  const len = slash < 0 ? base[0] : Number(net.slice(slash + 1));
+  if (!Number.isInteger(len) || len < 0 || len > base[0]) return null;
+  // (an IPv4 address written as an IPv6 one is that IPv4 address)
+  const at = ip[0] === 128 && ip[1] >> 32n === 0xffffn ? [32, ip[1] & 0xffffffffn] : ip;
+  if (at[0] !== base[0]) return false;
+  const shift = BigInt(base[0] - len);
+  return at[1] >> shift === base[1] >> shift;
+}
+function ruleFrom(sel, f) {
+  const i = String(sel).indexOf(":");
+  const kind = sel.slice(0, i), value = sel.slice(i + 1);
+  if (kind === "country") return f.country ? f.country === value : null;
+  if (kind === "ip") return ruleInNet(ruleIp(f.ip), value);
+  return null;
+}
+function ruleParts(rule, f, groups) {
+  const who = ruleAny(rule.who.map((s) => ruleNames(s, f, groups, false)));
+  const except = ruleAny((rule.except || []).map((s) => ruleNames(s, f, groups, false)));
+  const both = who === false || except === true ? false : who === true && except === false ? true : null;
+  const methods = rule.methods || [], from = rule.from || [];
+  const how = methods.length ? ruleAny(methods.map((m) => ruleMethod(m, f.first))) : true;
+  const inside = from.length ? ruleAny(from.map((s) => ruleFrom(s, f))) : true;
+  return { who: both, method: how, from: from.length && rule.from_outside && inside !== null ? !inside : inside };
+}
+function rulePassed(step, f, maxAge, now) {
+  const fresh = (at) => at > 0 && (!maxAge || now <= at + maxAge);
+  if (step === "passkey" && f.first === "passkey" && fresh(f.at)) return true;
+  return Object.keys(f.steps).some((m) => (m === step || (step === "oauth" && m.startsWith("oauth:")))
+    && (m !== f.first || m === "passkey") && fresh(Number(f.steps[m]) || 0));
+}
+// { effect: "none" | "allow" | "passed" | "step" | "block" | "unknown", rule, missing, lacking }
+function decideRules(rules, f, refs, now) {
+  const say = (effect, rule, more) => Object.assign({ effect, rule, missing: [], lacking: "" }, more);
+  for (const rule of rules.rules) {
+    if (rule.enabled === false || !rule.apps.some((a) => a === "*" || refs.includes(a))) continue;
+    const p = ruleParts(rule, f, rules.groups);
+    if (p.who === false || p.method === false || p.from === false) continue;
+    const lacking = ["who", "method", "from"].find((k) => p[k] === null);
+    if (lacking) return say("unknown", rule.id, { lacking });
+    if (rule.action === "allow") return say("allow", rule.id);
+    if (rule.action !== "require") return say("block", rule.id);
+    const steps = rule.steps || [];
+    const missing = steps.filter((s) => !rulePassed(s, f, rule.step_max_age || 0, now));
+    const done = steps.length > 0 && (rule.steps_all ? !missing.length : missing.length < steps.length);
+    return done ? say("passed", rule.id) : say("step", rule.id, { missing });
+  }
+  return say("none", "");
+}
+// ==== end of the decision
+
+const ruleOk = (d) => d.effect === "none" || d.effect === "allow" || d.effect === "passed";
+const RULES_BROKEN = { effect: "unknown", rule: "", missing: [], lacking: "rules" };
+
+// The rules of this run, or null. `broken`: there are some and they cannot be
+// read, so nobody gets past them.
+let rulesRead = { text: "", rules: null };
+function rulesOf(env) {
+  const text = env.FUCF_ACCESS_RULES;
+  if (text === undefined || text === null || text === "") return null;
+  if (rulesRead.text === text) return rulesRead.rules;
+  let rules = null;
+  try {
+    const r = JSON.parse(text);
+    const lists = [r.rules, r.groups].every(Array.isArray)
+      && r.rules.every((x) => x && typeof x.id === "string" && [x.apps, x.who, x.except || [], x.methods || [], x.from || [], x.steps || []].every((l) => Array.isArray(l) && l.every((s) => typeof s === "string")))
+      && r.groups.every((g) => g && Array.isArray(g.members) && g.members.every((s) => typeof s === "string"));
+    if (lists) rules = { rules: r.rules, groups: r.groups, ended: r.ended || {}, enroll: r.enroll || {}, access: String(r.access_client || "fucf-access") };
+  } catch (_) {}
+  rulesRead = { text, rules: rules || { broken: true, rules: [], groups: [], ended: {}, enroll: {}, access: "" } };
+  return rulesRead.rules;
+}
+
+// Whether what was opened at `at` (0: not known) for this user is over: an
+// administrator ended everything the account had open.
+function endedFor(env, userId, at) {
+  const rules = rulesOf(env);
+  const until = rules && Number(rules.ended[userId]);
+  return !!until && !(Number(at) > until);
+}
+
+const rulesName = (rules, kinds) => rules.rules.some((r) => (r.who.concat(r.except || [])).some((s) => kinds.some((k) => s.startsWith(k))))
+  || rules.groups.some((g) => g.members.some((s) => kinds.some((k) => s.startsWith(k))));
+
+// How a session was opened, as the rules name it: firstFactor, and of a QR
+// code which kind ("qr:phone", "qr:code", "qr:auto"; plain "qr": not known).
+function openedBy(sess) {
+  const first = firstFactor(sess.amr) || "";
+  return first === "qr" && sess.qr ? "qr:" + sess.qr : first;
+}
+
+// The steps passed in a session since, with when. (One from before times were
+// kept: when it was opened, so none counts for longer than it should.)
+function stepsOf(sess) {
+  const out = {};
+  for (const m of Array.isArray(sess.mfa_via) ? sess.mfa_via : []) out[m === "backup" ? "totp" : m] = Number(sess.created_at) || 0;
+  return Object.assign(out, sess.steps || {});
+}
+
+// What goes with a code or a refresh token: enough to ask the rules again.
+function signOf(session, request) {
+  const { ip, country } = whereFrom(request);
+  const s = session.sess;
+  // `sid`, `until`: for the sites behind Access, which end with it (one for this request alone ends nothing)
+  return { first: openedBy(s), steps: stepsOf(s), at: Number(s.created_at) || 0, ip, country, sid: famOf(s), until: s.once ? 0 : Number(s.expires_at) || 0 };
+}
+
+// What the rules are asked about. `sign`: see signOf (null: nothing is known).
+async function ruleFacts(env, rules, user, sign) {
+  const s = sign || {};
+  let emails = [], more = false;
+  if (rulesName(rules, ["email:", "domain:"])) {
+    try {
+      const res = await env.AUTH_DB.prepare("SELECT email FROM user_emails WHERE user_id = ? AND verified = 1").bind(user.id).all();
+      emails = ((res && res.results) || []).map((r) => normEmail(r.email));
+    } catch (_) {
+      more = true; // (not read: whatever a rule asks of them is not known)
+    }
+  }
+  return {
+    uid: user.id, first: s.first || "", steps: s.steps || {}, at: Number(s.at) || 0, ip: s.ip || "", country: s.country || "",
+    role: user.role || "user", more, emails,
+  };
+}
+
+// The names an app goes by in the rules. `hint`: for Access, which of its
+// applications the visitor wants (Access checks that itself once more).
+function ruleRefs(rules, clientId, hint) {
+  return ["client:" + clientId].concat(hint && clientId === rules.access ? ["access:" + hint] : []);
+}
+
+// The rules on a user with `sign` for an app: null when they let them in.
+async function ruledOut(env, user, sign, refs) {
+  const rules = rulesOf(env);
+  if (!rules) return null;
+  if (rules.broken) return RULES_BROKEN;
+  const d = decideRules(rules, await ruleFacts(env, rules, user, sign), refs, nowSec());
+  return ruleOk(d) ? null : d;
+}
+
+// The steps this account could take now, of those a rule still wants.
+async function stepsAtHand(env, user, first, missing, all) {
+  const own = [];
+  if (Number(user.totp_enabled) === 1) own.push("totp");
+  if (await env.AUTH_DB.prepare("SELECT id FROM passkeys WHERE user_id = ? LIMIT 1").bind(user.id).first()) own.push("passkey");
+  if (user.password_hash && first !== "password") own.push("password");
+  for (const i of await getUserProviders(env, user.id)) if (first !== "oauth:" + i.provider) own.push("oauth:" + i.provider);
+  const fits = (step) => own.filter((m) => m === step || (step === "oauth" && m.startsWith("oauth:")));
+  const lack = missing.filter((s) => !fits(s).length);
+  const methods = [...new Set(missing.flatMap(fits))];
+  if (methods.includes("totp") && parseList(user.backup_codes).length) methods.splice(methods.indexOf("totp") + 1, 0, "backup");
+  return { methods, lack, can: all ? !lack.length : methods.length > 0 };
+}
+
+// What to do about a decision that does not let a session in: null, or
+// { kind, decision, methods, lack }, with `kind`
+//   "login":  sign in again (nobody can tell how this session was opened),
+//   "mfa":    a step to pass, `methods` are those at hand,
+//   "enroll": the step is not set up, and this account may do so now,
+//   "lack":   the step is not set up, and may not be now,
+//   "ruled":  refused.
+async function ruleKind(env, session, d) {
+  if (!d) return null;
+  if (d.effect === "unknown") return { kind: d.lacking === "method" ? "login" : "ruled", decision: d };
+  if (d.effect !== "step") return { kind: "ruled", decision: d };
+  const rules = rulesOf(env);
+  const rule = rules.rules.find((r) => r.id === d.rule) || {};
+  const user = await fullUser(env, session.user.id);
+  if (!user) return { kind: "login", decision: d };
+  const at = await stepsAtHand(env, user, firstFactor(session.sess.amr), d.missing, !!rule.steps_all);
+  if (at.can) return { kind: "mfa", decision: d, methods: at.methods, lack: [] };
+  return { kind: maySetUp(env, session) ? "enroll" : "lack", decision: d, methods: [], lack: at.lack };
+}
+
+// Whether an account that lacks the step a rule asks for may set one up in
+// this session. A password alone must not do, or whoever stole one would
+// just set up the second step themselves: it takes a passkey or an
+// authenticator code already, or an administrator who opened the time for it.
+function maySetUp(env, session) {
+  const rules = rulesOf(env);
+  if (!rules) return true;
+  const steps = stepsOf(session.sess);
+  return firstFactor(session.sess.amr) === "passkey" || !!steps.passkey || !!steps.totp || Number(rules.enroll[session.user.id]) > nowSec();
+}
+
+// This service's own pages under the rules (the app "auth").
+async function ownGate(request, env, session) {
+  return ruleKind(env, session, await ruledOut(env, session.user, signOf(session, request), [RULES_AUTH]));
+}
+
+// Before anything that changes how the account can sign in, or that an
+// administrator does here: every rule on this account must be met, whatever
+// app it is for. Otherwise a sign-in that a rule holds back from one app
+// could make itself another way in. `adding`: a new step is set up, which an
+// account without one may do when maySetUp says so.
+async function strictGate(request, env, session, adding = false) {
+  const rules = rulesOf(env);
+  if (!rules) return null;
+  if (rules.broken) return { kind: "ruled", decision: RULES_BROKEN };
+  const facts = await ruleFacts(env, rules, session.user, signOf(session, request));
+  const named = [...new Set(rules.rules.flatMap((r) => r.apps))].filter((a) => a !== "*");
+  const apps = [[RULES_AUTH], ["client:"]].concat(named.filter((a) => a !== RULES_AUTH).map((a) => (a.startsWith("access:") ? ["client:" + rules.access, a] : [a])));
+  let first = null;
+  const says = async (d, own) => {
+    if (ruleOk(d)) return null;
+    const rule = rules.rules.find((r) => r.id === d.rule) || {};
+    // (kept out of an app however they sign in and wherever they are: nothing
+    // here gets around that. These pages themselves are kept shut.)
+    if (!own && rule.action === "block" && !(rule.methods || []).length && !(rule.from || []).length) return null;
+    const g = await ruleKind(env, session, d);
+    return g.kind === "enroll" && adding ? null : g;
+  };
+  for (const refs of apps) {
+    const own = refs[0] === RULES_AUTH;
+    const found = [await says(decideRules(rules, facts, refs, nowSec()), own)];
+    // what is asked for in other places holds here too: what is set up here
+    // would count there
+    for (const r of rules.rules) {
+      const anywhere = decideRules({ rules: [Object.assign({}, r, { from: [] })], groups: rules.groups }, facts, refs, nowSec());
+      if (anywhere.effect === "none") continue;
+      if (r.action === "require") found.push(await says(anywhere, own));
+      if (!(r.from || []).length) break;
+    }
+    for (const g of found.filter(Boolean)) {
+      if (g.kind !== "mfa") return g;
+      first = first || g;
+    }
+  }
+  return first;
+}
+
+// A request for a step in front of a page of our own, kept like an app's: the
+// page for the second step then answers it the same way.
+async function askStep(env, back, strict) {
+  const id = randomToken(18);
+  await env.AUTH_KV.put("pending_auth:" + id, JSON.stringify({ own: back, strict: !!strict }), { expirationTtl: STATE_TTL });
+  return "/mfa?pending=" + encodeURIComponent(id);
+}
+
+// The answer to a page load that a gate above stops.
+async function ownPageStopped(request, env, url, session, g, back, strict) {
+  ruleNote(env, request, { what: g.kind === "mfa" || g.kind === "login" ? "step" : "refused", session, app: RULES_AUTH, g });
+  if (g.kind === "login") return Response.redirect(url.origin + "/login?error=rule_sign_in_again&return_to=" + encodeURIComponent(back), 302);
+  if (g.kind === "mfa") return Response.redirect(url.origin + (await askStep(env, back, strict)), 302);
+  return htmlResponse(renderRuledPage({ user: session.user, g, again: back, csrfToken: session.sess.csrf_token || "" }), 403);
+}
+
+// The same for a request of a page's script.
+async function ownCallStopped(request, env, session, g, back) {
+  ruleNote(env, request, { what: g.kind === "mfa" || g.kind === "login" ? "step" : "refused", session, app: RULES_AUTH, g });
+  const error = { login: "rule_sign_in_again", mfa: "rule_step_first", enroll: "rule_step_missing", lack: "rule_step_missing" }[g.kind] || "rule_refused";
+  return jsonResponse(Object.assign({ error }, g.kind === "mfa" ? { redirect: await askStep(env, back, true) } : {}), 403);
+}
+
+// The claim `fucf` in the ID tokens of fucf's own apps: what the edge and the
+// panel ask the rules with at every request (`Sign` in rules.rs).
+async function signClaim(env, user, sign) {
+  if (!sign || (!sign.first && !sign.sid)) return {};
+  const emails = (await verifiedEmails(env, user.id)).map(normEmail);
+  const primary = normEmail(user.email);
+  const rules = rulesOf(env);
+  const kept = emails.length < 2 || (rules && rulesName(rules, ["email:", "domain:"])) ? emails.slice(0, RULES_EMAILS_KEPT) : emails.filter((e) => e === primary);
+  return { fucf: Object.assign({ first: sign.first, steps: sign.steps || {}, at: Number(sign.at) || 0, sid: sign.sid || "", until: Number(sign.until) || 0, role: user.role || "user", emails: kept }, kept.length < emails.length ? { more: true } : {}) };
+}
+
+// A line for the decision log of the node this runs on (it takes the header
+// off the answer, see NOTE_HEADER in rules.rs). Only while there are rules.
+function ruleNote(env, request, { what, session, user, sign, app, g, why }) {
+  if (!env.RULE_NOTES) return;
+  const u = user || session.user;
+  const s = sign || signOf(session, request);
+  const d = g && g.decision;
+  env.RULE_NOTES.push({
+    what, uid: u.id, name: u.email || u.username || "", app, first: s.first || "", steps: Object.keys(s.steps || {}),
+    rule: d ? d.rule : "", why: why || (!d ? "" : d.effect === "unknown" ? "unknown:" + d.lacking : g.kind === "lack" || g.kind === "enroll" ? "none" : d.effect),
+    ip: s.ip || "", country: s.country || "", ua: (request.headers.get("user-agent") || "").slice(0, 200),
+  });
+}
+
+const STEP_NAMES = {
+  totp: ["验证器应用的 6 位数字", "a code from an authenticator app"],
+  passkey: ["通行密钥", "a passkey"],
+  password: ["密码", "the password"],
+  oauth: ["已绑定的第三方账号", "a linked provider account"],
+};
+function stepName(step, providers = []) {
+  if (STEP_NAMES[step]) return STEP_NAMES[step];
+  const id = String(step).replace(/^oauth:/, "");
+  const name = (providers.find((p) => p.id === id) || {}).name || id;
+  return [`已绑定的 ${name} 账号`, `the linked ${name} account`];
+}
+
+// Refused by a rule: what is the matter, and what the person can do.
+function renderRuledPage({ client = null, user, g, again = "", csrfToken, pendingId = "", once = false, providers = [] }) {
+  const d = g.decision;
+  const lack = (g.lack || []).map((s) => stepName(s, providers));
+  const zh = lack.map((x) => x[0]).join("、"), en = lack.map((x) => x[1]).join(", ");
+  const text = g.kind === "lack" || g.kind === "enroll"
+    ? [`这里的登录规则要求再通过一项验证：${zh}，而你的账户还没有设置它。为了防止别人拿到密码后自己加一个，这里不能直接设置。请联系管理员，让他在面板的 Access 里给你的账户开放设置时间，或者换用通行密钥登录后再设置。`,
+      `A sign-in rule asks for one more check here: ${en}, and your account has not set it up. So that a stolen password is not enough to add one, it cannot be set up right here. Ask an administrator to open the time for it for your account (in the panel, under Access), or sign in with a passkey and set it up then.`]
+    : d.effect === "unknown"
+      ? ["这里的登录规则要看你所在的位置或账户信息，而现在无法确定，所以没有放行。换个网络再试，或联系管理员。", "A sign-in rule here depends on where you are or on your account, and that cannot be told now, so you were not let in. Try another network, or ask an administrator."]
+      : ["登录规则不允许你的账户以这种方式进入。换一种登录方式，或联系管理员。", "The sign-in rules do not let your account in this way. Sign in another way, or ask an administrator."];
+  const back = pendingId ? "/authorize?pending=" + encodeURIComponent(pendingId) : again || "/account";
+  const body = `
+<div class="login">
+  ${client ? `<div class="app"><i>${escapeHtml(String(client.name || "?").slice(0, 1).toUpperCase())}</i><div><b>${escapeHtml(client.name)}</b><br><small style="color:var(--sub)">${escapeHtml(user.email || user.username || "")}</small></div></div>` : ""}
+  <h1>${t("登录规则没有放行", "Not let in by a sign-in rule")}</h1>
+  <p class="sub">${t(escapeHtml(text[0]), escapeHtml(text[1]))}</p>
+  <div class="stack">
+    <a class="btn pri wide-btn" href="/login?return_to=${encodeURIComponent(back)}${once ? "&once=1" : ""}">${t("换一种方式登录", "Sign in another way")}</a>
+    <form method="POST" action="/logout">
+      <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+      ${once ? `<input type="hidden" name="pending_id" value="${escapeHtml(pendingId)}">` : ""}
+      <button type="submit" class="wide-btn">${t("退出登录", "Sign out")}</button>
+    </form>
+  </div>
+</div>`;
+  return renderShell("登录规则没有放行 Not let in", body);
+}
+
+// Whether a rule names this address or its domain: then it does not come off
+// the account by the account's own hand, or a rule on it would no longer hold.
+function ruleNamesEmail(env, email) {
+  const rules = rulesOf(env);
+  if (!rules) return false;
+  const e = normEmail(email);
+  const says = (s) => s === "email:" + e || s === "domain:" + e.slice(e.lastIndexOf("@") + 1);
+  return rules.broken || rules.rules.some((r) => r.who.concat(r.except || []).some(says)) || rules.groups.some((g) => g.members.some(says));
 }
 
 // ---- Who may use an app, how they sign in to it, and the second step ----
@@ -2563,8 +3063,9 @@ async function mfaNeeded(env, user, sess, policy) {
 
 // What stands between a signed-in session and this app: null when nothing.
 // `kind`: "login" (signed in a way the app does not take), "denied" (not on
-// its list) or "mfa" (the second step is still to come).
-async function policyGate(env, client, session) {
+// its list), "mfa" (the second step is still to come) or, after what the app
+// itself says, what fucf's sign-in rules say (see ruleKind; `rule`).
+async function policyGate(request, env, client, session, hint = "") {
   if (!client) return null;
   const policy = clientPolicy(client);
   if (!methodIn(policy.loginMethods, firstFactor(session.sess.amr))) return { kind: "login", policy };
@@ -2572,13 +3073,19 @@ async function policyGate(env, client, session) {
   if (!user) return { kind: "login", policy };
   if (!(await accessAllowed(env, client, user))) return { kind: "denied", policy };
   if (await mfaNeeded(env, user, session.sess, policy)) return { kind: "mfa", policy };
-  return null;
+  const rules = rulesOf(env);
+  if (!rules) return null;
+  const refs = ruleRefs(rules, client.client_id, hint);
+  const g = await ruleKind(env, session, await ruledOut(env, user, signOf(session, request), refs));
+  if (g) ruleNote(env, request, { what: g.kind === "mfa" || g.kind === "login" ? "step" : "refused", session, app: refs[refs.length - 1], g });
+  return g && Object.assign(g, { policy, rule: true });
 }
 
 // The second step done: remembered on the session for every app after it.
-async function markMfa(env, session, method) {
+async function markMfa(env, session, method, request = null) {
   const sess = session.sess;
   const via = new Set(Array.isArray(sess.mfa_via) ? sess.mfa_via : []);
+  sess.steps = Object.assign(stepsOf(sess), { [method === "backup" ? "totp" : method]: nowSec() });
   via.add(method);
   sess.mfa_via = [...via];
   const amr = Array.isArray(sess.amr) ? sess.amr.slice() : [];
@@ -2589,6 +3096,7 @@ async function markMfa(env, session, method) {
   const now = Math.floor(Date.now() / 1000);
   const ttl = Math.max(60, (sess.expires_at || now + SESSION_TTL) - now);
   await env.AUTH_KV.put("session:" + session.sid, JSON.stringify(sess), { expirationTtl: ttl });
+  if (request) ruleNote(env, request, { what: "passed", session, app: "" });
 }
 
 // ---- TOTP (RFC 6238: 30 seconds, 6 digits, SHA-1) and backup codes ----
@@ -2753,20 +3261,40 @@ async function pendingFor(env, pendingId) {
   return client ? { pending, client } : null;
 }
 
+// The second step a waiting request is for: of an app, or of a page of our own
+// (askStep). `methods`: what this session may show now, for the app's own
+// second step and then for the sign-in rules; `taken`: what is accepted.
+// Null when there is no such request (any more).
+async function stepFor(request, env, session, pendingId) {
+  if (!pendingId) return null;
+  const own = await env.AUTH_KV.get("pending_auth:" + pendingId, { type: "json" });
+  const p = own && own.own ? { pending: own, client: null } : await pendingFor(env, pendingId);
+  if (!p) return null;
+  const user = await fullUser(env, session.user.id);
+  if (!user) return null;
+  const policy = p.client && clientPolicy(p.client);
+  const theirs = p.client ? await secondFactors(env, user, firstFactor(session.sess.amr), policy) : [];
+  const out = { client: p.client, user, rule: false, methods: theirs, taken: theirs, lack: [],
+    canEnroll: !!p.client && Number(user.totp_enabled) !== 1 && methodIn(policy.mfaMethods, "totp") };
+  if (!rulesOf(env) || (p.client && (await mfaNeeded(env, user, session.sess, policy)))) return out;
+  const g = p.client ? await policyGate(request, env, p.client, session, p.pending.hint)
+    : p.pending.strict ? await strictGate(request, env, session) : await ownGate(request, env, session);
+  if (!g || !(g.kind === "mfa" || g.kind === "enroll")) return out;
+  const at = g.methods || [];
+  return Object.assign(out, { rule: true, methods: at, taken: [...new Set(theirs.concat(at))], lack: g.lack || [],
+    canEnroll: g.kind === "enroll" && g.lack.includes("totp") });
+}
+
 async function handleMfaPage(request, env, url) {
   const pendingId = url.searchParams.get("pending") || "";
   const session = await getSession(request, env, pendingId);
   if (!session) return Response.redirect(url.origin + "/authorize?pending=" + encodeURIComponent(pendingId), 302);
-  const p = await pendingFor(env, pendingId);
+  const p = await stepFor(request, env, session, pendingId);
   if (!p) return jsonResponse({ error: "invalid_request", error_description: "Expired authorization request" }, 400);
-  const policy = clientPolicy(p.client);
-  const user = await fullUser(env, session.user.id);
-  const methods = await secondFactors(env, user, firstFactor(session.sess.amr), policy);
   const providers = await listConfiguredOAuthProviders(env);
   return htmlResponse(renderMfaPage({
-    client: p.client, user, methods, providers, pendingId,
-    canEnroll: Number(user.totp_enabled) !== 1 && methodIn(policy.mfaMethods, "totp"),
-    csrfToken: session.sess.csrf_token || "",
+    client: p.client, user: p.user, methods: p.methods, providers, pendingId, rule: p.rule, lack: p.lack,
+    canEnroll: p.canEnroll, csrfToken: session.sess.csrf_token || "",
   }));
 }
 
@@ -2775,13 +3303,11 @@ async function handleMfaVerify(request, env, url) {
   const gate = await sessionForPost(request, env, url, true);
   if (gate.error) return gate.error;
   const { session, body } = gate;
-  const p = await pendingFor(env, String(body.pending_id || ""));
+  const p = await stepFor(request, env, session, String(body.pending_id || ""));
   if (!p) return jsonResponse({ error: "invalid_request" }, 400);
-  const policy = clientPolicy(p.client);
-  const user = await fullUser(env, session.user.id);
+  const user = p.user;
   const method = String(body.method || "");
-  const offered = await secondFactors(env, user, firstFactor(session.sess.amr), policy);
-  if (!["totp", "backup", "password"].includes(method) || !offered.includes(method)) {
+  if (!["totp", "backup", "password"].includes(method) || !p.taken.includes(method)) {
     return jsonResponse({ error: "method_not_allowed" }, 400);
   }
   if (await mfaLocked(env, user.id)) return jsonResponse({ error: "mfa_locked" }, 429);
@@ -2791,7 +3317,7 @@ async function handleMfaVerify(request, env, url) {
     return jsonResponse({ error: method === "password" ? "Invalid credentials" : "invalid_code" }, 401);
   }
   await env.AUTH_KV.delete("mfa_fail:" + user.id);
-  await markMfa(env, session, method);
+  await markMfa(env, session, method, request);
   return jsonResponse({ ok: true, redirect: "/authorize?pending=" + encodeURIComponent(String(body.pending_id)) });
 }
 
@@ -2826,17 +3352,15 @@ async function handleMfaPasskeyFinish(request, env, url) {
   const gate = await sessionForPost(request, env, url, true);
   if (gate.error) return gate.error;
   const { session, body } = gate;
-  const p = await pendingFor(env, String(body.pending_id || ""));
+  const p = await stepFor(request, env, session, String(body.pending_id || ""));
   if (!p) return jsonResponse({ error: "invalid_request" }, 400);
-  const user = await fullUser(env, session.user.id);
-  const offered = await secondFactors(env, user, firstFactor(session.sess.amr), clientPolicy(p.client));
-  if (!offered.includes("passkey")) return jsonResponse({ error: "method_not_allowed" }, 400);
+  if (!p.taken.includes("passkey")) return jsonResponse({ error: "method_not_allowed" }, 400);
   const checked = await checkPasskeyAssertion(env, body, "mfa");
   if (checked.error) return checked.error;
   if (checked.chal.sid !== session.sid || checked.pk.user_id !== session.user.id) {
     return jsonResponse({ error: "passkey not registered" }, 401);
   }
-  await markMfa(env, session, "passkey");
+  await markMfa(env, session, "passkey", request);
   return jsonResponse({ ok: true, redirect: "/authorize?pending=" + encodeURIComponent(String(body.pending_id)) });
 }
 
@@ -2847,6 +3371,8 @@ async function handleTotpSetup(request, env, url) {
   const gate = await sessionForPost(request, env, url, true);
   if (gate.error) return gate.error;
   const { session } = gate;
+  const ruled = await strictGate(request, env, session, true);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const user = await fullUser(env, session.user.id);
   if (Number(user.totp_enabled) === 1) return jsonResponse({ error: "totp_already_enabled" }, 409);
   const secret = base32Encode(crypto.getRandomValues(new Uint8Array(20)));
@@ -2861,6 +3387,8 @@ async function handleTotpConfirm(request, env, url) {
   const gate = await sessionForPost(request, env, url, true);
   if (gate.error) return gate.error;
   const { session, body } = gate;
+  const ruled = await strictGate(request, env, session, true);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const user = await fullUser(env, session.user.id);
   if (Number(user.totp_enabled) === 1) return jsonResponse({ error: "totp_already_enabled" }, 409);
   const setup = await env.AUTH_KV.get("totp_setup:" + user.id, { type: "json" });
@@ -2877,7 +3405,7 @@ async function handleTotpConfirm(request, env, url) {
   await env.AUTH_KV.delete("totp_setup:" + user.id);
   await env.AUTH_KV.delete("mfa_fail:" + user.id);
   await env.AUTH_KV.put("totp_last:" + user.id, String(step), { expirationTtl: 120 });
-  await markMfa(env, session, "totp");
+  await markMfa(env, session, "totp", request);
   const pendingId = String(body.pending_id || "");
   return jsonResponse({ ok: true, backup_codes: codes, redirect: pendingId ? "/authorize?pending=" + encodeURIComponent(pendingId) : "/account" });
 }
@@ -2887,6 +3415,8 @@ async function handleTotpDisable(request, env, url) {
   const gate = await sessionForPost(request, env, url);
   if (gate.error) return gate.error;
   const { session, body } = gate;
+  const ruled = await strictGate(request, env, session);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const user = await fullUser(env, session.user.id);
   if (Number(user.totp_enabled) !== 1) return jsonResponse({ ok: true });
   const err = await checkAnyCode(env, user, body.code);
@@ -2901,6 +3431,8 @@ async function handleBackupRegenerate(request, env, url) {
   const gate = await sessionForPost(request, env, url);
   if (gate.error) return gate.error;
   const { session, body } = gate;
+  const ruled = await strictGate(request, env, session);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const user = await fullUser(env, session.user.id);
   if (Number(user.totp_enabled) !== 1) return jsonResponse({ error: "totp_not_enabled" }, 409);
   const err = await checkAnyCode(env, user, body.code);
@@ -2917,6 +3449,8 @@ async function handleMfaAlways(request, env, url) {
   const gate = await sessionForPost(request, env, url);
   if (gate.error) return gate.error;
   const { session, body } = gate;
+  const ruled = await strictGate(request, env, session);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const user = await fullUser(env, session.user.id);
   const on = body.on === true || body.on === "1" || body.on === 1;
   if (on && Number(user.totp_enabled) !== 1) {
@@ -2978,17 +3512,23 @@ function clientPolicyUpdate(body, existing) {
 
 // The second step of a sign-in to an app: whatever this user has that the
 // app takes, or setting up an authenticator app when they have nothing.
-function renderMfaPage({ client, user, methods, providers, pendingId, canEnroll, csrfToken }) {
+function renderMfaPage({ client, user, methods, providers, pendingId, canEnroll, csrfToken, rule = false, lack = [] }) {
   const has = (m) => methods.includes(m);
   const oauth = methods.filter((m) => m.startsWith("oauth:")).map((m) => m.slice(6));
   const names = Object.fromEntries(providers.map((p) => [p.id, p.name]));
   const back = `/authorize?pending=${encodeURIComponent(pendingId)}`;
   const nothing = !methods.length;
+  // (a page of our own has no app)
+  const app = (client && client.name) || "fucloudflare Auth";
+  const wants = lack.map((s) => stepName(s, providers));
   const body = `
 <div class="login">
-  <div class="app"><i>${escapeHtml(String(client.name || "?").slice(0, 1).toUpperCase())}</i><div><b>${escapeHtml(client.name)}</b><br><small style="color:var(--sub)">${escapeHtml(user.email || user.username || "")}</small></div></div>
+  <div class="app"><i>${escapeHtml(String(app).slice(0, 1).toUpperCase())}</i><div><b>${escapeHtml(app)}</b><br><small style="color:var(--sub)">${escapeHtml(user.email || user.username || "")}</small></div></div>
   <h1>${t("两步验证", "Two-step verification")}</h1>
-  <p class="sub">${nothing
+  <p class="sub">${rule && nothing && !canEnroll
+    ? t(`登录规则要求再通过一项验证：${escapeHtml(wants.map((x) => x[0]).join("、"))}。你的账户现在可以设置它，请到账户页添加后再试。`, `A sign-in rule asks for one more check: ${escapeHtml(wants.map((x) => x[1]).join(", "))}. Your account may set it up now: add it on your account page, then try again.`)
+    : rule && !nothing ? t("登录规则要求再通过一项验证，确认是你本人。", "A sign-in rule asks for one more check, to confirm it is you.")
+    : nothing
     ? (canEnroll
       ? t("这个应用要求两步验证。先给你的账户设置一个验证器应用（如 Google Authenticator、1Password），之后每次登录输入它生成的 6 位数字。", "This app asks for a second step. Set up an authenticator app (Google Authenticator, 1Password…) for your account; after that, sign-ins ask for the 6 digits it shows.")
       : t("这个应用要求两步验证，但你的账户还没有它接受的验证方式。去账户页添加一个通行密钥后再试。", "This app asks for a second step, and your account has none it takes yet. Add a passkey on your account page, then try again."))
@@ -3201,7 +3741,12 @@ const ADMIN_HINT_EN = "No administrator is on the list; administrators still get
 
 // ---- OAuth2 / OIDC Core Logic ----
 
-async function issueAuthCodeAndRedirect(env, pending, userId, { amr, code: opened }) {
+async function issueAuthCodeAndRedirect(request, env, pending, session) {
+  const { amr, code: opened } = session.sess;
+  const userId = session.user.id;
+  const rules = rulesOf(env);
+  // (Access keeps its own line of who came in to which of its applications)
+  if (rules && !(pending.hint && pending.client_id === rules.access)) ruleNote(env, request, { what: "in", session, app: "client:" + pending.client_id });
   const code = randomToken(32);
   const now = Math.floor(Date.now() / 1000);
   await env.AUTH_KV.put(
@@ -3217,6 +3762,9 @@ async function issueAuthCodeAndRedirect(env, pending, userId, { amr, code: opene
       code_challenge_method: pending.code_challenge_method || null,
       auth_time: now,
       amr: amr || ["pwd"],
+      // for the sign-in rules, asked again when the code is traded
+      sign: signOf(session, request),
+      ...(pending.hint ? { hint: pending.hint } : {}),
       ...(opened ? { opened } : {}),
     }),
     { expirationTtl: CODE_TTL }
@@ -3241,6 +3789,8 @@ async function handleAuthorize(request, env, url) {
   if (pendingId) {
     params = await env.AUTH_KV.get("pending_auth:" + pendingId, { type: "json" });
     if (!params) return jsonResponse({ error: "invalid_request", error_description: "Expired authorization request" }, 400);
+    // a page of our own that a step stood in front of (askStep)
+    if (params.own) return Response.redirect(url.origin + safeReturnTo(params.own), 302);
   } else {
     const responseType = sp.get("response_type");
     const clientId = sp.get("client_id");
@@ -3285,6 +3835,9 @@ async function handleAuthorize(request, env, url) {
       nonce,
       prompt,
     };
+    // which Access application the visitor is on the way to, for the rules
+    const hint = sp.get("fucf_app") || "";
+    if (/^[A-Za-z0-9_.-]{1,80}$/.test(hint)) params.hint = hint;
     // prompt=none asks for no page at all, so it goes with no other value
     const prompts = promptsOf(params);
     if (prompts.has("none") && prompts.size > 1) {
@@ -3340,18 +3893,21 @@ async function handleAuthorize(request, env, url) {
   }
 
   // the app's own rules: how one signs in to it, who may, the second step
-  const blocked = await policyGate(env, client, session);
+  const blocked = await policyGate(request, env, client, session, params.hint);
   if (blocked) {
     if (prompts.has("none")) {
-      return errorBack({ login: "login_required", denied: "access_denied", mfa: "interaction_required" }[blocked.kind]);
+      return errorBack({ login: "login_required", mfa: "interaction_required", enroll: "interaction_required" }[blocked.kind] || "access_denied");
     }
     await keep();
     if (blocked.kind === "login") {
       const providers = await listConfiguredOAuthProviders(env);
-      return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, appName, once, canQr: !params.relogin, checks: env.SIGN_IN_CHECK === "on", errorMsg: "login_method_not_allowed" }));
+      return htmlResponse(renderLoginPage({ providers, pendingId, canRegister: await registrationOpen(env), allowed, appName, once, canQr: !params.relogin, checks: env.SIGN_IN_CHECK === "on", errorMsg: blocked.rule ? "rule_sign_in_again" : "login_method_not_allowed" }));
     }
     if (blocked.kind === "denied") {
       return htmlResponse(renderDeniedPage({ client, user: session.user, pendingId, csrfToken: session.sess.csrf_token || "", once }), 403);
+    }
+    if (blocked.kind === "ruled" || blocked.kind === "lack") {
+      return htmlResponse(renderRuledPage({ client, user: session.user, g: blocked, pendingId, csrfToken: session.sess.csrf_token || "", once, providers: await listConfiguredOAuthProviders(env) }), 403);
     }
     return Response.redirect(url.origin + "/mfa?pending=" + encodeURIComponent(pendingId), 302);
   }
@@ -3370,7 +3926,7 @@ async function handleAuthorize(request, env, url) {
     if (!(await spend())) {
       return jsonResponse({ error: "invalid_request", error_description: "pending_id already used" }, 400);
     }
-    return endOnce(env, session, url, await issueAuthCodeAndRedirect(env, params, session.user.id, session.sess));
+    return endOnce(env, session, url, await issueAuthCodeAndRedirect(request, env, params, session));
   }
 
   // prompt=none cannot show the screen: the app hears that it needs a yes
@@ -3424,7 +3980,7 @@ async function handleAuthorizeConsent(request, env, url) {
   if (!redirectsOf(consentClient).includes(pending.redirect_uri)) {
     return jsonResponse({ error: "invalid_request", error_description: "redirect_uri not registered" }, 400);
   }
-  if (!(await answersRelogin(pending, session)) || (await policyGate(env, consentClient, session))) {
+  if (!(await answersRelogin(pending, session)) || (await policyGate(request, env, consentClient, session, pending.hint))) {
     return jsonResponse({ error: "access_denied", redirect: "/authorize?pending=" + encodeURIComponent(pendingId) }, 403);
   }
   if (!(await consumeSingleUseToken(env, "pending_auth:" + pendingId, STATE_TTL))) {
@@ -3445,7 +4001,7 @@ async function handleAuthorizeConsent(request, env, url) {
     "INSERT OR REPLACE INTO consents (id, user_id, client_id, scope, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
   ).bind(consentId, session.user.id, pending.client_id, pending.scope, now, now).run();
 
-  const res = await issueAuthCodeAndRedirect(env, pending, session.user.id, session.sess);
+  const res = await issueAuthCodeAndRedirect(request, env, pending, session);
   if (session.sess.once) return endOnce(env, session, url, res);
   // "remember in this browser": a row the account page can list and revoke,
   // and a cookie (only on this browser, only sent to /authorize) holding it
@@ -3496,7 +4052,8 @@ async function userClaims(env, user, scope) {
 // trip to the database's primary instead of two. Null when it was spent
 // already: nothing is issued then. `opened`: the fixed QR code the sign-in was
 // made with, if any; the tokens carry it and end with it (see codeEnded).
-async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime, amr, spend = null, opened = null) {
+// `sign`, `hint`: for the sign-in rules (see signOf), carried on by both tokens.
+async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime, amr, spend = null, opened = null, sign = null, hint = "") {
   const now = Math.floor(Date.now() / 1000);
   const jti = randomToken(16);
 
@@ -3509,6 +4066,7 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
     jti,
     scope,
     role: user.role || "user",
+    ...(sign ? { sg: signPart(env, sign, hint) } : {}),
     ...(opened ? { opened } : {}),
   };
   const accessToken = await signJwt(env, accessPayload);
@@ -3524,6 +4082,7 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
     // the access token's hash (OIDC Core 3.3.2.11): left half of its SHA-256
     at_hash: b64uEncode((await sha256(accessToken)).slice(0, 16)),
     ...(await userClaims(env, user, scope)),
+    ...(FUCF_CLIENTS.includes(clientId) ? await signClaim(env, user, sign) : {}),
   };
   if (nonce) idPayload.nonce = nonce;
   const idToken = await signJwt(env, idPayload);
@@ -3546,7 +4105,7 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
   }
   await env.AUTH_KV.put(
     "refresh:" + refreshHash,
-    JSON.stringify({ jti: refreshJti, user_id: user.id, client_id: clientId, scope, expires_at: now + REFRESH_TTL, ...(opened ? { opened } : {}) }),
+    JSON.stringify({ jti: refreshJti, user_id: user.id, client_id: clientId, scope, expires_at: now + REFRESH_TTL, ...(sign ? { sign } : {}), ...(hint ? { hint } : {}), ...(opened ? { opened } : {}) }),
     { expirationTtl: REFRESH_TTL }
   );
   if (!spend) await noted.run();
@@ -3559,6 +4118,27 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
     expires_in: ACCESS_TTL,
     scope,
   };
+}
+
+// What an access token says of the sign-in, for /userinfo to ask the rules
+// with. Where it was made from only while a rule asks: apps can read this.
+function signPart(env, s, hint) {
+  const rules = rulesOf(env);
+  const where = rules && rules.rules.some((r) => (r.from || []).length);
+  return Object.assign({ f: s.first, s: s.steps, t: s.at }, where ? { i: s.ip, c: s.country } : {}, hint ? { h: hint } : {});
+}
+
+// Whether the sign-in a token or code stands on still counts under the rules;
+// notes a no. `at`: when it was made, where the sign-in itself says nothing.
+async function signRefused(request, env, user, clientId, sign, hint, at) {
+  const rules = rulesOf(env);
+  if (!rules) return false;
+  const refs = ruleRefs(rules, clientId, hint);
+  const over = endedFor(env, user.id, (sign && sign.at) || at || 0);
+  const d = over ? null : await ruledOut(env, user, sign, refs);
+  if (!over && !d) return false;
+  ruleNote(env, request, { what: "refused", user, sign: sign || {}, app: refs[refs.length - 1], g: d && { kind: "", decision: d }, why: over ? "ended" : "" });
+  return true;
 }
 
 async function handleToken(request, env, url) {
@@ -3624,6 +4204,7 @@ async function handleToken(request, env, url) {
         .bind(codeData.user_id).first();
       if (!user) return jsonResponse({ error: "invalid_grant", error_description: "user not found" }, 400);
       if (await codeEnded(env, codeData.opened)) return jsonResponse({ error: "invalid_grant", error_description: "session ended" }, 400);
+      if (await signRefused(request, env, user, effectiveClientId, codeData.sign, codeData.hint, codeData.auth_time)) return jsonResponse({ error: "invalid_grant", error_description: "refused by a sign-in rule" }, 400);
       return null;
     })();
     if (refusal) {
@@ -3634,7 +4215,7 @@ async function handleToken(request, env, url) {
     const tokens = await mintTokenSet(env, issuer, user, effectiveClientId, codeData.scope, codeData.nonce, codeData.auth_time, codeData.amr, {
       jti: "auth_code:" + code,
       ttl: CODE_TTL,
-    }, codeData.opened);
+    }, codeData.opened, codeData.sign, codeData.hint);
     return tokens ? jsonResponse(tokens) : used();
   }
 
@@ -3674,8 +4255,11 @@ async function handleToken(request, env, url) {
     if (!(await accessAllowed(env, rtClient, user))) {
       return jsonResponse({ error: "invalid_grant", error_description: "access_revoked" }, 400);
     }
+    if (await signRefused(request, env, user, rtData.client_id, rtData.sign, rtData.hint, 0)) {
+      return jsonResponse({ error: "invalid_grant", error_description: "refused by a sign-in rule" }, 400);
+    }
 
-    const tokens = await mintTokenSet(env, issuer, user, rtData.client_id, rtData.scope, null, null, ["rt"], null, rtData.opened);
+    const tokens = await mintTokenSet(env, issuer, user, rtData.client_id, rtData.scope, null, null, ["rt"], null, rtData.opened, rtData.sign, rtData.hint);
     return jsonResponse(tokens);
   }
 
@@ -3719,6 +4303,10 @@ async function handleUserinfo(request, env) {
   const user = await env.AUTH_DB.prepare("SELECT id, email, username, name, picture, role FROM users WHERE id = ?")
     .bind(payload.sub).first();
   if (!user) return jsonResponse({ error: "invalid_token" }, 401);
+  const sg = payload.sg;
+  if (await signRefused(request, env, user, payload.aud, sg && { first: sg.f, steps: sg.s, at: sg.t, ip: sg.i, country: sg.c }, sg && sg.h, payload.iat)) {
+    return jsonResponse({ error: "invalid_token" }, 401, { "www-authenticate": 'Bearer error="invalid_token"' });
+  }
   return jsonResponse({ sub: user.id, ...(await userClaims(env, user, payload.scope)) });
 }
 
@@ -3829,6 +4417,8 @@ async function handlePasskeyLoginFinish(request, env, url) {
 async function handlePasskeyRegisterBegin(request, env, url) {
   const session = await getSession(request, env);
   if (!session) return jsonResponse({ error: "unauthorized" }, 401);
+  const ruled = await strictGate(request, env, session, true);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
 
   const challenge = randomToken(32);
   const challengeId = randomToken(18);
@@ -3864,6 +4454,8 @@ async function handlePasskeyRegisterFinish(request, env) {
   if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
     return jsonResponse({ error: "invalid_csrf_token" }, 403);
   }
+  const ruled = await strictGate(request, env, session, true);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const chalId = body.challenge_id;
   if (!chalId || !body.response) return jsonResponse({ error: "invalid_request" }, 400);
   const chal = await env.AUTH_KV.get("webauthn_chal:" + chalId, { type: "json" });
@@ -3938,6 +4530,14 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
   // sign-in of its own: nothing is linked to the account open here, if any
   const { once, error } = await onceFor(env, mfaPending ? "" : url.searchParams.get("once"), returnTo);
   if (error) return error;
+  // A session the rules want more of links nothing to its account: it is told
+  // so when it came to link (?link=1), and else this is a sign-in of its own.
+  let links = !!session && !mfaPending && !once;
+  const ruled = links ? await strictGate(request, env, session, true) : null;
+  if (ruled) {
+    if (url.searchParams.get("link") === "1") return ownPageStopped(request, env, url, session, ruled, "/account", true);
+    links = false;
+  }
   await env.AUTH_KV.put(
     "oauth_state:" + state,
     JSON.stringify({
@@ -3946,7 +4546,7 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
       provider: providerId,
       return_to: returnTo,
       once,
-      link_user_id: session && !mfaPending && !once ? session.user.id : null,
+      link_user_id: links ? session.user.id : null,
       mfa_user_id: mfaPending ? session.user.id : null,
       mfa_sid: mfaPending ? session.sid : null,
       created_at: Math.floor(Date.now() / 1000),
@@ -4087,12 +4687,16 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
   if (mfaSession) {
     // only the identity already linked to this very account counts
     if (!existingFed || existingFed.user_id !== st.mfa_user_id) return jsonResponse({ error: "method_not_allowed" }, 403);
-    await markMfa(env, mfaSession, "oauth:" + providerId);
+    await markMfa(env, mfaSession, "oauth:" + providerId, request);
     return new Response(null, { status: 302, headers: securityHeaders({ location: url.origin + st.return_to, "set-cookie": extBindersAfter(request, st.binder, url) }) });
   }
 
   if (existingFed && st.link_user_id && existingFed.user_id !== st.link_user_id) {
     return jsonResponse({ error: "identity_already_linked" }, 409);
+  }
+  if (linker && !existingFed) {
+    const ruled = await strictGate(request, env, linker, true);
+    if (ruled) return ownPageStopped(request, env, url, linker, ruled, "/account", true);
   }
 
   let userId = st.link_user_id || (existingFed && existingFed.user_id) || null;
@@ -4214,7 +4818,10 @@ async function handleRegister(request, env, url) {
 
 async function handleAccountPage(request, env) {
   const session = await getSession(request, env);
-  if (!session) return Response.redirect(new URL(request.url).origin + "/login?return_to=%2Faccount", 302);
+  const url = new URL(request.url);
+  if (!session) return Response.redirect(url.origin + "/login?return_to=%2Faccount", 302);
+  const own = await ownGate(request, env, session);
+  if (own && own.kind !== "enroll") return ownPageStopped(request, env, url, session, own, "/account", false);
 
   const pkRes = await env.AUTH_DB.prepare("SELECT id, name, sign_count, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at")
     .bind(session.user.id).all();
@@ -4253,6 +4860,8 @@ async function handleAccountEmail(request, env, path) {
   if (!supplied || !session.sess.csrf_token || !timingSafeEqual(String(supplied), session.sess.csrf_token)) {
     return jsonResponse({ error: "invalid_csrf_token" }, 403);
   }
+  const ruled = await strictGate(request, env, session);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const userId = session.user.id;
   const email = normEmail(body.email);
   const emails = await userEmails(env, userId);
@@ -4262,6 +4871,7 @@ async function handleAccountEmail(request, env, path) {
   if (path === "/account/email/remove") {
     if (emails.length < 2) return jsonResponse({ error: "last_email" }, 409);
     if (email === primary) return jsonResponse({ error: "primary_email" }, 409);
+    if (ruleNamesEmail(env, email)) return jsonResponse({ error: "email_in_rule" }, 409);
     await env.AUTH_DB.prepare("DELETE FROM user_emails WHERE user_id = ? AND email = ?").bind(userId, email).run();
     return jsonResponse({ ok: true });
   }
@@ -4301,7 +4911,8 @@ async function handleLogout(request, env, url) {
     await env.AUTH_KV.delete("session:" + sid);
     await dropQrApprovals(env, sid);
     if (sess && sess.user_id) {
-      await env.AUTH_KV.delete(`sess_idx:${sess.user_id}:${sid}`);
+      signInOver(env, sess);
+      await dropIndex(env, sess.user_id, sid);
     }
   }
   const accept = request.headers.get("accept") || "";
@@ -4697,6 +5308,8 @@ async function handleQrFinish(request, env, url) {
   if (error) return error;
   const no = qrRefusedFor(await pendingFor(env, pendingOf(row.return_to)));
   if (no) return jsonResponse({ error: no }, 400);
+  // (said yes to before the account's sign-ins were all ended)
+  if (endedFor(env, row.user_id, row.created_at)) return jsonResponse({ error: "qr_gone" }, 409);
   if (!(await fullUser(env, row.user_id))) return jsonResponse({ error: "qr_gone" }, 409);
   // (`created_at` is when this very picture was made: renewing sets it anew)
   const code = row.code_id ? await qrRead(env, "SELECT name, created_at FROM qr_codes WHERE id = ? AND secret_hash = ?", row.code_id, row.code_hash) : null;
@@ -4731,7 +5344,7 @@ async function handleQrFinish(request, env, url) {
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(row.return_to, "/account") },
     200,
-    { "set-cookie": await signIn(env, request, url, row.user_id, [QR_AMR], once, row.return_to, via, opened) }
+    { "set-cookie": await signIn(env, request, url, row.user_id, [QR_AMR], once, row.return_to, via, opened, !code ? "phone" : row.approver ? "code" : "auto") }
   );
 }
 
@@ -4775,6 +5388,8 @@ async function handleQrApprove(request, env, url) {
   const gate = await sessionForPost(request, env, url);
   if (gate.error) return gate.error;
   const { session, body } = gate;
+  const ruled = await strictGate(request, env, session);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const row = await qrRow(env, body.id);
   if (!row) return jsonResponse({ error: "qr_gone" }, 409);
   const number = String(body.number || "").trim();
@@ -4906,6 +5521,7 @@ async function sessionsOf(env, userId) {
 async function dropCodeSessions(env, sessions, userId, codeId, before) {
   const mine = sessions.filter((s) => s.code && s.code.id === codeId && !(Number(s.code.made) >= before));
   await Promise.all(mine.map(async (s) => {
+    signInOver(env, s, userId);
     try {
       await env.AUTH_KV.delete("session:" + s.sid);
       await env.AUTH_KV.delete(`sess_idx:${userId}:${s.sid}`);
@@ -4962,6 +5578,9 @@ async function handleQrCodes(request, env, url, action) {
   const gate = await sessionForPost(request, env, url);
   if (gate.error) return gate.error;
   const { session, body } = gate;
+  // (calling a code off never waits for a step)
+  const ruled = action.startsWith("revoke") ? null : await strictGate(request, env, session);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const userId = session.user.id;
   const now = nowSec();
   const db = env.AUTH_DB;
@@ -6098,6 +6717,8 @@ const listCard = (base, f, total, bar, table, none) => `<div class="card">${bar}
   : `<p class="empty" style="padding:28px 20px">${f.narrowed ? t("没有符合条件的，换个词或清除筛选试试。", "Nothing matches. Try another word or clear the filters.") : t(none[0], none[1])}</p>`}</div>`;
 
 const adminHead = (zh, en, sub = "", acts = "") => `<div class="head"><div><h1>${t(zh, en)}</h1>${sub ? `<p class="sub">${sub}</p>` : ""}</div>${acts ? `<div class="acts">${acts}</div>` : ""}</div>`;
+// to the page of the panel that has what is not set here (none: not fucf's own service)
+const panelLink = (env, at, zh, en) => (validUrl(env.PANEL_ORIGIN, true) ? `<a class="btn sm" href="${escapeHtml(String(env.PANEL_ORIGIN).replace(/\/$/, "") + "/#/" + at)}">${t(zh, en)}</a>` : "");
 // back to the list as it was left (its script fills in the rest of the address)
 const crumb = (href, zh, en) => `<a class="crumb" data-list href="${href}">‹ ${t(zh, en)}</a>`;
 
@@ -6126,7 +6747,7 @@ async function lastSignIns(env, userIds = null) {
       const page = await env.AUTH_KV.list(cursor ? { prefix, cursor } : { prefix });
       for (const k of (page && page.keys) || []) {
         const id = String(k.name).split(":")[1], when = Number(k.expiration) ? Number(k.expiration) - SESSION_TTL : 0;
-        if (id && !(at.get(id) >= when)) at.set(id, when);
+        if (id && !(at.get(id) >= when) && !endedFor(env, id, when)) at.set(id, when);
       }
       if (!page || page.list_complete !== false || !page.cursor) return;
       cursor = page.cursor;
@@ -6222,7 +6843,7 @@ async function adminUser(env, url, me, id) {
   const emails = await userEmails(env, id), primary = normEmail(u.email);
   const passkeys = await rowsOf(db.prepare("SELECT name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at").bind(id));
   const identities = await getUserProviders(env, id);
-  const sessions = (await sessionsOf(env, id)).sort((a, b) => Number(b.created_at) - Number(a.created_at));
+  const sessions = (await sessionsOf(env, id)).filter((s) => !endedFor(env, id, s.created_at)).sort((a, b) => Number(b.created_at) - Number(a.created_at));
   const codes = await qrCodesOf(env, id);
   const mfa = Number(u.totp_enabled) === 1, admin = u.role === "admin", uid = escapeHtml(id);
   const emailRows = emails.map((e) => `
@@ -6251,7 +6872,7 @@ async function adminUser(env, url, me, id) {
 <div class="card"><div class="hd"><div><h2>${t("两步验证", "Two-step verification")} ${mfa ? `<span class="tag ok">${t("已开", "On")}</span>` : `<span class="tag">${t("未开", "Off")}</span>`}</h2>
   <small>${!mfa ? t("这个用户还没有设置验证器应用。", "This user has no authenticator app set up.") : Number(u.mfa_always) === 1 ? t("用户选了每次登录都验证。", "The user asked for it on every sign-in.") : t("应用要求时才验证。", "Asked when an app wants it.")}</small></div>
   ${mfa ? `<button type="button" class="outbad sm" data-act="user-reset-mfa" data-id="${uid}">${t("重置两步验证", "Reset two-step")}</button>` : ""}</div></div>
-<div class="card"><div class="hd"><h2>${t("登录会话", "Sessions")} <span class="tag">${sessions.length}</span></h2></div><div class="bd">${sessionRows}</div></div>
+<div class="card"><div class="hd"><h2>${t("登录会话", "Sessions")} <span class="tag">${sessions.length}</span></h2></div>${panelLink(env, "access/people", "在面板里管理", "Manage in the panel")}</div><div class="bd">${sessionRows}</div></div>
 <div class="card"><div class="hd"><div><h2>${t("授权二维码", "Sign-in codes")} <span class="tag">${codes.length}</span></h2></div>${codes.length ? `<a class="btn sm" href="/admin/qr-codes?user=${encodeURIComponent(id)}">${t("查看", "View")}</a>` : ""}</div></div>`;
   return { title: nameOf(u), body };
 }
@@ -6344,7 +6965,7 @@ async function adminApp(env, url, id) {
 <div class="card"><div class="hd"><div><h2>${t("回调地址", "Redirect URIs")}</h2><small>${fucf ? t("这是 fucf 自己的应用，面板或 Access 的登录要用到现有的地址：可以添加，不能去掉。", "This is one of fucf's own apps, and the panel's or Access's sign-in uses the addresses it has: more can be added, none taken away.") : t("要和应用自己用的回调地址一字不差。去掉的地址立即不能用来登录，已经登录的不受影响。", "Each must be exactly the address the app itself uses. One taken away stops working for sign-ins at once; who is signed in already stays so.")}</small></div></div>
   <div class="bd"><form class="f" data-form="client-update" data-id="${cid}" id="uris-form"><label for="uris-list">${t("每行一个，最多 10 个，要 https；本机测试可用 http://localhost", "One per line, at most 10, https; http://localhost for testing")}</label>
   <textarea id="uris-list" rows="4" required>${redirectsOf(c).map(escapeHtml).join("\n")}</textarea>${formEnd("保存回调地址", "Save redirect URIs")}</form></div></div>
-<div class="card"><div class="hd"><h2>${t("访问与登录", "Access & sign-in")}</h2></div><div class="bd"><form class="f" data-form="client-policy" data-id="${cid}" id="policy-form">
+<div class="card"><div class="hd"><h2>${t("访问与登录", "Access & sign-in")}</h2>${panelLink(env, "access/rules", "面板里的登录规则", "Sign-in rules in the panel")}</div><div class="bd"><form class="f" data-form="client-policy" data-id="${cid}" id="policy-form">
   <h3 style="margin-top:14px">${t("谁可以使用", "Who may use it")}</h3>
   ${checkBox("pol-all", t("所有注册用户", "Everybody with an account"), p.allowAll ? "checked" : "")}
   <div id="pol-lists"${p.allowAll ? ' class="dim"' : ""}>
@@ -6687,6 +7308,8 @@ async function handleAdminPage(request, env, url) {
   const session = await getSession(request, env);
   if (!session) return Response.redirect(url.origin + "/login?return_to=" + encodeURIComponent(url.pathname + url.search), 302);
   if (session.user.role !== "admin") return htmlResponse(renderShell("Admin", `<div class="login"><h1>${t("需要管理员权限", "Administrators only")}</h1><p class="sub">${t("你的账户不是管理员。", "Your account is not an administrator.")}</p><a class="btn" href="/account">${t("返回我的账户", "Back to my account")}</a></div>`), 403);
+  const ruled = await strictGate(request, env, session);
+  if (ruled) return ownPageStopped(request, env, url, session, ruled, url.pathname + url.search, true);
   const [, , tab = "users", ...rest] = url.pathname.replace(/\/$/, "").split("/");
   let id = "", page = null;
   try { id = decodeURIComponent(rest[0] || ""); } catch (_) { rest.push(""); }
@@ -6710,215 +7333,234 @@ async function handleAdminPage(request, env, url) {
 
 export default {
   async fetch(request, env, _ctx) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    const method = request.method.toUpperCase();
-
-    if (path === "/healthz" && method === "GET") {
-      return jsonResponse({ ok: true, service: "auth.fucloudflare.com" });
-    }
-
-    await ensureSchema(env);
-    const issuer = env.ISSUER || url.origin;
-
-    const csrfProtectedPostPaths = new Set([
-      "/authorize/consent",
-      "/login/password",
-      "/register",
-      "/logout",
-      "/login/passkey/begin",
-      "/login/passkey/finish",
-      "/register/passkey/begin",
-      "/register/passkey/finish",
-      "/account/passkey/delete",
-      "/account/identity/unlink",
-      "/account/session/revoke",
-      "/account/consent-skip/revoke",
-      "/account/email/remove",
-      "/account/email/primary",
-      "/login/qr/begin",
-      "/login/qr/scan",
-      "/login/qr/poll",
-      "/login/qr/finish",
-      "/qr/k/look",
-      "/qr/k/ask",
-    ]);
-    if (method === "POST" && csrfProtectedPostPaths.has(path) && !verifySameOrigin(request, url)) {
-      return jsonResponse({ error: "csrf_origin_mismatch" }, 403);
-    }
-
-    if (path === "/.well-known/openid-configuration" && method === "GET") {
-      return jsonResponse({
-        issuer,
-        authorization_endpoint: issuer + "/authorize",
-        token_endpoint: issuer + "/token",
-        userinfo_endpoint: issuer + "/userinfo",
-        revocation_endpoint: issuer + "/revoke",
-        jwks_uri: issuer + "/.well-known/jwks.json",
-        response_types_supported: ["code"],
-        response_modes_supported: ["query"],
-        grant_types_supported: ["authorization_code", "refresh_token"],
-        subject_types_supported: ["public"],
-        id_token_signing_alg_values_supported: ["ES256"],
-        scopes_supported: ["openid", "profile", "email", "offline_access"],
-        token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
-        code_challenge_methods_supported: ["S256"],
-        claims_supported: ["sub", "iss", "aud", "exp", "iat", "auth_time", "amr", "at_hash", "nonce", "email", "email_verified", "name", "preferred_username", "role", "picture", "providers"],
-      });
-    }
-
-    if (path === "/.well-known/jwks.json" && method === "GET") {
-      const key = await getSigningKey(env);
-      return jsonResponse({ keys: [key.jwk] }, 200, { "cache-control": "public, max-age=300" });
-    }
-
-    if (path === "/authorize" && method === "GET") return handleAuthorize(request, env, url);
-    if (path === "/authorize/consent" && method === "POST") return handleAuthorizeConsent(request, env, url);
-    if (path === "/token" && method === "POST") return handleToken(request, env, url);
-    if (path === "/revoke" && method === "POST") return handleRevoke(request, env);
-    if (path === "/userinfo" && (method === "GET" || method === "POST")) return handleUserinfo(request, env);
-
-    if (path === "/login" && method === "GET") {
-      const providers = await listConfiguredOAuthProviders(env);
-      const returnTo = url.searchParams.get("return_to") || "/account";
-      const pendingId = url.searchParams.get("pending") || "";
-      const waiting = await pendingFor(env, pendingId || pendingOf(returnTo));
-      return htmlResponse(renderLoginPage({
-        providers,
-        returnTo,
-        pendingId,
-        appName: waiting ? waiting.client.name : "",
-        canOnce: !!waiting,
-        canQr: !(waiting && waiting.pending.relogin),
-        once: url.searchParams.get("once") === "1",
-        errorMsg: (url.searchParams.get("error") || "").slice(0, 64),
-        canRegister: await registrationOpen(env),
-        checks: env.SIGN_IN_CHECK === "on",
-      }));
-    }
-    if (path === "/login/password" && method === "POST") return handlePasswordLogin(request, env, url);
-    if (path === "/register" && method === "POST") return handleRegister(request, env, url);
-    if (path === "/logout" && method === "POST") return handleLogout(request, env, url);
-    if (path === "/logout") return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "POST" });
-
-    if (path === "/login/passkey/begin" && method === "POST") return handlePasskeyLoginBegin(request, env, url);
-    if (path === "/login/passkey/finish" && method === "POST") return handlePasskeyLoginFinish(request, env, url);
-    if (path === "/register/passkey/begin" && method === "POST") return handlePasskeyRegisterBegin(request, env, url);
-    if (path === "/register/passkey/finish" && method === "POST") return handlePasskeyRegisterFinish(request, env);
-
-    if (path === "/login/qr/begin" && method === "POST") return handleQrBegin(request, env, url);
-    if (path === "/login/qr/poll" && method === "POST") return handleQrPoll(request, env);
-    if (path === "/login/qr/finish" && method === "POST") return handleQrFinish(request, env, url);
-    if (path === "/qr/claim" && method === "POST") return handleQrClaim(request, env, url);
-    if (path === "/qr/approve" && method === "POST") return handleQrApprove(request, env, url);
-    if (path === "/qr/refuse" && method === "POST") return handleQrRefuse(request, env, url);
-    if (path === "/login/qr/scan" && method === "POST") return handleQrAsk(request, env, url, true);
-    if (path === "/qr/k/ask" && method === "POST") return handleQrAsk(request, env, url, false);
-    if (path === "/qr/k/look" && method === "POST") return handleQrLook(request, env);
-    if (path === "/qr/scan.js" && method === "GET") {
-      return new Response(QR_SCAN_SCRIPT, { headers: securityHeaders({ "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" }) });
-    }
-    if (path === "/qr/k" && method === "GET") {
-      const session = await getSession(request, env);
-      return htmlResponse(renderQrAskPage({ user: session && session.user }));
-    }
-    const qrMatch = /^\/qr\/([A-Za-z0-9_-]{22})$/.exec(path);
-    if (qrMatch && method === "GET") return handleQrPage(request, env, url, qrMatch[1]);
-    const qrCodesMatch = /^\/account\/qr\/(create|auto|renew|revoke|renew-all|revoke-all)$/.exec(path);
-    if (qrCodesMatch && method === "POST") return handleQrCodes(request, env, url, qrCodesMatch[1]);
-    if (path === "/account/qr/waiting" && method === "GET") {
-      const session = await getSession(request, env);
-      if (!session) return jsonResponse({ error: "unauthorized" }, 401);
-      return jsonResponse({ waiting: await qrWaiting(env, session.user.id) });
-    }
-
-    const oauthCbMatch = /^\/login\/oauth\/([a-zA-Z0-9_-]+)\/callback$/.exec(path);
-    if (oauthCbMatch && method === "GET") {
-      return handleExternalOAuthCallback(request, env, url, oauthCbMatch[1]);
-    }
-    const oauthStartMatch = /^\/login\/oauth\/([a-zA-Z0-9_-]+)$/.exec(path);
-    if (oauthStartMatch && method === "GET") {
-      return handleExternalOAuthStart(request, env, url, oauthStartMatch[1]);
-    }
-
-    if (path === "/mfa" && method === "GET") return handleMfaPage(request, env, url);
-    if (path === "/mfa/verify" && method === "POST") return handleMfaVerify(request, env, url);
-    if (path === "/mfa/passkey/begin" && method === "POST") return handleMfaPasskeyBegin(request, env, url);
-    if (path === "/mfa/passkey/finish" && method === "POST") return handleMfaPasskeyFinish(request, env, url);
-    if (path === "/account/totp/setup" && method === "POST") return handleTotpSetup(request, env, url);
-    if (path === "/account/totp/confirm" && method === "POST") return handleTotpConfirm(request, env, url);
-    if (path === "/account/totp/disable" && method === "POST") return handleTotpDisable(request, env, url);
-    if (path === "/account/backup/regenerate" && method === "POST") return handleBackupRegenerate(request, env, url);
-    if (path === "/account/mfa/always" && method === "POST") return handleMfaAlways(request, env, url);
-
-    if ((path === "/" || path === "/account") && method === "GET") return handleAccountPage(request, env);
-    if ((path === "/admin" || (path.startsWith("/admin/") && path !== "/admin/api")) && method === "GET") return handleAdminPage(request, env, url);
-    if (path === "/admin/api" && method === "POST") return handleAdminApi(request, env, url);
-
-    if (path === "/account/passkey/delete" && method === "POST") {
-      const session = await getSession(request, env);
-      if (!session) return jsonResponse({ error: "unauthorized" }, 401);
-      const body = await parseRequestParams(request);
-      const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
-      if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
-        return jsonResponse({ error: "invalid_csrf_token" }, 403);
-      }
-      await env.AUTH_DB.prepare("DELETE FROM passkeys WHERE id = ? AND user_id = ?")
-        .bind(String(body.id || ""), session.user.id).run();
-      return jsonResponse({ ok: true });
-    }
-    if (path === "/account/identity/unlink" && method === "POST") {
-      const session = await getSession(request, env);
-      if (!session) return jsonResponse({ error: "unauthorized" }, 401);
-      const body = await parseRequestParams(request);
-      const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
-      if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
-        return jsonResponse({ error: "invalid_csrf_token" }, 403);
-      }
-      const provider = String(body.provider || "");
-      await env.AUTH_DB.prepare("DELETE FROM federated_identities WHERE provider = ? AND user_id = ?")
-        .bind(provider, session.user.id).run();
-      if (provider) await dropProviderEmails(env, session.user.id, provider);
-      return jsonResponse({ ok: true });
-    }
-    if ((path === "/account/email/remove" || path === "/account/email/primary") && method === "POST") {
-      return handleAccountEmail(request, env, path);
-    }
-    // one remembered "don't ask again" of the user's own: gone, so that
-    // browser is asked again (its cookie then matches nothing)
-    if (path === "/account/consent-skip/revoke" && method === "POST") {
-      const session = await getSession(request, env);
-      if (!session) return jsonResponse({ error: "unauthorized" }, 401);
-      const body = await parseRequestParams(request);
-      const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
-      if (!suppliedCsrf || !session.sess.csrf_token || !timingSafeEqual(String(suppliedCsrf), session.sess.csrf_token)) {
-        return jsonResponse({ error: "invalid_csrf_token" }, 403);
-      }
-      const id = String(body.id || "");
-      if (!id) return jsonResponse({ error: "invalid_request" }, 400);
-      const r = await env.AUTH_DB.prepare("DELETE FROM consent_skips WHERE id = ? AND user_id = ?").bind(id, session.user.id).run();
-      if (!(r && r.meta && r.meta.changes)) return jsonResponse({ error: "not_found" }, 404);
-      return jsonResponse({ ok: true });
-    }
-    if (path === "/account/session/revoke" && method === "POST") {
-      const session = await getSession(request, env);
-      if (!session) return jsonResponse({ error: "unauthorized" }, 401);
-      const body = await parseRequestParams(request);
-      const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
-      if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
-        return jsonResponse({ error: "invalid_csrf_token" }, 403);
-      }
-      const targetSid = String(body.sid || "");
-      if (!targetSid) return jsonResponse({ error: "invalid_request" }, 400);
-      const targetSess = await env.AUTH_KV.get("session:" + targetSid, { type: "json" });
-      if (!targetSess) return jsonResponse({ error: "session_not_found" }, 404);
-      if (targetSess.user_id !== session.user.id) return jsonResponse({ error: "forbidden" }, 403);
-      await env.AUTH_KV.delete("session:" + targetSid);
-      await dropQrApprovals(env, targetSid);
-      await env.AUTH_KV.delete(`sess_idx:${session.user.id}:${targetSid}`);
-      return jsonResponse({ ok: true });
-    }
-
-    return jsonResponse({ error: "not_found" }, 404);
+    // while there are sign-in rules, what they decide goes to the node's log
+    const notes = [], ended = [];
+    const res = await route(request, Object.assign({}, env, { ENDED_SIGN_INS: ended }, rulesOf(env) ? { RULE_NOTES: notes } : {}));
+    if (!notes.length && !ended.length) return res;
+    const headers = new Headers(res.headers);
+    if (notes.length) headers.set("x-fucf-access-note", encodeURIComponent(JSON.stringify(notes.slice(0, 4))));
+    if (ended.length) headers.set("x-fucf-access-ended", encodeURIComponent(JSON.stringify(ended.slice(0, 500))));
+    return new Response(res.body, { status: res.status, headers });
   },
 };
+
+async function route(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+
+  if (path === "/healthz" && method === "GET") {
+    return jsonResponse({ ok: true, service: "auth.fucloudflare.com" });
+  }
+
+  await ensureSchema(env);
+  const issuer = env.ISSUER || url.origin;
+
+  const csrfProtectedPostPaths = new Set([
+    "/authorize/consent",
+    "/login/password",
+    "/register",
+    "/logout",
+    "/login/passkey/begin",
+    "/login/passkey/finish",
+    "/register/passkey/begin",
+    "/register/passkey/finish",
+    "/account/passkey/delete",
+    "/account/identity/unlink",
+    "/account/session/revoke",
+    "/account/consent-skip/revoke",
+    "/account/email/remove",
+    "/account/email/primary",
+    "/login/qr/begin",
+    "/login/qr/scan",
+    "/login/qr/poll",
+    "/login/qr/finish",
+    "/qr/k/look",
+    "/qr/k/ask",
+  ]);
+  if (method === "POST" && csrfProtectedPostPaths.has(path) && !verifySameOrigin(request, url)) {
+    return jsonResponse({ error: "csrf_origin_mismatch" }, 403);
+  }
+
+  if (path === "/.well-known/openid-configuration" && method === "GET") {
+    return jsonResponse({
+      issuer,
+      authorization_endpoint: issuer + "/authorize",
+      token_endpoint: issuer + "/token",
+      userinfo_endpoint: issuer + "/userinfo",
+      revocation_endpoint: issuer + "/revoke",
+      jwks_uri: issuer + "/.well-known/jwks.json",
+      response_types_supported: ["code"],
+      response_modes_supported: ["query"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      subject_types_supported: ["public"],
+      id_token_signing_alg_values_supported: ["ES256"],
+      scopes_supported: ["openid", "profile", "email", "offline_access"],
+      token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
+      code_challenge_methods_supported: ["S256"],
+      claims_supported: ["sub", "iss", "aud", "exp", "iat", "auth_time", "amr", "at_hash", "nonce", "email", "email_verified", "name", "preferred_username", "role", "picture", "providers"],
+    });
+  }
+
+  if (path === "/.well-known/jwks.json" && method === "GET") {
+    const key = await getSigningKey(env);
+    return jsonResponse({ keys: [key.jwk] }, 200, { "cache-control": "public, max-age=300" });
+  }
+
+  if (path === "/authorize" && method === "GET") return handleAuthorize(request, env, url);
+  if (path === "/authorize/consent" && method === "POST") return handleAuthorizeConsent(request, env, url);
+  if (path === "/token" && method === "POST") return handleToken(request, env, url);
+  if (path === "/revoke" && method === "POST") return handleRevoke(request, env);
+  if (path === "/userinfo" && (method === "GET" || method === "POST")) return handleUserinfo(request, env);
+
+  if (path === "/login" && method === "GET") {
+    const providers = await listConfiguredOAuthProviders(env);
+    const returnTo = url.searchParams.get("return_to") || "/account";
+    const pendingId = url.searchParams.get("pending") || "";
+    const waiting = await pendingFor(env, pendingId || pendingOf(returnTo));
+    return htmlResponse(renderLoginPage({
+      providers,
+      returnTo,
+      pendingId,
+      appName: waiting ? waiting.client.name : "",
+      canOnce: !!waiting,
+      canQr: !(waiting && waiting.pending.relogin),
+      once: url.searchParams.get("once") === "1",
+      errorMsg: (url.searchParams.get("error") || "").slice(0, 64),
+      canRegister: await registrationOpen(env),
+      checks: env.SIGN_IN_CHECK === "on",
+    }));
+  }
+  if (path === "/login/password" && method === "POST") return handlePasswordLogin(request, env, url);
+  if (path === "/register" && method === "POST") return handleRegister(request, env, url);
+  if (path === "/logout" && method === "POST") return handleLogout(request, env, url);
+  if (path === "/logout") return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "POST" });
+
+  if (path === "/login/passkey/begin" && method === "POST") return handlePasskeyLoginBegin(request, env, url);
+  if (path === "/login/passkey/finish" && method === "POST") return handlePasskeyLoginFinish(request, env, url);
+  if (path === "/register/passkey/begin" && method === "POST") return handlePasskeyRegisterBegin(request, env, url);
+  if (path === "/register/passkey/finish" && method === "POST") return handlePasskeyRegisterFinish(request, env);
+
+  if (path === "/login/qr/begin" && method === "POST") return handleQrBegin(request, env, url);
+  if (path === "/login/qr/poll" && method === "POST") return handleQrPoll(request, env);
+  if (path === "/login/qr/finish" && method === "POST") return handleQrFinish(request, env, url);
+  if (path === "/qr/claim" && method === "POST") return handleQrClaim(request, env, url);
+  if (path === "/qr/approve" && method === "POST") return handleQrApprove(request, env, url);
+  if (path === "/qr/refuse" && method === "POST") return handleQrRefuse(request, env, url);
+  if (path === "/login/qr/scan" && method === "POST") return handleQrAsk(request, env, url, true);
+  if (path === "/qr/k/ask" && method === "POST") return handleQrAsk(request, env, url, false);
+  if (path === "/qr/k/look" && method === "POST") return handleQrLook(request, env);
+  if (path === "/qr/scan.js" && method === "GET") {
+    return new Response(QR_SCAN_SCRIPT, { headers: securityHeaders({ "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" }) });
+  }
+  if (path === "/qr/k" && method === "GET") {
+    const session = await getSession(request, env);
+    return htmlResponse(renderQrAskPage({ user: session && session.user }));
+  }
+  const qrMatch = /^\/qr\/([A-Za-z0-9_-]{22})$/.exec(path);
+  if (qrMatch && method === "GET") return handleQrPage(request, env, url, qrMatch[1]);
+  const qrCodesMatch = /^\/account\/qr\/(create|auto|renew|revoke|renew-all|revoke-all)$/.exec(path);
+  if (qrCodesMatch && method === "POST") return handleQrCodes(request, env, url, qrCodesMatch[1]);
+  if (path === "/account/qr/waiting" && method === "GET") {
+    const session = await getSession(request, env);
+    if (!session) return jsonResponse({ error: "unauthorized" }, 401);
+    return jsonResponse({ waiting: await qrWaiting(env, session.user.id) });
+  }
+
+  const oauthCbMatch = /^\/login\/oauth\/([a-zA-Z0-9_-]+)\/callback$/.exec(path);
+  if (oauthCbMatch && method === "GET") {
+    return handleExternalOAuthCallback(request, env, url, oauthCbMatch[1]);
+  }
+  const oauthStartMatch = /^\/login\/oauth\/([a-zA-Z0-9_-]+)$/.exec(path);
+  if (oauthStartMatch && method === "GET") {
+    return handleExternalOAuthStart(request, env, url, oauthStartMatch[1]);
+  }
+
+  if (path === "/mfa" && method === "GET") return handleMfaPage(request, env, url);
+  if (path === "/mfa/verify" && method === "POST") return handleMfaVerify(request, env, url);
+  if (path === "/mfa/passkey/begin" && method === "POST") return handleMfaPasskeyBegin(request, env, url);
+  if (path === "/mfa/passkey/finish" && method === "POST") return handleMfaPasskeyFinish(request, env, url);
+  if (path === "/account/totp/setup" && method === "POST") return handleTotpSetup(request, env, url);
+  if (path === "/account/totp/confirm" && method === "POST") return handleTotpConfirm(request, env, url);
+  if (path === "/account/totp/disable" && method === "POST") return handleTotpDisable(request, env, url);
+  if (path === "/account/backup/regenerate" && method === "POST") return handleBackupRegenerate(request, env, url);
+  if (path === "/account/mfa/always" && method === "POST") return handleMfaAlways(request, env, url);
+
+  if ((path === "/" || path === "/account") && method === "GET") return handleAccountPage(request, env);
+  if ((path === "/admin" || (path.startsWith("/admin/") && path !== "/admin/api")) && method === "GET") return handleAdminPage(request, env, url);
+  if (path === "/admin/api" && method === "POST") return handleAdminApi(request, env, url);
+
+  if (path === "/account/passkey/delete" && method === "POST") {
+    const session = await getSession(request, env);
+    if (!session) return jsonResponse({ error: "unauthorized" }, 401);
+    const body = await parseRequestParams(request);
+    const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
+    if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
+      return jsonResponse({ error: "invalid_csrf_token" }, 403);
+    }
+    const ruled = await strictGate(request, env, session);
+    if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
+    await env.AUTH_DB.prepare("DELETE FROM passkeys WHERE id = ? AND user_id = ?")
+      .bind(String(body.id || ""), session.user.id).run();
+    return jsonResponse({ ok: true });
+  }
+  if (path === "/account/identity/unlink" && method === "POST") {
+    const session = await getSession(request, env);
+    if (!session) return jsonResponse({ error: "unauthorized" }, 401);
+    const body = await parseRequestParams(request);
+    const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
+    if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
+      return jsonResponse({ error: "invalid_csrf_token" }, 403);
+    }
+    const ruled = await strictGate(request, env, session);
+    if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
+    const provider = String(body.provider || "");
+    if ((await userEmails(env, session.user.id)).some((e) => emailSources(e).join(" ") === "oauth:" + provider && ruleNamesEmail(env, e.email))) {
+      return jsonResponse({ error: "email_in_rule" }, 409);
+    }
+    await env.AUTH_DB.prepare("DELETE FROM federated_identities WHERE provider = ? AND user_id = ?")
+      .bind(provider, session.user.id).run();
+    if (provider) await dropProviderEmails(env, session.user.id, provider);
+    return jsonResponse({ ok: true });
+  }
+  if ((path === "/account/email/remove" || path === "/account/email/primary") && method === "POST") {
+    return handleAccountEmail(request, env, path);
+  }
+  // one remembered "don't ask again" of the user's own: gone, so that
+  // browser is asked again (its cookie then matches nothing)
+  if (path === "/account/consent-skip/revoke" && method === "POST") {
+    const session = await getSession(request, env);
+    if (!session) return jsonResponse({ error: "unauthorized" }, 401);
+    const body = await parseRequestParams(request);
+    const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
+    if (!suppliedCsrf || !session.sess.csrf_token || !timingSafeEqual(String(suppliedCsrf), session.sess.csrf_token)) {
+      return jsonResponse({ error: "invalid_csrf_token" }, 403);
+    }
+    const id = String(body.id || "");
+    if (!id) return jsonResponse({ error: "invalid_request" }, 400);
+    const r = await env.AUTH_DB.prepare("DELETE FROM consent_skips WHERE id = ? AND user_id = ?").bind(id, session.user.id).run();
+    if (!(r && r.meta && r.meta.changes)) return jsonResponse({ error: "not_found" }, 404);
+    return jsonResponse({ ok: true });
+  }
+  if (path === "/account/session/revoke" && method === "POST") {
+    const session = await getSession(request, env);
+    if (!session) return jsonResponse({ error: "unauthorized" }, 401);
+    const body = await parseRequestParams(request);
+    const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
+    if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
+      return jsonResponse({ error: "invalid_csrf_token" }, 403);
+    }
+    const targetSid = String(body.sid || "");
+    if (!targetSid) return jsonResponse({ error: "invalid_request" }, 400);
+    const targetSess = await env.AUTH_KV.get("session:" + targetSid, { type: "json" });
+    if (!targetSess) return jsonResponse({ error: "session_not_found" }, 404);
+    if (targetSess.user_id !== session.user.id) return jsonResponse({ error: "forbidden" }, 403);
+    signInOver(env, targetSess);
+    await env.AUTH_KV.delete("session:" + targetSid);
+    await dropQrApprovals(env, targetSid);
+    await dropIndex(env, session.user.id, targetSid);
+    return jsonResponse({ ok: true });
+  }
+
+  return jsonResponse({ error: "not_found" }, 404);
+}

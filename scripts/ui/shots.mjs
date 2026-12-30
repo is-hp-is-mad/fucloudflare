@@ -29,6 +29,12 @@ const views = [
   ["zone-dns", `#/zone/${zone}/dns`], ["zone-analytics", `#/zone/${zone}/analytics`], ["fleet", "#/fleet"],
   ["steering", "#/steering"], ["account", "#/account"],
 ];
+// the pages of Workers and their storage, with what ci.yml put there
+const api = async path => (await (await fetch(new URL("/client/v4" + path, panel), { headers: { Authorization: "Bearer " + token } })).json()).result || [];
+const [kv, db] = [(await api("/kv/namespaces")).find(n => n.title === "SHOP_CACHE"), (await api("/d1/database")).find(d => d.name === "shop")];
+if (kv && db) views.push(["workers", "#/workers"], ["worker-overview", "#/workers/shop-front"], ["worker-code", "#/workers/shop-front/code"], ["worker-domains", "#/workers/shop-front/domains"], ["worker-bindings", "#/workers/shop-front/bindings"],
+  ["worker-vars", "#/workers/shop-front/vars"], ["worker-settings", "#/workers/shop-front/settings"], ["kv", "#/kv"], ["kv-pairs", `#/kv/${kv.id}`], ["kv-settings", `#/kv/${kv.id}/settings`], ["d1", "#/d1"], ["d1-tables", `#/d1/${db.id}`],
+  ["d1-table", `#/d1/${db.id}/tables/orders`], ["d1-query", `#/d1/${db.id}/query`], ["hyperdrive", "#/hyperdrive"], ["workflows", "#/workflows"], ["workflow-run", "#/workflows/orders/instances/order-1"], ["analytics-engine", "#/analytics-engine"]);
 for (const [mode, scheme] of [["light", "light"], ["dark", "dark"]]) {
   for (const [vp, size] of [["desktop", { width: 1440, height: 900 }], ["mobile", { width: 390, height: 844 }]]) {
     const ctx = await browser.newContext({ viewport: size, colorScheme: scheme, deviceScaleFactor: vp === "mobile" ? 2 : 1 });

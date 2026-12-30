@@ -49,7 +49,7 @@ fn valid(st: &ApiState, from: &Client, token: &str) -> bool {
         return true;
     }
     if token.starts_with("fucf_s_") {
-        return st.accounts.session(token).is_some_and(|p| !p.must_change_password && !matches!(p.via, Via::Agent));
+        return st.accounts.session(token).is_some_and(|p| !p.must_change_password && !matches!(p.via, Via::Agent) && !crate::api::access_rules::stops(st, &p, &from.ip));
     }
     // an accelerate node's credential or an agent's grant has no panel to keep fresh
     if token.starts_with(crate::fleetkey::PREFIX) {
@@ -107,6 +107,11 @@ async fn run(st: Arc<ApiState>, from: Client, mut socket: WebSocket) {
             _ = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
                 due = None;
                 last = Instant::now();
+                // (what changed may be a sign-in rule that this session does not meet)
+                if !valid(&st, &from, &token) {
+                    close(&mut socket, ENDED).await;
+                    break;
+                }
                 let mut sent = Ok(());
                 for (yes, what) in [(&mut config, "config"), (&mut users, "accounts")] {
                     if std::mem::take(yes) {
