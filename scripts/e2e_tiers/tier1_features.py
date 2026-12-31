@@ -1543,7 +1543,7 @@ def t1_067(ctx: TestContext) -> None:
         {"name": f"fproxy-{tag}", "hosts": [f"{tag}.front.local"], "path_prefix": "/", "upstreams": [{"url": ctx.origin1.url}], "enabled": True}
     )
     try:
-        st, _, body = c.front("peer_a", "/ok", host=f"{tag}.front.local", headers={"X-Forwarded-Proto": "https"})
+        st, _, body = c.front("peer_a", "/ok", host=f"{tag}.front.local", headers={"X-Forwarded-For": "198.51.100.7", "X-Forwarded-Proto": "https"})
         assert st == 200 and json.loads(body)["tag"] == "origin1"
     finally:
         ctx.delete_proxy_rule(rule["id"])
@@ -1582,7 +1582,7 @@ def t1_069(ctx: TestContext) -> None:
         {"name": f"fb-{tag}", "hosts": [], "path_prefix": "/", "upstreams": [{"url": ctx.origin2.url}], "is_fallback": True, "priority": -100, "enabled": True}
     )
     try:
-        assert json.loads(c.front("peer_a", "/", host=f"{tag}.exact.local")[2])["tag"] == "origin1"
+        assert json.loads(c.front("peer_a", "/", host=f"{tag}.exact.local", headers={"X-Forwarded-For": "198.51.100.7"})[2])["tag"] == "origin1"
         assert json.loads(c.front("peer_a", "/", host=f"other-{tag}.local")[2])["tag"] == "origin2"
     finally:
         ctx.delete_proxy_rule(exact["id"])

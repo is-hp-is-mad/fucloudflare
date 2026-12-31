@@ -641,7 +641,7 @@ impl Resolver {
     /// HTTPS records for a name served by the edge: HTTP/3 on its port first,
     /// HTTP/2 on 443 for clients without QUIC.
     fn https_rrs(&self, owner: &str, http3: bool) -> Vec<RR> {
-        let fronted = self.h3_front.as_ref().filter(|front| front.covers(owner)).map(|front| front.port);
+        let fronted = self.h3_front.as_ref().filter(|front| front.offers(owner)).map(|front| front.port);
         let Some(port) = fronted.or(self.h3_port).filter(|_| http3) else { return Vec::new() };
         let rr = |priority, alpn, port| RR { name: owner.to_string(), ttl: AUTO_TTL, data: RData::Https { priority, alpn, port } };
         vec![rr(1, vec!["h3"], Some(port).filter(|p| *p != 443)), rr(2, vec!["h2"], None)]

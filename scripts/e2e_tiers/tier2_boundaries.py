@@ -1072,14 +1072,13 @@ def t2_067(ctx: TestContext) -> None:
     assert st == 200 and trace["visit_scheme"] == "http" and trace["tls"] == "off"
 
 
-@register_test("T2-068", "2", "r3", ("REQ-14",), "Missing X-Forwarded-For on front listener falls back to socket IP")
+@register_test("T2-068", "2", "r3", ("REQ-14",), "Missing X-Forwarded-For on front listener sends the visitor back to TCP (421)")
 def t2_068(ctx: TestContext) -> None:
     tag = ctx.next_tag("t2068")
     c = ctx.ensure_cluster()
     ctx.create_zone(f"{tag}.test")
     st, _, body = c.front("peer_a", "/cdn-cgi/fucf-trace", host=f"{tag}.test", headers={"X-Forwarded-Proto": "https"})
-    trace = dict(ln.split("=", 1) for ln in body.decode().splitlines())
-    assert st == 200 and trace["ip"] == "127.0.0.1"
+    assert st == 421 and b"127.0.0.1" not in body
 
 
 @register_test("T2-069", "2", "r3", ("REQ-14",), "Fallback upstream down returns clean 502/521 without crashing front")

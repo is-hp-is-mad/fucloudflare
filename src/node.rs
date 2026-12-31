@@ -71,7 +71,7 @@ impl NodeInfo {
             "usage": self.limits.usage(),
             "gfw": self.gfw.get(),
             "releases": { "enabled": self.updater.enabled(), "on_trial": !trusted, "rejected": rejected, "submission": submission },
-            "http3_front": self.front.as_ref().map(|front| json!({ "port": front.port, "certificate_expires_on": front.expires().map(crate::store::rfc3339) })),
+            "http3_front": self.front.as_ref().map(|front| front.status()),
             "ddos": crate::edge::ddos::guard().status(crate::edge::stats::now_secs()),
             "detected": self.detected.to_json(),
             "mail_out": crate::mail_out::own_status(),

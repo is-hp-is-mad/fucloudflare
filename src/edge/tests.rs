@@ -2259,6 +2259,137 @@ async fn http3_front_hands_over_its_visitors() {
     assert!(r.body.contains("ip=127.0.0.1\n"), "{}", r.body);
 }
 
+/// What stands on UDP 443 in place of the edge, as a Hysteria masquerade
+/// does it: HTTP/3 under its own certificate, each request passed on over
+/// HTTP/1.1, with the visitor's address only while `names` says so.
+async fn quic_front(names: Arc<std::sync::atomic::AtomicBool>, to: u16, host: &str) -> (u16, String) {
+    let own = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![own.cert.der().clone()], rustls::pki_types::PrivateKeyDer::try_from(own.signing_key.serialize_der()).unwrap())
+        .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let endpoint = quinn::Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = endpoint.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let names = names.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let peer = conn.remote_address().ip();
+                let Ok(mut h3) = ::h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await else { return };
+                while let Ok(Some(resolver)) = h3.accept().await {
+                    let Ok((req, mut stream)) = resolver.resolve_request().await else { return };
+                    let mut extra: String = req.headers().iter().map(|(k, v)| format!("{k}: {}\r\n", v.to_str().unwrap())).collect();
+                    if names.load(Ordering::SeqCst) {
+                        extra += &format!("X-Forwarded-For: {peer}\r\n");
+                    }
+                    let asked = raw(req.method().as_str(), req.uri().host().unwrap(), req.uri().path(), &extra, "");
+                    let reply = exchange(TcpStream::connect(("127.0.0.1", to)).await.unwrap(), asked).await;
+                    let mut answer = Response::builder().status(reply.status);
+                    for (k, v) in reply.head.lines().skip(1).filter_map(|l| l.split_once(':')) {
+                        if !["connection", "content-length", "transfer-encoding"].contains(&k.to_ascii_lowercase().as_str()) {
+                            answer = answer.header(k, v.trim());
+                        }
+                    }
+                    stream.send_response(answer.body(()).unwrap()).await.unwrap();
+                    stream.send_data(Bytes::from(reply.body)).await.unwrap();
+                    stream.finish().await.unwrap();
+                }
+            });
+        }
+    });
+    (port, own.cert.pem())
+}
+
+#[tokio::test]
+async fn a_front_that_does_not_name_its_visitors_sends_them_back_to_tcp() {
+    let env = setup().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_port = listener.local_addr().unwrap().port();
+    let names = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (quic_port, cert) = quic_front(names.clone(), front_port, "example.com").await;
+    let cert_path = std::env::temp_dir().join(format!("fucf-front-{}.crt", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&cert_path, cert).unwrap();
+    let front = Arc::new(front::Front::new(quic_port, Some(cert_path.clone())));
+    std::fs::remove_file(&cert_path).unwrap();
+    let _ = env.edge.front.set(front.clone());
+    tokio::spawn(front::serve(listener, env.edge.clone()));
+    let via_front = async |host: &str, uri: &str, extra: &str| {
+        exchange(TcpStream::connect(("127.0.0.1", front_port)).await.unwrap(), raw("GET", host, uri, extra, "")).await
+    };
+    let over_tls = async |host: &'static str| {
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls(b"http/1.1")));
+        let tcp = TcpStream::connect(("127.0.0.1", env.tls_port)).await.unwrap();
+        let tls = connector.connect(rustls::pki_types::ServerName::try_from(host).unwrap(), tcp).await.unwrap();
+        exchange(tls, raw("GET", host, "/hello", "", "")).await
+    };
+    let own = format!("h3=\":{}\"; ma=86400", env.tls_port);
+
+    // nobody came yet: HTTP/3 is on offer, and the node asks through the front how its visitors arrive
+    assert_eq!(front.names(), front::Names::Unknown);
+    assert_eq!(over_tls("example.com").await.header("alt-svc").map(String::from), Some(format!("h3=\":{quic_port}\"; ma=86400")));
+    let before = env.hits.load(Ordering::SeqCst);
+    assert!(front.ask(&env.edge).await, "the node's own request came back to it");
+    assert_eq!((front.names(), env.hits.load(Ordering::SeqCst)), (front::Names::No, before));
+    assert_eq!(front.status()["names_visitors"], false);
+    // ... and it is not offered any more: our own QUIC listener is, in its place
+    assert_eq!(over_tls("example.com").await.header("alt-svc").map(String::from), Some(own));
+    let before = env.hits.load(Ordering::SeqCst);
+
+    // a rule that lets this very host in is not for whoever comes through the front
+    env.store.save_item::<FirewallRule>(&env.zone, None, json!({ "expression": "ip.src ne 127.0.0.1", "action": "block" }), true).unwrap();
+    for (host, path) in [("example.com", "/hello"), ("www.example.com", "/hello"), ("example.com", "/cdn-cgi/fucf-trace"), ("nobody.example.org", "/cdn-cgi/fucf-trace"), ("example.com", "/.well-known/acme-challenge/none")] {
+        let r = via_front(host, path, "Accept: text/html\r\nAccept-Language: zh-CN\r\n").await;
+        assert_eq!((r.status, r.header("alt-svc")), (421, Some("clear")), "{host}{path}: {}", r.body);
+        assert!(!r.body.contains("127.0.0.1"), "{}", r.body);
+    }
+    // the panel neither (what it answers with is the origin here)
+    let _ = env.edge.panel.set(("panel.example.net".to_string(), ([127, 0, 0, 1], env.origin_port).into()));
+    assert_eq!(via_front("panel.example.net", "/client/v4/system", "").await.status, 421);
+    // a claim that is no address is none
+    assert_eq!(via_front("example.com", "/hello", "X-Forwarded-For: unknown\r\n").await.status, 421);
+    assert_eq!(env.hits.load(Ordering::SeqCst), before, "none of it reached the origin");
+    // what is not ours goes on as before
+    assert_eq!(via_front("nobody.example.org", "/", "").await.status, 404);
+    // nobody but the node itself makes the front's state known by the probe's header
+    assert_eq!(via_front("example.com", "/hello", "fucf-front-probe: guess\r\nX-Forwarded-For: 127.0.0.1\r\n").await.header("fucf-front-probe"), None);
+
+    // put right: the node finds out by itself
+    names.store(true, Ordering::SeqCst);
+    assert_eq!(via_front("example.com", "/hello", "").await.status, 421);
+    assert_eq!(front.names(), front::Names::No);
+    assert!(front.ask(&env.edge).await);
+    assert_eq!((front.names(), &front.status()["names_visitors"]), (front::Names::Yes, &json!(true)));
+    assert_eq!(over_tls("example.com").await.header("alt-svc").map(String::from), Some(format!("h3=\":{quic_port}\"; ma=86400")));
+    assert_eq!(via_front("example.com", "/hello", "X-Forwarded-For: 198.51.100.7\r\n").await.status, 403, "the rule sees who it is");
+}
+
+#[tokio::test]
+async fn a_refused_http3_request_is_told_to_forget_http3() {
+    let env = setup().await;
+    let ask = async || {
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls(b"h3")).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        let conn = endpoint.connect(([127, 0, 0, 1], env.tls_port).into(), "example.com").unwrap().await.unwrap();
+        let (mut driver, mut sender) = ::h3::client::new(h3_quinn::Connection::new(conn)).await.unwrap();
+        tokio::spawn(async move {
+            std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let mut stream = sender.send_request(Request::get("https://example.com/hello").body(()).unwrap()).await.unwrap();
+        stream.finish().await.unwrap();
+        let answer = stream.recv_response().await.unwrap();
+        (answer.status().as_u16(), answer.headers().get("alt-svc").map(|v| v.to_str().unwrap().to_string()))
+    };
+    assert_eq!(ask().await, (200, Some(format!("h3=\":{}\"; ma=86400", env.tls_port))));
+    env.store.update_setting(&env.zone, "http3", json!(false)).unwrap();
+    assert_eq!(ask().await, (421, Some("clear".into())));
+}
+
 #[tokio::test]
 async fn cdn_cgi_is_the_edge_itself() {
     use std::collections::HashMap;

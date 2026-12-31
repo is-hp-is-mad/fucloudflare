@@ -232,8 +232,8 @@ for (const [vp, size] of [["desktop", { width: 1440, height: 900 }], ["mobile", 
       // the same window with addresses as long as they get (everything here signs in from 127.0.0.1)
       if (name === "access-sessions") {
         const n = await page.evaluate(() => {
-          const l = [...document.querySelectorAll("#modal td [data-noi18n]")].filter(e => /^[0-9.]+$/.test(e.textContent));
-          for (const e of l) e.textContent = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
+          const l = [...document.querySelectorAll('#modal td .hint > span[title="127.0.0.1"]')];
+          for (const e of l) e.outerHTML = '<span class="mono">2001:0db8:85a3:0000:0000:8a2e:0370:7334</span> <span class="tag">node1</span>';
           return l.length;
         });
         report[`${vp}/${name}-ipv6`] = n ? await inspected(page) : [{ what: "no address in the sessions window", must: true }];

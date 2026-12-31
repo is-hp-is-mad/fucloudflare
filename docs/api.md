@@ -5129,7 +5129,8 @@ settings (`Zone Settings Write`).
 
 ```
 GET    /system                            this node: role, build, configuration version, name servers, the peers' sync state,
-                                           and the deployment's name ("brand")
+                                           the deployment's name ("brand") and "node_addresses" ({"192.0.2.80": "us5"}: a
+                                           visitor from one of these is a browser on that node, or goes out through it)
 GET    /system/settings                   the fleet's own settings (admins): "brand", "sign_in_check" ("on|off", see "The check
                                            before a sign-in"), "name_servers" (each with "host", "node",
                                            "family" and how it resolves now), "name_servers_from": "settings|launch",
@@ -5143,7 +5144,11 @@ PATCH  /system/settings  PUT              {"brand": "...", "sign_in_check": "on|
                                            "both|ipv4|ipv6"}] | null, "apply_to_zones": true}: the fields given are changed
                                            (admins; 409 on an accelerate node); null name servers go back to each node's --ns
 POST   /system/settings/apply_name_servers  give every zone the name servers in effect (admins)
-GET    /fleet                             every node in detail (what it runs, its traffic, its sync and release state)
+GET    /fleet                             every node in detail (what it runs, its traffic, its sync and release state).
+                                           "status"."http3_front" (null without `--h3-front-listen`): "port",
+                                           "certificate_expires_on", "names_visitors" (true; false: it passes visitors on
+                                           without their addresses, so they are sent back to TCP; null: not known yet),
+                                           "names_visitors_since"
 POST   /fleet/{node}/actions              {"action": "restart|purge_cache"}: this node at once, a peer when it next gets in touch
 POST   /fleet/{node}/detect/apply         {"fields": ["colo", "ipv4", "ipv6", "continents", "dc"]}: overwrite those fields of
                                            the node's record with what it last detected (admins)

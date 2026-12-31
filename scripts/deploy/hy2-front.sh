@@ -36,6 +36,9 @@ works() {
 if grep -qE '^masquerade:' "$CFG"; then
     if grep -q "http://$FRONT" "$CFG"; then
         if works; then echo "already in place: HTTP/3 on UDP 443 is answered by fucf"; exit 0; fi
+        if ! grep -qE '^[[:space:]]+xForwarded:[[:space:]]*true' "$CFG"; then
+            echo "the masquerade does not tell fucf who the visitors are, so fucf sends them back to TCP: add 'xForwarded: true' under its 'proxy:' in $CFG and restart $UNIT" >&2; exit 1
+        fi
         echo "the masquerade is configured, but HTTP/3 does not reach fucf:" >&2; probe >&2 || true; exit 1
     fi
     echo "$CFG has a masquerade of its own: leaving it alone" >&2; exit 1

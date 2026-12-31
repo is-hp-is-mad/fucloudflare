@@ -581,6 +581,7 @@ fn zh(en: &str) -> Option<&'static str> {
         },
         "request body too large or interrupted" => "请求体过大或传输中断。",
         "HTTP/3 is not enabled for this site" => "这个站点没有启用 HTTP/3。",
+        front::NAMELESS => "这个节点前面的 HTTP/3 服务没有说明访客是谁，请不用 HTTP/3 再访问一次（一般刷新一下就好）。",
         "the worker script for this route failed" => "这条路由的 Worker 脚本运行出错。",
         "the Worker answered with a WebSocket, and none was asked for" => "这个 Worker 回的是 WebSocket 连接，而这次访问没有要求建立 WebSocket。",
         "too many concurrent worker executions" => "同时运行的 Worker 太多。",
@@ -3444,6 +3445,12 @@ impl Edge {
             return Err(EdgeError::new(400, "Bad request", "conflicting Content-Length"));
         }
 
+        // Through an HTTP/3 front that does not say who its visitors are (see `front`): this
+        // one's address is not known, and no rule, limit or ban could be held against it.
+        if req.extensions().get::<front::Nameless>().is_some() && !self.is_only_the_fronts(&req, ip, &host) {
+            return Err(EdgeError::new(421, "Misdirected request", front::NAMELESS));
+        }
+
         // This node proving a name of its own (automatic HTTPS): whatever the
         // node's role or rules, the CA has to get its answer.
         if let Some(answer) = req.uri().path().strip_prefix("/.well-known/acme-challenge/").and_then(crate::site_acme::http01) {
@@ -4399,6 +4406,20 @@ impl Edge {
         sealed && cgi::is_fucf_node(ip, &self.store.snapshot().nodes)
     }
 
+    /// Is a request through the HTTP/3 front for nothing of the edge's own: neither the panel, a
+    /// site, a proxy rule nor a `/cdn-cgi/` path? What answers it is the front's catch-all rule
+    /// (or "unknown host"), for which it does not matter who asks.
+    fn is_only_the_fronts(&self, req: &Request<Body>, ip: IpAddr, host: &str) -> bool {
+        let path = req.uri().path();
+        if path.starts_with("/cdn-cgi/") || req.headers().contains_key(SYNC_DIRECT) || self.panel.get().is_some_and(|(panel, _)| panel == host) {
+            return false;
+        }
+        let snap = self.store.snapshot();
+        let listener = req.extensions().get::<proxy::ListenerInfo>();
+        let view = proxy_match::ReqView::of(req, ip, host);
+        snap.edge_zone(host).is_none() && proxy::match_request(&snap.local_proxy_rules, self.node_name.get().map(String::as_str), listener, host, path, &view).is_none()
+    }
+
     /// A risky visitor who opens the panel confirms first, as on any site of its zone
     /// (crate::edge::pentestguard). `None`: go on.
     fn panel_guard(&self, zone: &ZoneSnap, req: &Request<Body>, ip: IpAddr, ssl: bool, host: &str, ray: &str) -> Option<Response<Body>> {
@@ -4771,9 +4792,17 @@ pub async fn respond(edge: Arc<Edge>, peer: SocketAddr, ssl: bool, mut req: Requ
     };
     let is_v6 = peer.ip().to_canonical().is_ipv6();
     let cn_udp_blocked = seen.as_ref().is_some_and(|s| s.country == "CN") && edge.gfw.get().is_blocked(is_v6, true);
-    let alt_svc = offered.filter(|_| ssl && !cn_udp_blocked).and_then(|host| {
-        edge.front.get().and_then(|front| front.alt_svc(&host)).or_else(|| edge.alt_svc.get().cloned())
+    let front = edge.front.get();
+    let mut alt_svc = offered.filter(|_| ssl && !cn_udp_blocked).and_then(|host| {
+        front.and_then(|front| front.alt_svc(&host)).or_else(|| edge.alt_svc.get().cloned()).or_else(|| {
+            // it was on offer before the front stopped naming its visitors: browsers remember that for a day
+            front.filter(|front| front.covers(&host)).map(|_| HeaderValue::from_static("clear"))
+        })
     });
+    // refused because it came over HTTP/3: not to be tried again
+    if version == hyper::Version::HTTP_3 && refusal.is_some() && resp.status() == StatusCode::MISDIRECTED_REQUEST {
+        alt_svc = Some(HeaderValue::from_static("clear"));
+    }
     let page_host = seen.as_ref().map(|s| s.host.clone()).unwrap_or_default();
     let mut resp = compress::apply(accept, head, resp, || PageCtx { hop: Hop::Origin, host: page_host, here: edge.here(), reason: Some(ORIGIN_BAD_RESPONSE), lang }).await;
     let internal = cgi::is_fucf_node(peer.ip().to_canonical(), &edge.store.snapshot().nodes);

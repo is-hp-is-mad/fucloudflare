@@ -262,3 +262,26 @@ test("a throttled node counts as one with a problem", async () => {
   const f = (await p.open("#/fleet")).all;
   assert.ok(f.includes('href="#/fleet/slow"') && !f.includes('href="#/fleet/au"'));
 });
+
+test("addresses: a node goes by name, a loopback one is not shown as an address, and a front that names nobody is a problem of its node", async () => {
+  const text = h => h.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  const at = (names, since = T) => ({ ...NODE("x").status, http3_front: { port: 443, certificate_expires_on: T, names_visitors: names, names_visitors_since: since } });
+  const p = panel("admin", {
+    "/system": { ...ANSWERS["/system"], node_addresses: { "203.0.113.7": "au", "2001:db8::7": EVIL } },
+    "/audit": ["203.0.113.7", "127.0.0.1", "::1", "2001:db8::7", "198.51.100.7"].map(ip => ({ at: T, actor: "a", action: "login", detail: "", ip })),
+    "/fleet": { ...ANSWERS["/fleet"], nodes: [NODE("au", { status: at(true) }), NODE("us5", { status: at(false) }), NODE("jp", { status: at(null, null) }), NODE("old", { status: { ...at(true), http3_front: { port: 443 } } }), NODE("own", { status: { ...at(true), http3_front: null } })] },
+  });
+  const audit = (await p.open("#/users/~audit")).all;
+  assert.ok(!audit.includes("<img"));
+  const seen = text(audit);
+  assert.match(seen, /203\.0\.113\.7 节点 au/);
+  assert.equal(seen.split("地址未知").length - 1, 2);
+  assert.ok(!seen.includes("127.0.0.1") && !seen.includes("::1 ") && seen.includes("198.51.100.7"));
+  const list = (await p.open("#/fleet")).all;
+  assert.equal(text(list).split("HTTP/3 认不出访客").length - 1, 1);
+  p.PICK.fleetNodes = "bad";
+  const bad = (await p.open("#/fleet")).all;
+  assert.ok(bad.includes('href="#/fleet/us5"') && !bad.includes('href="#/fleet/au"') && !bad.includes('href="#/fleet/jp"'));
+  p.PICK.fleetNodes = "";
+  for (const [node, says] of [["au", "认得出访客"], ["us5", "xForwarded: true"], ["jp", "还没查到"], ["old", "这个版本还不上报"], ["own", "HTTP/3 由 fucf 自己接"]]) assert.ok(text((await p.open("#/fleet/" + node)).all).includes(says), node);
+});

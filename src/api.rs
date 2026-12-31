@@ -6188,6 +6188,8 @@ async fn system(State(st): St) -> ApiResult {
         "name_servers": st.store.name_servers(),
         "panel_host": st.panel_host,
         "brand": st.store.deployment().brand(),
+        // which addresses are nodes of the fleet, for who shows addresses to people
+        "node_addresses": st.store.with_data(crate::workers::auth_service::nodes_by_address),
         "continents": crate::geo::CONTINENTS,
         "peers": fleet,
         "replicas": fleet,

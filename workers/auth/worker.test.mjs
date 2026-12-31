@@ -2434,6 +2434,63 @@ async function qrPhone(w, cookie, id, { claim = true } = {}) {
 }
 const qrIds = (w) => w.env.AUTH_DB.prepare("SELECT * FROM qr_logins ORDER BY created_at").all().then((r) => r.results);
 
+test("addresses: a fleet node goes by name, and one that is nobody's is not shown", async () => {
+  const w = policyWorld();
+  w.env.FUCF_NODES = JSON.stringify({ "192.0.2.80": "us5", "2001:db8:5::41f1": "us5", "192.0.2.81": "<b>x</b>" });
+  const phone = await w.reg("alice");
+  // what the approval page says, in both languages, for a device at `ip`
+  const place = async (ip, country = "") => {
+    const id = (await qrBrowserIn(w, { ip, country }).begin()).id;
+    const { html } = await qrPhone(w, phone, id, { claim: false });
+    const line = /位置<\/span>.*?<b[^>]*>(.*?)<\/b><\/li>/s.exec(html)[1];
+    const text = (l) => line.replace(new RegExp(`<span data-l="${l === "zh" ? "en" : "zh"}">.*?</span>`, "g"), "").replace(/<[^>]+>/g, "");
+    return { html, zh: text("zh"), en: text("en") };
+  };
+  for (const ip of ["192.0.2.80", "2001:db8:5::41f1"]) {
+    const p = await place(ip, "US");
+    assert.deepEqual([p.zh, p.en], [`US · fucf 节点 us5 · ${ip}`, `US · fucf node us5 · ${ip}`]);
+    assert.ok(p.html.includes("那台设备就是 us5 这台机器，或者正通过它上网"));
+  }
+  assert.ok(!(await place("192.0.2.81")).html.includes("<b>x</b>"), "a name is text");
+  for (const ip of ["127.0.0.1", "127.8.9.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::", ""]) {
+    const p = await place(ip);
+    assert.deepEqual([p.zh, p.en], ["地址未知", "address not known"], ip);
+    assert.ok(!ip || !p.html.includes(ip + "<"), ip);
+    assert.ok(p.html.includes("没有拿到那台设备的地址"));
+  }
+  for (const ip of ["10.1.2.3", "192.168.1.9", "172.17.0.1", "100.64.0.7", "fd00::9"]) assert.equal((await place(ip)).zh, `${ip}（内网地址）`);
+  const plain = await place("198.51.100.7", "JP");
+  assert.deepEqual([plain.zh, plain.en], ["JP · 198.51.100.7", "JP · 198.51.100.7"]);
+  assert.ok(!plain.html.includes("没有拿到那台设备的地址") && !plain.html.includes("自己的节点"));
+
+  // sessions, on the account page and the administrators'; rows kept from before included
+  const uid = (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'alice' OR email LIKE 'alice%'").first()).id;
+  const now = Math.floor(Date.now() / 1000);
+  for (const [sid, ip] of [["old-loopback", "127.0.0.1"], ["at-a-node", "192.0.2.80"]]) await w.env.AUTH_KV.put(`sess_idx:${uid}:${sid}`, JSON.stringify({ sid, ua: "UA", ip, created_at: now }));
+  await w.env.AUTH_DB.prepare("UPDATE users SET role = 'admin' WHERE id = ?").bind(uid).run();
+  for (const path of ["/account", "/admin/users/" + uid]) {
+    const html = await (await w.call(path, { headers: { cookie: phone } })).text();
+    assert.ok(html.includes("fucf 节点 us5（192.0.2.80）") && html.includes("地址未知") && !html.includes("127.0.0.1"), path);
+  }
+  // a fixed code: who waits, who used it, the last one
+  const code = { said: (await (await w.post(phone, "/account/qr/create", { name: "desk" })).json()).address.split("#")[1] };
+  for (const [ip, zh, en] of [["127.0.0.1", "地址未知", "address not known"], ["192.0.2.80", "fucf 节点 us5（192.0.2.80）", "fucf node us5 (192.0.2.80)"]]) {
+    const dev = qrBrowserIn(w, { ip });
+    const asked = await (await dev.call("/qr/k/ask", { code: code.said })).json();
+    const { waiting } = await (await w.call("/account/qr/waiting", { headers: { cookie: phone } })).json();
+    assert.deepEqual(waiting.map((x) => x.place), [[zh, en]]);
+    assert.equal((await (await qrPhone(w, phone, asked.id)).post("/qr/approve", { number: asked.number })).http, 200);
+    assert.equal((await dev.finish(asked.id)).http, 200);
+    const html = await (await w.call("/account", { headers: { cookie: phone } })).text();
+    assert.ok(html.includes(` · ${"<span data-l=\"zh\">" + zh}</span>`) && !html.includes("127.0.0.1"));
+  }
+  // without the names (or with something that is no list of them) an address stays an address
+  for (const text of [undefined, "", "nonsense", "null"]) {
+    w.env.FUCF_NODES = text;
+    assert.equal((await place("192.0.2.80")).zh, "192.0.2.80");
+  }
+});
+
 test("QR sign-in: the phone sees who asks and types the number, and only the browser that asked is signed in, once", async () => {
   const w = policyWorld();
   const phone = await w.reg("alice");
@@ -2468,7 +2525,9 @@ test("QR sign-in: the phone sees who asks and types the number, and only the bro
   assert.match(seen.number, /^[1-9]\d$/);
   const again = await qrPhone(w, phone, q.id);
   assert.equal(again.claimed.http, 200, "the same phone may open it again");
-  assert.ok(!again.html.includes(`>${seen.number}<`) && !JSON.stringify(again.claimed).includes(seen.number), "the phone is not told the number");
+  // (the whole answer, not a search for the digits: the number may be 20, which is in "http":200 too)
+  assert.deepEqual(again.claimed, { http: 200, ok: true }, "the phone is not told the number");
+  assert.ok(!again.html.includes(`>${seen.number}<`), "nor on its page");
   assert.equal((await qrPhone(w, bob, q.id)).status, 404, "somebody else's by now");
 
   // another browser that knows the id learns nothing and collects nothing

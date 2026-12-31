@@ -1954,7 +1954,7 @@ function renderConsentPage({ client, user, scope, pendingId, csrfToken = "", red
   return renderShell("授权 Authorize", body);
 }
 
-function renderAccountPage({ user, passkeys, identities, sessions, allProviders, csrfToken = "", twoStep = null, emails = [], skips = [], qrCodes = [], qrUses = [], qrRequests = [] }) {
+function renderAccountPage({ env, user, passkeys, identities, sessions, allProviders, csrfToken = "", twoStep = null, emails = [], skips = [], qrCodes = [], qrUses = [], qrRequests = [] }) {
   const primary = normEmail(user.email);
   const emailRows = emails.map((e) => `
       <div class="row">
@@ -1995,7 +1995,7 @@ function renderAccountPage({ user, passkeys, identities, sessions, allProviders,
   const sessionRows = sessions.map((s) => `
     <div class="row">
       <div><b><span class="mono">${escapeHtml(s.sid.slice(0, 10))}…</span> ${s.current ? `<span class="tag pri">${t("当前", "This device")}</span>` : ""}</b>
-        <small>${escapeHtml(s.ip || "?")} · ${escapeHtml((s.ua || "Browser").slice(0, 72))}</small>${s.via ? `<small>${s.via === "qr" ? t("扫码登录", "signed in by QR code") : t(`用授权码“${String(s.via).slice(5)}”登录`, `signed in with the code \u201c${String(s.via).slice(5)}\u201d`)}</small>` : ""}</div>
+        <small>${addressHtml(env, s.ip)} · ${escapeHtml((s.ua || "Browser").slice(0, 72))}</small>${s.via ? `<small>${s.via === "qr" ? t("扫码登录", "signed in by QR code") : t(`用授权码“${String(s.via).slice(5)}”登录`, `signed in with the code \u201c${String(s.via).slice(5)}\u201d`)}</small>` : ""}</div>
       <button type="button" class="outbad sm" data-action="revoke-session" data-id="${escapeHtml(s.sid)}">${s.current ? t("退出", "Sign out") : t("撤销", "Revoke")}</button>
     </div>
   `).join("") || `<p class="empty">${t("没有活动会话。", "No active sessions.")}</p>`;
@@ -2033,7 +2033,7 @@ ${renderQrWaiting(qrRequests, qrCodes.length > 0)}
 
 ${twoStep ? renderTwoStepCard({ user: twoStep, hasPasskey: passkeys.length > 0 }) : ""}
 
-${renderQrCodesCard(qrCodes, sessions, qrUses)}
+${renderQrCodesCard(env, qrCodes, sessions, qrUses)}
 
 <div class="card">
   <div class="hd"><h2>${t("已连接的账户", "Connected accounts")}</h2></div>
@@ -4832,6 +4832,7 @@ async function handleAccountPage(request, env) {
 
   const sessions = (await sessionsOf(env, session.user.id)).map((s) => Object.assign({}, s, { current: s.sid === session.sid }));
   return htmlResponse(renderAccountPage({
+    env,
     user: session.user,
     passkeys,
     identities,
@@ -5178,6 +5179,43 @@ function requestIp(request) {
   return String((request.cf && request.cf.clientIp) || request.headers.get("cf-connecting-ip") || "").slice(0, 64);
 }
 
+// An address as people read it. The fleet's own nodes go by name (fucf says
+// which those are in FUCF_NODES): the device is that machine, or goes out
+// through it. A loopback address is nobody's: who it was got lost on the way
+// to the edge, so the page says that instead of an address that means nothing.
+let nodesRead = { text: "", nodes: {} };
+function nodeAt(env, ip) {
+  const text = String((env && env.FUCF_NODES) || "");
+  if (nodesRead.text !== text) {
+    let nodes = {};
+    try { nodes = JSON.parse(text) || {}; } catch (_) {}
+    nodesRead = { text, nodes };
+  }
+  return Object.hasOwn(nodesRead.nodes, ip) ? String(nodesRead.nodes[ip]) : "";
+}
+const NOBODYS = ["127.0.0.0/8", "0.0.0.0/8", "::1/128", "::/128"];
+const PRIVATE = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10"];
+// { kind: "node" | "none" | "private" | "public", ip, node }
+function addressOf(env, text) {
+  const ip = String(text || "").trim(), at = ruleIp(ip);
+  const node = nodeAt(env, ip);
+  if (node) return { kind: "node", ip, node };
+  if (!at || NOBODYS.some((n) => ruleInNet(at, n))) return { kind: "none", ip: "", node: "" };
+  return { kind: PRIVATE.some((n) => ruleInNet(at, n)) ? "private" : "public", ip, node: "" };
+}
+// [Chinese, English]
+function addressText(env, ip) {
+  const a = addressOf(env, ip);
+  if (a.kind === "node") return [`fucf 节点 ${a.node}（${a.ip}）`, `fucf node ${a.node} (${a.ip})`];
+  if (a.kind === "none") return ["地址未知", "address not known"];
+  if (a.kind === "private") return [`${a.ip}（内网地址）`, `${a.ip} (private network)`];
+  return [a.ip, a.ip];
+}
+function addressHtml(env, ip) {
+  const [zh, en] = addressText(env, ip);
+  return zh === en ? escapeHtml(zh) : t(zh, en);
+}
+
 // Where a request came from, as the row keeps it for whoever approves.
 function whereFrom(request) {
   const ip = requestIp(request);
@@ -5358,7 +5396,7 @@ async function handleQrPage(request, env, url, id) {
   const state = mine ? qrState(row) : "expired";
   const code = mine && row.code_id ? await qrRead(env, "SELECT name FROM qr_codes WHERE id = ?", row.code_id) : null;
   return htmlResponse(renderQrPage({
-    row: mine ? row : null, state, user: session.user, codeName: code ? code.name : "", csrfToken: session.sess.csrf_token || "",
+    env, row: mine ? row : null, state, user: session.user, codeName: code ? code.name : "", csrfToken: session.sess.csrf_token || "",
     away: mine && row.country && whereFrom(request).country && row.country !== whereFrom(request).country,
   }), mine ? 200 : 404);
 }
@@ -5461,7 +5499,7 @@ async function qrWaiting(env, userId) {
   const res = await env.AUTH_DB.prepare(`SELECT l.id, l.ua, l.ip, l.country, l.created_at, c.name FROM qr_logins l JOIN qr_codes c ON c.id = l.code_id
     WHERE l.user_id = ? AND l.kind = 'fixed' AND l.status = 'scanned' AND l.expires_at > ? ORDER BY l.created_at DESC LIMIT 20`)
     .bind(userId, nowSec()).all().catch(() => null);
-  return ((res && res.results) || []).map((r) => ({ id: r.id, from: uaName(r.ua), ip: r.ip, country: r.country, at: r.created_at, code: r.name }));
+  return ((res && res.results) || []).map((r) => ({ id: r.id, from: uaName(r.ua), ip: r.ip, place: addressText(env, r.ip), country: r.country, at: r.created_at, code: r.name }));
 }
 
 // ---- Ending what a fixed code opened ----
@@ -6161,7 +6199,7 @@ const QR_PLACE_SCRIPT = `
     try { return new Intl.DisplayNames([document.documentElement.getAttribute("data-lang") === "en" ? "en" : "zh-CN"], { type: "region" }).of(cc) || cc; } catch (e) { return cc; }
   }`;
 
-function renderQrPage({ row, state, user, codeName, csrfToken, away }) {
+function renderQrPage({ env, row, state, user, codeName, csrfToken, away }) {
   const who = `<p class="sub">${t("你登录的是：", "You are signed in as ")}<b style="color:var(--strong);font-weight:500">${escapeHtml(user.email || user.username || user.id)}</b></p>`;
   if (state !== "waiting" && state !== "scanned") {
     const text = state === "approved" || state === "done"
@@ -6175,7 +6213,7 @@ function renderQrPage({ row, state, user, codeName, csrfToken, away }) {
   <a class="btn wide-btn" href="/account">${t("返回我的账户", "Back to my account")}</a>
 </div>`);
   }
-  const fixed = row.kind === "fixed";
+  const fixed = row.kind === "fixed", from = addressOf(env, row.ip);
   const line = (zh, en, html) => `<li>${t(zh, en)}<br><b style="font-weight:500;color:var(--strong);overflow-wrap:anywhere">${html}</b></li>`;
   const app = row.app_name ? `${escapeHtml(row.app_name)}${Number(row.once) === 1 ? " · " + t("仅授权本网站", "this site only") : ""}` : "fucloudflare";
   const body = `
@@ -6184,11 +6222,12 @@ function renderQrPage({ row, state, user, codeName, csrfToken, away }) {
   ${who}
   <ul class="scopes">
     ${line("设备", "Device", escapeHtml(uaName(row.ua)))}
-    ${line("位置", "Place", `${row.country ? `<span data-cc="${escapeHtml(row.country)}">${escapeHtml(row.country)}</span> · ` : ""}<span class="mono">${escapeHtml(row.ip || "?")}</span>`)}
+    ${line("位置", "Place", `${row.country ? `<span data-cc="${escapeHtml(row.country)}">${escapeHtml(row.country)}</span> · ` : ""}${from.node ? `fucf ${t("节点", "node")} ${escapeHtml(from.node)} · ` : ""}${from.ip ? `<span class="mono">${escapeHtml(from.ip)}</span>${from.kind === "private" ? t("（内网地址）", " (private network)") : ""}` : t("地址未知", "address not known")}`)}
     ${fixed ? line("用的授权码", "Your code", escapeHtml(codeName || "?")) : ""}
     ${!fixed || row.app_name ? line("登录到", "Signs in to", app) : ""}
     ${line("请求时间", "Asked", `<span data-ago="${Math.max(0, nowSec() - Number(row.created_at))}"></span>`)}
   </ul>
+  ${from.kind === "node" ? `<p class="sub">${t(`这是 fucf 自己的节点：那台设备就是 ${from.node} 这台机器，或者正通过它上网。`, `This is one of fucf's own nodes: the device is the machine ${from.node} itself, or goes online through it.`)}</p>` : from.kind === "none" ? `<p class="sub">${t("没有拿到那台设备的地址，看不出它在哪里。请只凭眼前那台设备上的数字来判断。", "The address of that device is not known, so nothing here says where it is. Go only by the number on the device in front of you.")}</p>` : ""}
   ${away ? `<div class="alert">${t("那台设备和你现在的位置不在同一个国家或地区，请确认真的是你。", "That device is in another country than you are now. Make sure it is really yours.")}</div>` : ""}
   <div id="qr-msg" class="alert hidden" role="alert"></div>
   <form id="qr-yes">
@@ -6336,7 +6375,7 @@ document.addEventListener("DOMContentLoaded", function() {
       var card = document.createElement("div"); card.className = "alert qr-ask";
       var text = document.createElement("div"), b = document.createElement("b"), s = document.createElement("small"), a = document.createElement("a");
       b.textContent = L("有新设备想登录你的账户", "A new device wants to sign in to your account");
-      s.textContent = [w.from, w.country ? placeName(w.country) : "", w.ip, L("授权码：", "code: ") + w.code].filter(Boolean).join(" · ");
+      s.textContent = [w.from, w.country ? placeName(w.country) : "", w.place ? L(w.place[0], w.place[1]) : w.ip, L("授权码：", "code: ") + w.code].filter(Boolean).join(" · ");
       a.className = "btn pri sm"; a.href = "/qr/" + encodeURIComponent(w.id); a.textContent = L("去处理", "Answer");
       text.append(b, s); card.append(text, a); box.append(card);
     });
@@ -6359,7 +6398,7 @@ document.addEventListener("DOMContentLoaded", function() {
 </script>`;
 }
 
-function renderQrCodesCard(codes, sessions = [], uses = []) {
+function renderQrCodesCard(env, codes, sessions = [], uses = []) {
   const rows = codes.map((c) => {
     const live = qrCodeLive(c);
     const used = Number(c.uses) || 0, max = Number(c.max_uses) || 0;
@@ -6367,12 +6406,12 @@ function renderQrCodesCard(codes, sessions = [], uses = []) {
     // opened before sessions said which code: only its name is known
     const old = sessions.filter((s) => !s.code && s.via === "code:" + c.name);
     const data = { id: c.id, name: c.name, open: open.length, old: old.length, me: open.some((s) => s.current) };
-    const log = uses.filter((u) => u.code_id === c.id).slice(0, 10).map((u) => `<li>${fmtDateTime(u.created_at)} · ${escapeHtml(uaName(u.ua))} · ${escapeHtml(u.ip || "?")}${u.country ? ` · <span data-cc="${escapeHtml(u.country)}">${escapeHtml(u.country)}</span>` : ""}${u.app_name ? ` · ${escapeHtml(u.app_name)}` : ""}${Number(u.once) === 1 ? ` · ${t("仅授权本网站", "this site only")}` : ""}${Number(u.auto) === 1 ? ` · ${t("免确认", "no yes asked")}` : ""}</li>`).join("");
+    const log = uses.filter((u) => u.code_id === c.id).slice(0, 10).map((u) => `<li>${fmtDateTime(u.created_at)} · ${escapeHtml(uaName(u.ua))} · ${addressHtml(env, u.ip)}${u.country ? ` · <span data-cc="${escapeHtml(u.country)}">${escapeHtml(u.country)}</span>` : ""}${u.app_name ? ` · ${escapeHtml(u.app_name)}` : ""}${Number(u.once) === 1 ? ` · ${t("仅授权本网站", "this site only")}` : ""}${Number(u.auto) === 1 ? ` · ${t("免确认", "no yes asked")}` : ""}</li>`).join("");
     return `
     <div class="row" style="align-items:flex-start">
       <div style="min-width:0"><b>${escapeHtml(c.name)} ${live ? "" : `<span class="tag">${t("已失效", "No longer valid")}</span>`}${c.auto ? ` <span class="tag pri">${t("免确认", "No yes needed")}</span>` : ""}</b>
         <small>${t("创建于", "made")} ${fmtDate(c.created_at)} · ${Number(c.expires_at) ? t("到期", "until") + " " + fmtDate(c.expires_at) : t("长期有效", "no end date")} · ${max ? t(`已用 ${used}/${max} 次`, `${used} of ${max} uses`) : t(`用过 ${used} 次`, `${used} uses`)}</small>
-        ${c.last_used_at ? `<small>${t("上次登录", "last sign-in")} ${fmtDate(c.last_used_at)} · ${escapeHtml(uaName(c.last_ua))} · ${escapeHtml(c.last_ip || "?")}</small>` : ""}
+        ${c.last_used_at ? `<small>${t("上次登录", "last sign-in")} ${fmtDate(c.last_used_at)} · ${escapeHtml(uaName(c.last_ua))} · ${addressHtml(env, c.last_ip)}</small>` : ""}
         <small>${open.length ? t(`现在有 ${open.length} 个会话是用它登录的`, `${open.length} open session${open.length === 1 ? "" : "s"} signed in with it`) : t("现在没有用它登录的会话", "no open session signed in with it")}</small>
         ${log ? `<details class="uses"><summary>${t("最近的登录", "Latest sign-ins")}</summary><ul>${log}</ul></details>` : ""}
         <label class="check"><input type="checkbox" data-qr="auto" data-code="${escapeHtml(JSON.stringify(data))}" autocomplete="off"${c.auto ? " checked" : ""}><span>${t("免确认，扫了直接登录", "Sign in at once, without my yes")}</span></label></div>
@@ -6855,7 +6894,7 @@ async function adminUser(env, url, me, id) {
     ...passkeys.map((k) => `<div class="row"><div><b>${escapeHtml(k.name)} <span class="tag">${t(...waysText.passkey)}</span></b><small>${t("添加于", "added")} ${day(k.created_at)}${Number(k.last_used_at) ? ` · ${t("上次使用", "last used")} ${day(k.last_used_at)}` : ""}</small></div></div>`),
     ...identities.map((i) => `<div class="row"><div><b>${escapeHtml(nameP(i.provider))} <span class="tag">${t("第三方账户", "Linked account")}</span></b><small>${[i.username, i.email && i.email !== i.username ? i.email : "", i.username ? "" : i.provider_user_id].filter(Boolean).map(escapeHtml).join(" · ")} · ${t("绑定于", "linked")} ${day(i.created_at)}</small></div></div>`),
   ].join("");
-  const sessionRows = sessions.map((s) => `<div class="row"><div><b>${escapeHtml(uaName(s.ua))}</b><small>${escapeHtml(s.ip || "?")} · ${minute(s.created_at)}${s.via ? ` · ${s.via === "qr" ? t("扫码登录", "by QR code") : t(`用授权码“${String(s.via).slice(5)}”`, `with the code \u201c${String(s.via).slice(5)}\u201d`)}` : ""}</small></div></div>`).join("")
+  const sessionRows = sessions.map((s) => `<div class="row"><div><b>${escapeHtml(uaName(s.ua))}</b><small>${addressHtml(env, s.ip)} · ${minute(s.created_at)}${s.via ? ` · ${s.via === "qr" ? t("扫码登录", "by QR code") : t(`用授权码“${String(s.via).slice(5)}”`, `with the code \u201c${String(s.via).slice(5)}\u201d`)}` : ""}</small></div></div>`).join("")
     || `<p class="empty">${t("没有登录会话。", "No open sessions.")}</p>`;
   const body = `${crumb("/admin/users", "用户", "Users")}
 <div class="head"><div class="who"><span class="avatar" aria-hidden="true">${initial(nameOf(u))}</span><div><h1>${escapeHtml(nameOf(u))}</h1>

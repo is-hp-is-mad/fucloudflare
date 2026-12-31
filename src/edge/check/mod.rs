@@ -424,7 +424,9 @@ pub fn persons_report(plan: &Plan, sealed: &str, bits: u8, signals: &Value) -> V
     let text = plan.work_text(sealed);
     let n = (0u64..).find(|n| super::challenge::work_done(&text, *n, bits)).unwrap();
     let click = plan.step.kind == Kind::Click;
-    let mut report = serde_json::json!({ "n": n, "m": if click { "click" } else { "auto" }, "ms": 900, "s": signals,
+    // (a visitor in doubt gets work of millions of hashes, which take a browser their time: "work_off_page" otherwise)
+    let ms = 900 + n / 2000;
+    let mut report = serde_json::json!({ "n": n, "m": if click { "click" } else { "auto" }, "ms": ms, "s": signals,
         "ev": { "moves": 30, "dist": 500, "keys": 0, "touch": 0, "scroll": 0, "age": 1500 } });
     if click {
         report["c"] = serde_json::json!({ "trusted": true, "dt": 1200, "detail": 1, "pt": "mouse", "x": 12, "y": 9, "hold": 90, "ctr": false });
