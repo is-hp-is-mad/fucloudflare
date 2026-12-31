@@ -149,6 +149,13 @@ impl Front {
         rustls::server::ParsedCertificate::try_from(der).is_ok_and(|parsed| rustls::client::verify_server_name(&parsed, &name).is_ok())
     }
 
+    /// Host names under which the front can be asked: those of its certificate.
+    fn own_names(&self) -> Vec<String> {
+        let cert = self.cert.read().unwrap();
+        let names = cert.as_ref().map(|(_, der)| super::tls::cert_dns_names(der)).unwrap_or_default();
+        names.into_iter().map(|name| name.strip_prefix("*.").map(|zone| format!("h3-probe.{zone}")).unwrap_or(name)).collect()
+    }
+
     /// When the certificate the front presents runs out (Unix seconds).
     pub fn expires(&self) -> Option<i64> {
         let cert = self.cert.read().unwrap();
@@ -198,7 +205,11 @@ impl Front {
 
     /// For the node's status (crate::node).
     pub fn status(&self) -> serde_json::Value {
-        let (names, since) = self.names_at(super::stats::now_secs());
+        let (mut names, mut since) = self.names_at(super::stats::now_secs());
+        if names == Names::No && self.cert.read().unwrap().is_none() {
+            // nobody is told to come through it: whoever did so was no visitor lost
+            (names, since) = (Names::Unknown, 0);
+        }
         serde_json::json!({
             "port": self.port,
             "certificate_expires_on": self.expires().map(crate::store::rfc3339),
@@ -229,13 +240,7 @@ impl Front {
     /// notes how it arrives. Whether it arrived.
     pub async fn ask(&self, edge: &Edge) -> bool {
         // under a name its certificate covers: the front may insist on that, and only for those is it used
-        let name = {
-            let snap = edge.store.snapshot();
-            let panel = edge.panel.get().map(|(host, _)| host.clone());
-            let zones = snap.zones.keys().flat_map(|zone| [zone.clone(), format!("h3-probe.{zone}")]);
-            panel.into_iter().chain(zones).find(|name| self.covers(name))
-        };
-        let Some(name) = name else { return false };
+        let Some(name) = self.own_names().into_iter().find(|name| self.covers(name)) else { return false };
         let here = [IpAddr::from([127, 0, 0, 1]), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)];
         for ip in here.into_iter().chain(edge.edge_ips.iter().copied()) {
             let to = SocketAddr::new(ip, self.port);
@@ -454,6 +459,8 @@ mod tests {
         }
         assert_eq!(front.alt_svc("www.example.com").unwrap(), "h3=\":443\"; ma=86400");
         assert_eq!((front.alt_svc("example.org"), Front::new(8443, None).alt_svc.to_str().unwrap()), (None, "h3=\":8443\"; ma=86400"));
+
+        assert_eq!((front.own_names(), Front::new(443, None).own_names()), (vec!["example.com".to_string(), "h3-probe.example.com".into()], vec![]));
 
         // a front that names nobody is not advertised, until it does or nobody saw it for an hour
         let now = crate::edge::stats::now_secs();

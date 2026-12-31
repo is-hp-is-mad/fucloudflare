@@ -290,6 +290,48 @@ pub fn cert_validity(cert: &[u8]) -> Option<(i64, i64)> {
     Some((der_time(tag_from, from)?, der_time(tag_until, until)?))
 }
 
+/// The DNS names a DER certificate is for (its subjectAltName), as written there.
+pub fn cert_dns_names(cert: &[u8]) -> Vec<String> {
+    fn read(cert: &[u8]) -> Option<Vec<String>> {
+        let (_, cert, _) = der(cert)?;
+        let (_, mut fields, _) = der(cert)?;
+        // the extensions are the last field, [3]
+        let mut extensions = loop {
+            let (tag, value, more) = der(fields)?;
+            if tag == 0xA3 {
+                break der(value)?.1;
+            }
+            fields = more;
+        };
+        while let Some((_, extension, more)) = der(extensions) {
+            extensions = more;
+            let (_, oid, mut value) = der(extension)?;
+            if oid != [0x55, 0x1D, 0x11] {
+                continue;
+            }
+            // (a "critical" flag may stand before the value)
+            let value = loop {
+                let (tag, v, more) = der(value)?;
+                if tag == 0x04 {
+                    break v;
+                }
+                value = more;
+            };
+            let mut names = der(value)?.1;
+            let mut found = Vec::new();
+            while let Some((tag, name, more)) = der(names) {
+                if tag == 0x82 {
+                    found.extend(std::str::from_utf8(name).ok().map(str::to_ascii_lowercase));
+                }
+                names = more;
+            }
+            return Some(found);
+        }
+        None
+    }
+    read(cert).unwrap_or_default()
+}
+
 /// Validity of the first (leaf) certificate of a PEM chain.
 pub fn pem_validity(cert_pem: &str) -> Option<(i64, i64)> {
     let leaf = CertificateDer::pem_slice_iter(cert_pem.as_bytes()).next()?.ok()?;

@@ -3869,7 +3869,7 @@ const METHOD = { password: "密码", "password+totp": "密码 + 验证码", "pas
 // what goes out through it); a loopback address is nobody's: who it was got lost on the way to the edge.
 const ipHtml = ip => {
   const s = String(ip ?? ""), node = (sys.node_addresses || {})[s];
-  if (/^(127\.|0\.0\.0\.0$|::1?$|::ffff:127\.)/i.test(s)) return `<span class="hint" title="${esc(s)}">地址未知</span>`;
+  if (!s || /^(127\.|0\.0\.0\.0$|::1?$|::ffff:127\.)/i.test(s)) return `<span class="hint" title="${esc(s)}">地址未知</span>`;
   return `<span class="mono">${esc(s)}</span>${node ? ` <span class="tag">节点 ${esc(node)}</span>` : ""}`;
 };
 const agentName = ua => {
@@ -3943,7 +3943,7 @@ const AUDIT = { "user.create": "创建用户", "user.update": "修改用户", "u
 const userState = u => (u.disabled ? '<span class="st bad">已停用</span>' : u.locked ? '<span class="st bad">暂时锁定</span>' : u.must_change_password ? '<span class="st">待改初始密码</span>' : '<span class="st ok">正常</span>');
 const AUDIT_COLS = () => [
       { label: "时间", fmt: e => when(e.at) }, { label: "谁", fmt: e => esc(e.actor) }, { label: "做了什么", fmt: e => `<span class="tag ${e.action === "login.failed" ? "bad" : ""}">${AUDIT[e.action] || esc(e.action)}</span>` },
-      { label: "详情", fmt: e => esc(e.detail) }, { label: "IP", fmt: e => ipHtml(e.ip) },
+      { label: "详情", fmt: e => esc(e.detail) }, { label: "IP", fmt: e => (e.ip ? ipHtml(e.ip) : "") },
     ];
 // whether a text names this address, and not another one that only ends or starts the same way
 const namesMail = (text, mail) => new RegExp("(^|[^\\w.+-])" + mail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\w-]|\\.\\w)", "i").test(String(text || ""));
