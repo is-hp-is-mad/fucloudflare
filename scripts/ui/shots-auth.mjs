@@ -139,7 +139,9 @@ console.log("this site only: ok");
     await phone.goto(address);
     await pc.waitForSelector("#qr-number:not(.hidden)", { timeout: 15000 }).catch(async () => bad("the computer shows no number: " + await text(pc)));
     if (await pc.locator("#qr-code").isVisible()) bad("the code is still there after the scan");
-    if (!(await text(phone)).includes("127.0.0.1")) bad("the phone is not told the address: " + await text(phone));
+    // (everything here comes from 127.0.0.1, which is nobody's address: said so, not shown)
+    const told = await text(phone);
+    if (!/地址未知|address not known/.test(told) || told.includes("127.0.0.1")) bad("what the phone is told about the address: " + told);
     await fits(phone, "phone"); await shot(phone, name + "-phone"); await shot(pc, name + "-number");
     const [req] = await Promise.all([
       pc.waitForRequest((q) => q.url().startsWith(back), { timeout: 20000 }).catch(() => null),

@@ -143,6 +143,7 @@ impl AuthService {
         env.remove(INTERNAL_VAR);
         // the sign-in rules come from the configuration alone (builtin_script)
         env.remove(RULES_VAR);
+        env.remove(NODES_VAR);
         env
     }
 
@@ -223,11 +224,33 @@ pub fn builtin_script(d: &Data) -> Option<WorkerScript> {
     if !d.deployment.as_ref().is_some_and(|dep| dep.sign_in_check_off) {
         script.vars.insert(CHECK_VAR.to_string(), "on".to_string());
     }
+    let nodes = nodes_by_address(d);
+    if !nodes.is_empty() {
+        script.vars.insert(NODES_VAR.to_string(), json!(nodes).to_string());
+    }
     let rules = crate::edge::access::rules::of(d);
     if !rules.idle() {
         script.vars.insert(RULES_VAR.to_string(), rules.for_the_script(d.access_settings.as_ref().map(|s| s.client_id.as_str()).unwrap_or_default()));
     }
     Some(script)
+}
+
+/// [`nodes_by_address`], as JSON: where a sign-in came from a node of the
+/// fleet, the provider's pages say so beside the address.
+pub const NODES_VAR: &str = "FUCF_NODES";
+
+/// The fleet's own nodes by address, for whoever shows addresses to people:
+/// a visitor who comes from one is a browser on that machine, or goes out
+/// through a proxy there.
+pub fn nodes_by_address(d: &Data) -> BTreeMap<String, String> {
+    let mut by_address: BTreeMap<String, String> = BTreeMap::new();
+    for n in &d.nodes {
+        for ip in n.ipv4.map(|ip| ip.to_string()).into_iter().chain(n.ipv6.map(|ip| ip.to_string())) {
+            // (two nodes with one address: it may be either)
+            by_address.entry(ip).and_modify(|names| *names = format!("{names} / {}", n.name)).or_insert_with(|| n.name.clone());
+        }
+    }
+    by_address
 }
 
 /// The variable that tells the provider's pages of the human check before a sign-in.
@@ -287,7 +310,7 @@ fn check_entry(kind: &str, name: &str, value: &str) -> Result<(), String> {
     if name == KV_BINDING || name == D1_BINDING {
         return Err(format!("{kind} '{name}': that name is the binding to the reserved storage"));
     }
-    if name == INTERNAL_VAR || name == RULES_VAR {
+    if name == INTERNAL_VAR || name == RULES_VAR || name == NODES_VAR {
         return Err(format!("{kind} '{name}': that name is fucf's own"));
     }
     if value.len() > MAX_VALUE_BYTES {
@@ -1029,6 +1052,19 @@ mod tests {
         let s = new_client_secret().unwrap();
         assert!(s.starts_with("sec_") && s.len() == 4 + 43, "{s}");
         assert_ne!(s, new_client_secret().unwrap());
+    }
+
+    #[test]
+    fn the_script_is_told_which_addresses_are_nodes() {
+        let node = |name: &str, v4: Option<&str>, v6: Option<&str>| serde_json::from_value(json!({ "name": name, "ipv4": v4, "ipv6": v6 })).unwrap();
+        let mut d = Data::default();
+        d.auth_services.push(AuthService { id: ID.into(), enabled: true, host: "auth.example.com".into(), kv_namespace_id: "k".into(), d1_database_id: "d".into(), ..Default::default() });
+        d.auth_services[0].vars.insert(NODES_VAR.into(), "{}".into());
+        assert!(!builtin_script(&d).unwrap().vars.contains_key(NODES_VAR), "fucf says it, no setting does");
+        d.nodes = vec![node("us5", Some("192.0.2.80"), Some("2001:db8:5:0::41f1")), node("b", None, Some("2001:db8:5::41f1")), node("new", None, None)];
+        let said: Value = serde_json::from_str(&builtin_script(&d).unwrap().vars[NODES_VAR]).unwrap();
+        assert_eq!(said, json!({ "192.0.2.80": "us5", "2001:db8:5::41f1": "us5 / b" }));
+        assert!(parse_update(&json!({ "vars": { NODES_VAR: "{}" } })).unwrap_err().contains("fucf's own"));
     }
 
     #[test]

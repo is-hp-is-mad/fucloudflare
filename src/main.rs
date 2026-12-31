@@ -1335,7 +1335,7 @@ async fn main() -> anyhow::Result<()> {
             edge_listeners.push(listener.local_addr()?);
             let front = Arc::new(edge::front::Front::new(args.h3_front_port, args.h3_front_cert.clone()));
             let _ = edge.front.set(front.clone());
-            tokio::spawn(front.clone().watch());
+            tokio::spawn(front.clone().watch(edge.clone()));
             serving.push(Box::pin(edge::front::serve_with_limit(listener, edge.clone(), 4096)));
             Some(front)
         }

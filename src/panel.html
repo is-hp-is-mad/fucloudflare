@@ -2334,7 +2334,7 @@ function liveDraw() {
     // network goes under the address, so the table fits a desktop card instead of scrolling sideways
     { label: "时间", fmt: e => `<span title="${esc(when(e.time))}">${esc(logClock(e.time))}</span>` }, { label: "节点", fmt: e => `<span class="mono">${esc(e.node || "—")}</span>` }, { label: "状态", fmt: e => statusTag(e.status) },
     { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(e.method + " " + e.host + e.path)}</span>` },
-    { label: "缓存", fmt: e => esc(e.cache || "—") + (e.cache_reason ? `<span class="sub">${esc(cacheWhy(e.cache_reason))}</span>` : "") }, { label: "客户端", fmt: e => `<span class="mono">${esc(e.client_ip)}</span>${e.country || e.asn ? `<span class="sub">${[e.country ? esc(e.country) : "", e.asn ? "AS" + esc(e.asn) : ""].filter(Boolean).join(" · ")}</span>` : ""}` },
+    { label: "缓存", fmt: e => esc(e.cache || "—") + (e.cache_reason ? `<span class="sub">${esc(cacheWhy(e.cache_reason))}</span>` : "") }, { label: "客户端", fmt: e => `${ipHtml(e.client_ip)}${e.country || e.asn ? `<span class="sub">${[e.country ? esc(e.country) : "", e.asn ? "AS" + esc(e.asn) : ""].filter(Boolean).join(" · ")}</span>` : ""}` },
     { label: "协议", fmt: e => esc(e.protocol) }, { label: "耗时", fmt: e => esc(e.duration_ms) + " ms", cls: "num" },
     { label: "回源", fmt: e => (e.origin_via ? `<span class="tag${e.origin_via === "tunnel_fallback" ? " warn" : ""}">${esc(LVIA[e.origin_via] || e.origin_via)}</span>` : '<span class="hint">—</span>') },
     { label: "安全动作", fmt: e => (e.action ? `<span class="tag bad">${esc(LACT[e.action] || e.action)}</span>` : '<span class="hint">—</span>') },
@@ -2790,7 +2790,7 @@ const AN_BOX = {
     return `<p class="hint" style="padding:10px 14px 0">符合条件的 ${num(r.total)} 条${r.oldest ? `，最早保存到 ${when(r.oldest)}` : ""}</p>` + table([
       { label: "时间", cls: "nw", fmt: e => when(e.occurred_at) }, { label: "来源", cls: "nw", fmt: e => esc(SRC[e.source] || e.source) },
       { label: "动作", cls: "nw", fmt: e => `<span class="tag ${TONE[e.action] || ""}">${esc(ACT[e.action] || e.action)}</span>` }, { label: "规则或原因", cls: "txt", fmt: e => esc(secWhy(e.description) || "—") },
-      { label: "客户端", cls: "nw", fmt: e => `${lk("anPick", `<span class="mono">${esc(e.client_ip)}</span>`, { k: "ip", v: e.client_ip })}<span class="sub">${e.country ? esc(ccName(e.country)) : ""}${Number(e.asn) > 0 ? " · AS" + esc(e.asn) : ""}</span>` },
+      { label: "客户端", cls: "nw", fmt: e => `${lk("anPick", ipHtml(e.client_ip), { k: "ip", v: e.client_ip })}<span class="sub">${e.country ? esc(ccName(e.country)) : ""}${Number(e.asn) > 0 ? " · AS" + esc(e.asn) : ""}</span>` },
       { label: "节点", cls: "nw", fmt: e => esc(e.node || "—") },
       { label: "请求", cls: "req", fmt: e => `<span class="mono">${esc(anCut(e.method + " " + e.host + e.uri, 160))}</span>` }], r.items, null,
       "<b>没有符合条件的安全事件</b>被防火墙、限速或托管规则处理的请求会出现在这里；可以放宽筛选条件或换个时间范围。") + anPager("evPage", "anEv", r);
@@ -2817,7 +2817,7 @@ const AN_BOX = {
     const counts = [{ label: "攻击", cls: "num", fmt: x => num(x.attacks) }, { label: "封禁后拦下", cls: "num", fmt: x => num(x.blocked) }, { label: "合计", cls: "num", fmt: x => `<b>${num(x.total)}</b>` }];
     const empty = AN.banQ ? "<b>没有匹配的条目</b>换个关键词试试。" : "<b>时间范围内没有因攻击被封禁的地址</b>自动防火墙封禁的地址会出现在这里。";
     const cols = board === "ips" ? [rank,
-      { label: "IP", cls: "nw", fmt: c => lk("anPick", `<span class="mono">${esc(c.ip)}</span>`, { k: "ip", v: c.ip.replace(/::\/64$/, ":").replace(/\/\d+$/, "") }) },
+      { label: "IP", cls: "nw", fmt: c => lk("anPick", ipHtml(c.ip), { k: "ip", v: c.ip.replace(/::\/64$/, ":").replace(/\/\d+$/, "") }) },
       { label: "国家/地区", cls: "nw", fmt: c => ccCell(c.country) }, { label: "ASN", fmt: c => asnCell(c.asn, c.as_org) }, ...counts,
       { label: "最近一次", cls: "nw", fmt: c => (c.last_at ? when(c.last_at) : '<span class="hint">—</span>') },
       { label: "封禁", cls: "nw", fmt: c => (c.banned_until ? `<span class="st bad">封禁中</span><span class="sub">封禁到 ${when(c.banned_until)}</span>` : '<span class="st">已解封</span>') }]
@@ -3865,6 +3865,13 @@ function mustChange() {
 // ------------------------------------------------------- account, users ----
 const ROLE = { admin: "管理员", editor: "编辑", viewer: "只读" };
 const METHOD = { password: "密码", "password+totp": "密码 + 验证码", "password+backup_code": "密码 + 备用验证码", "password+passkey": "密码 + 通行密钥", passkey: "通行密钥", oauth: "OAuth SSO" };
+// A visitor's address as people read it. One of the fleet's own nodes goes by name too (a browser on that machine, or
+// what goes out through it); a loopback address is nobody's: who it was got lost on the way to the edge.
+const ipHtml = ip => {
+  const s = String(ip ?? ""), node = (sys.node_addresses || {})[s];
+  if (/^(127\.|0\.0\.0\.0$|::1?$|::ffff:127\.)/i.test(s)) return `<span class="hint" title="${esc(s)}">地址未知</span>`;
+  return `<span class="mono">${esc(s)}</span>${node ? ` <span class="tag">节点 ${esc(node)}</span>` : ""}`;
+};
 const agentName = ua => {
   const b = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : ua.split("/")[0] || "未知";
   const o = /Windows/.test(ua) ? "Windows" : /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iOS" : /Mac OS/.test(ua) ? "macOS" : /Linux/.test(ua) ? "Linux" : "";
@@ -3882,7 +3889,7 @@ async function viewAccount() {
   const out = { title: "账户与安全", sub: `${esc(a.email)} · ${ROLE[a.role]}` };
   if (on === "~sessions") return { ...out, body: tabs +
     card(`登录会话 <span class="cnt">${ses.length}</span>`, "", table([
-      { label: "设备", fmt: s => `<span title="${esc(s.agent)}">${esc(agentName(s.agent))}</span>${s.current ? ' <span class="tag ok">当前</span>' : ""}` }, { label: "IP", fmt: s => `<span class="mono">${esc(s.ip)}</span>` },
+      { label: "设备", fmt: s => `<span title="${esc(s.agent)}">${esc(agentName(s.agent))}</span>${s.current ? ' <span class="tag ok">当前</span>' : ""}` }, { label: "IP", fmt: s => ipHtml(s.ip) },
       { label: "登录方式", fmt: s => METHOD[s.method] || esc(s.method) }, { label: "登录时间", fmt: s => when(s.created_on) }, { label: "最近活动", fmt: s => when(s.last_seen_on) },
     ], ses, s => (s.current ? "" : lk("sesDel", "下线", { id: s.id }, "bad")), "")) };
   if (tokensToo) return { ...out, body: tabs +
@@ -3936,7 +3943,7 @@ const AUDIT = { "user.create": "创建用户", "user.update": "修改用户", "u
 const userState = u => (u.disabled ? '<span class="st bad">已停用</span>' : u.locked ? '<span class="st bad">暂时锁定</span>' : u.must_change_password ? '<span class="st">待改初始密码</span>' : '<span class="st ok">正常</span>');
 const AUDIT_COLS = () => [
       { label: "时间", fmt: e => when(e.at) }, { label: "谁", fmt: e => esc(e.actor) }, { label: "做了什么", fmt: e => `<span class="tag ${e.action === "login.failed" ? "bad" : ""}">${AUDIT[e.action] || esc(e.action)}</span>` },
-      { label: "详情", fmt: e => esc(e.detail) }, { label: "IP", fmt: e => `<span class="mono">${esc(e.ip)}</span>` },
+      { label: "详情", fmt: e => esc(e.detail) }, { label: "IP", fmt: e => ipHtml(e.ip) },
     ];
 // whether a text names this address, and not another one that only ends or starts the same way
 const namesMail = (text, mail) => new RegExp("(^|[^\\w.+-])" + mail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\w-]|\\.\\w)", "i").test(String(text || ""));
@@ -3988,11 +3995,13 @@ async function viewFleet() {
   const rel = f.release, tgt = rel.target, admin = me.role === "admin";
   const short = x => (x ? `<span class="mono" title="${esc(x)}">${esc(String(x).slice(0, 12))}</span>` : '<span class="hint">未上报</span>');
   const versions = [...new Set(f.nodes.map(n => n.exe).filter(Boolean))];
+  // its HTTP/3 front passes visitors on without their addresses (crate::edge::front)
+  const nameless = n => n.online && ((n.status || {}).http3_front || {}).names_visitors === false;
   const pillCls = n => {
     const c = n.configured, u = n.traffic || {};
     if (c && !c.enabled) return "off";
     if (!n.online || !n.healthy || u.state === "limited") return "bad";
-    if (u.state && u.state !== "ok") return "warn";
+    if (u.state && u.state !== "ok" || nameless(n)) return "warn";
     return "";
   };
   const pillMeta = n => {
@@ -4092,6 +4101,14 @@ async function viewFleet() {
         return (d.active_bans ? `<span class="tag bad">封禁 ${num(d.active_bans)}</span> ${bans}${d.active_bans > 5 ? '<span class="hint"> 等</span>' : ""}` : '<span class="tag ok">无封禁</span>') +
           `<span class="hint">　累计 新连接 ${num(c.connections)} · 半开 ${num(c.half_open)} · UDP ${num(c.udp_datagrams)} · 无效初始包 ${num(c.quic_invalid)} · 已拒绝 TCP ${num(r.tcp_connections)} / UDP ${num(r.udp_datagrams)}</span>`;
       })()],
+      ["HTTP/3 前置", (() => {
+        const h = s.http3_front;
+        if (!h) return '<span class="hint">没有用前置，HTTP/3 由 fucf 自己接</span>';
+        if (h.names_visitors === undefined) return '<span class="hint">这个版本还不上报</span>';
+        if (h.names_visitors === null) return '<span class="tag">还没查到</span><span class="hint">　前置就是占着 UDP 443 的 QUIC 服务（如 Hysteria）。还不知道它转来的请求带不带访客地址</span>';
+        return h.names_visitors ? '<span class="tag ok">认得出访客</span><span class="hint">　占着 UDP 443 的服务（如 Hysteria）转来的请求带着访客地址</span>'
+          : `<span class="tag bad">认不出访客</span><span class="hint">　${esc(when(h.names_visitors_since))} 起，占着 UDP 443 的服务转来的请求不带访客地址。这个节点先不用 HTTP/3，让访客走 TCP。Hysteria 要在 masquerade 的 proxy 下加上 <code>xForwarded: true</code> 再重启，加好后几分钟内自动恢复</span>`;
+      })()],
       ["大陆连通", (() => {
         const g = s.gfw;
         if (!g || (g.v4_tcp == null && g.v4_udp == null && g.v6_tcp == null && g.v6_udp == null)) return '<span class="hint">待探测</span>';
@@ -4149,7 +4166,7 @@ async function viewFleet() {
     return { crumb: back, title: `<span class="mono">${esc(n.name)}</span> ${r.state}`, acts: r.acts, body:
       card("概况", "", r.group(["角色", "地址", "自动探测", "负责大洲", "程序版本", "配置同步 (HLC)"])) +
       card("流量与限流", "", r.group(["分档限流", "本周期流量", "网卡流量", "节点间流量"])) +
-      card("运行情况", "", r.group(["运行时长", "进程 / 主机内存", "负载", "边缘缓存", "大陆连通"])) +
+      card("运行情况", "", r.group(["运行时长", "进程 / 主机内存", "负载", "边缘缓存", "HTTP/3 前置", "大陆连通"])) +
       card("发件与防护", "", r.group(["发件", "四层防护"])) +
       (admin && n.configured ? card("删除", "", setRow("删除节点", "从机群里去掉它的登记，解析不再给出它，机器上的程序不受影响。调度规则或名称服务器还用着它时删不掉。开着自动登记的节点过一会儿会自己再登记，要一直不用它，就在设置里停用。", btn("nodeDel", "删除节点", { id: n.configured.id }, "outbad")), "danger") : "") };
   }
@@ -4164,7 +4181,7 @@ async function viewFleet() {
       tile("配置同步", f.nodes.every(n => n.in_sync) ? "全部同步" : `${f.nodes.filter(n => !n.in_sync).length} 个落后`, "HLC/LWW 双向同步", "", "bolt")}${tile("滚动发布", tgt ? PHASE[ph.phase] || ph.phase : "无", tgt ? tgt.sha256.slice(0, 12) : "", at("fleet", "~releases"), "code")}</div>` +
     card("节点 " + cntOf(shown, f.nodes), findBox("fleetNodes", f.nodes.length, "搜索节点") + pickBox("fleetNodes", kinds, "按状态筛选节点"), table([
       { label: "节点", fmt: n => nameLink(n.name, at("fleet", n.name)) + (n.self ? ' <span class="tag ok">本机</span>' : "") + (n.role === "accelerate" ? ' <span class="tag warn">加速</span>' : "") + (n.configured && n.configured.mail_send ? ' <span class="tag">发件</span>' : ""), sort: n => n.name },
-      { label: "状态", fmt: n => nodeRows(n).state },
+      { label: "状态", fmt: n => nodeRows(n).state + (nameless(n) ? ` <a class="tag bad" href="${at("fleet", n.name)}">HTTP/3 认不出访客</a>` : "") },
       { label: "负责大洲", fmt: n => nodeRows(n).row("负责大洲") },
       { label: "本周期流量", fmt: n => nodeRows(n).row("本周期流量"), sort: n => (n.traffic || {}).used_bytes, desc: true },
       { label: "版本", fmt: n => (tagOf(n.exe) ? `<span class="tag blue">${esc(tagOf(n.exe))}</span>` : short(n.exe)), cls: "nw" },
@@ -6775,7 +6792,7 @@ async function axLogPage() {
   return [card(`最近的登录判定 <span class="cnt">${v.log.length}</span>`, findBox("axLog", v.log.length, "搜索账号、应用、规则"), axTable([
     { label: "时间", cls: "axr nw", fmt: l => `${when(new Date(l.at).toISOString())}${l.node ? `<small data-noi18n>${esc(l.node)}</small>` : ""}` },
     { label: "结果", fmt: l => { const [c, t] = AX_WHAT[l.what] || ["", l.what]; return `<span class="st ${c}">${t}</span>`; } },
-    { label: "账号", cls: "axr", fmt: l => `${axNo(l.name || l.uid)}<small>${axNo(l.ip)}${l.country ? " " + countryName(l.country) : ""}</small>` },
+    { label: "账号", cls: "axr", fmt: l => `${axNo(l.name || l.uid)}<small>${ipHtml(l.ip)}${l.country ? " " + countryName(l.country) : ""}</small>` },
     { label: "应用", l: 1, fmt: l => l.app ? axApp(l.app) : '<span class="hint">—</span>' },
     { label: "怎么登录的", l: 1, fmt: l => axMethod(l.first) + (l.steps && l.steps.length ? "，过了 " + axList(l.steps.map(axStep)) : "") },
     { label: "原因", l: 1, cls: "axr", fmt: l => [axWhy(l), name(l) && `规则 ${name(l)}`].filter(Boolean).join("，") || '<span class="hint">—</span>' },
@@ -6940,7 +6957,7 @@ Object.assign(A, {
       { label: "怎么登录的", fmt: s => axMethod(s.first || "") },
       { label: "过了哪些验证", fmt: s => axList(Object.keys(s.steps || {}).map(axStep)) || '<span class="hint">没有</span>' },
       // (.txt: at least 14em, so an IPv4 address keeps to one line and an IPv6 one may take two; a column of its own was squeezed to a character)
-      { label: "浏览器和 IP", cls: "txt", fmt: s => axNo(s.ua || "—") + `<div class="hint">${axNo(s.ip || "—")}</div>` },
+      { label: "浏览器和 IP", cls: "txt", fmt: s => axNo(s.ua || "—") + `<div class="hint">${s.ip ? ipHtml(s.ip) : "—"}</div>` },
     ], l, null, "<b>没有打开的会话</b>") + '<p class="hint">面板和 Access 站点的会话由这些登录换来，要一起结束就用“全部下线”。</p>', "", false, "xwide");
   },
   axEnroll: d => {
@@ -7170,7 +7187,7 @@ function tunAttemptsHtml(t) {
   const rows = (t.attempts || []).flatMap(n => [n.last, n.last_failure && n.last_failure.at !== (n.last && n.last.at) ? n.last_failure : null]).filter(Boolean)
     .sort((a, b) => (b.at > a.at ? 1 : -1));
   if (!rows.length) return `<p>${esc(TUN_NO_ATTEMPT)}</p>`;
-  const tr = rows.map(a => `<tr><td>${when(a.at)}</td><td class="mono">${esc(a.node)}</td><td class="mono">${esc(a.client_ip)}</td><td>${esc(a.client_version || "—")}</td><td class="${a.ok ? "" : lv(a.detail || "")}">${a.ok ? '<span class="st ok">已连接</span>' : esc(a.detail)}</td></tr>`).join("");
+  const tr = rows.map(a => `<tr><td>${when(a.at)}</td><td class="mono">${esc(a.node)}</td><td>${ipHtml(a.client_ip)}</td><td>${esc(a.client_version || "—")}</td><td class="${a.ok ? "" : lv(a.detail || "")}">${a.ok ? '<span class="st ok">已连接</span>' : esc(a.detail)}</td></tr>`).join("");
   return `<p>每个节点最近一次连接尝试和最近一次失败（保留 24 小时）。连不上任何节点时这里不会有记录，要看客户端日志里每次失败的 stage=。</p>
     <div class="tw"><table><thead><tr><th>时间</th><th>节点</th><th>客户端地址</th><th>版本</th><th>结果</th></tr></thead><tbody>${tr}</tbody></table></div>
     ${t.connections.length ? "" : `<p class="hint">节点报告过“已连接”而这里仍显示离线：那个节点的在线通告到不了面板所在的节点，看它日志里的 tunnel presence 警告。</p>`}`;
@@ -10007,6 +10024,17 @@ const I18N_EN = {
   "无封禁": "No bans",
   "累计 新连接 {} · 半开 {} · UDP {} · 无效初始包 {} · 已拒绝 TCP {} / UDP {}": "Total new connections {} · half-open {} · UDP {} · invalid initial packets {} · refused TCP {} / UDP {}",
   "大陆连通": "Mainland China reachability",
+  "地址未知": "Address not known",
+  "HTTP/3 前置": "HTTP/3 front",
+  "没有用前置，HTTP/3 由 fucf 自己接": "No front: fucf takes HTTP/3 itself",
+  "还没查到": "Not known yet",
+  "前置就是占着 UDP 443 的 QUIC 服务（如 Hysteria）。还不知道它转来的请求带不带访客地址": "The front is the QUIC server that holds UDP 443 (Hysteria, say). Whether the requests it passes on carry the visitor's address is not known yet",
+  "认得出访客": "Names its visitors",
+  "占着 UDP 443 的服务（如 Hysteria）转来的请求带着访客地址": "The server that holds UDP 443 (Hysteria, say) passes requests on with the visitor's address",
+  "认不出访客": "Does not name its visitors",
+  "{} 起，占着 UDP 443 的服务转来的请求不带访客地址。这个节点先不用 HTTP/3，让访客走 TCP。Hysteria 要在 masquerade 的 proxy 下加上": "Since {}, the server that holds UDP 443 passes requests on without the visitor's address. This node keeps off HTTP/3 and sends visitors to TCP meanwhile. For Hysteria, add",
+  "再重启，加好后几分钟内自动恢复": "under proxy in its masquerade and restart it; the node notices by itself within a few minutes",
+  "HTTP/3 认不出访客": "HTTP/3 front names no visitors",
   "重启 fucf": "Restart fucf",
   "清空缓存": "Clear cache",
   "调度与流量设置": "Steering and traffic settings",
