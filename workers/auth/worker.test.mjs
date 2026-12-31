@@ -2525,7 +2525,9 @@ test("QR sign-in: the phone sees who asks and types the number, and only the bro
   assert.match(seen.number, /^[1-9]\d$/);
   const again = await qrPhone(w, phone, q.id);
   assert.equal(again.claimed.http, 200, "the same phone may open it again");
-  assert.ok(!again.html.includes(`>${seen.number}<`) && !JSON.stringify(again.claimed).includes(seen.number), "the phone is not told the number");
+  // (the whole answer, not a search for the digits: the number may be 20, which is in "http":200 too)
+  assert.deepEqual(again.claimed, { http: 200, ok: true }, "the phone is not told the number");
+  assert.ok(!again.html.includes(`>${seen.number}<`), "nor on its page");
   assert.equal((await qrPhone(w, bob, q.id)).status, 404, "somebody else's by now");
 
   // another browser that knows the id learns nothing and collects nothing
