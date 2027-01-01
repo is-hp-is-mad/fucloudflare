@@ -210,7 +210,7 @@ async fn grpc_reaches_a_node_records_origin_through_another_node() {
     assert_eq!(resp.status(), StatusCode::OK, "{:?}", resp.headers());
     assert_eq!(resp.headers()["x-origin-saw"], "HTTP/2.0 authority=grpc.inside.example te=trailers type=application/grpc path=/pkg.Echo/Chat");
     let mut body = resp.into_body();
-    for message in ["one", "two"] {
+    for message in ["\0\0\0\0\x03one", "\0\0\0\0\x03two"] {
         tx.send(Bytes::from(message)).await.unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(5), body.frame()).await.expect("not held back").unwrap().unwrap();
         assert_eq!(frame.into_data().unwrap(), format!("echo:{message}"));

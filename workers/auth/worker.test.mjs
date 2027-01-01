@@ -80,13 +80,20 @@ function makeD1() {
   // fleet; a batch is one trip, and one transaction.
   let writeTrips = 0;
   let inBatch = false;
+  let batches = Promise.resolve();
   return {
     get execCalls() { return execCalls; },
     get writeTrips() { return writeTrips; },
     prepare(sql) {
       return new Stmt(sql);
     },
-    async batch(stmts) {
+    // (one after the other, as the database's primary takes them)
+    batch(stmts) {
+      const turn = batches.then(() => this.together(stmts));
+      batches = turn.catch(() => {});
+      return turn;
+    },
+    async together(stmts) {
       writeTrips++;
       inBatch = true;
       db.exec("BEGIN");
@@ -1362,7 +1369,7 @@ test("Apps: which ways of signing in they take, and the second step off, if set 
   assert.equal(locked.status, 429, "after five wrong tries it is locked for a while");
   assert.equal((await locked.json()).error, "mfa_locked");
   assert.equal((await verify4({ method: "backup", code: confirmed.backup_codes[1] })).status, 429, "backup codes too");
-  await w.env.AUTH_KV.delete("mfa_fail:" + (await w.env.AUTH_DB.prepare("SELECT id FROM users WHERE username = 'alice'").first()).id);
+  await w.env.AUTH_DB.prepare("DELETE FROM attempts").run();
 
   // if set up: only those who have one are asked
   await admin({ action: "client-policy", mfa_policy: "if_present" });
@@ -3578,7 +3585,7 @@ async function ruledWorld(extra = {}) {
     patch: async (cookie, change) => { const k = "session:" + cookie.split("=")[1]; await w.env.AUTH_KV.put(k, JSON.stringify(Object.assign(JSON.parse(await w.env.AUTH_KV.get(k)), change))); },
     totp: async (name) => w.env.AUTH_DB.prepare("UPDATE users SET totp_secret = ?, totp_enabled = 1 WHERE username = ?").bind(secret, name).run(),
     // the next code nobody used (each is good once)
-    code: async (name) => { await w.env.AUTH_KV.delete("totp_last:" + (await w.uid(name))); return totpFor(secret, Math.floor(Date.now() / 1000 / 30)); },
+    code: async (name) => { await w.env.AUTH_KV.delete("totp_last:" + (await w.uid(name))); await w.env.AUTH_DB.prepare("DELETE FROM spent_tokens WHERE jti LIKE 'totp:%'").run(); return totpFor(secret, Math.floor(Date.now() / 1000 / 30)); },
     csrf: async (cookie) => (await w.sessionOf(cookie)).csrf_token,
     ask: async (cookie, path, data = {}) => {
       const r = await w.call(path, { method: "POST", headers: { "content-type": "application/json", origin: w.base, cookie, "x-csrf-token": await w.csrf(cookie) }, body: JSON.stringify(data) });
@@ -3966,4 +3973,49 @@ test("Signing out here, and every other way a session ends early, is told for th
   assert.deepEqual(told(res), []);
   const alone = await claimOf(res);
   assert.equal(alone.until, 0, "a day, not the ten minutes of its session here");
+});
+
+test("Guessing: wrong passwords from one address, and for one account, are counted before they are looked at; the right one is not counted", async () => {
+  const w = await ruledWorld();
+  await w.reg("alice");
+  const pw = "a long password here";
+  const tryOne = (ip, identifier, password) => w.call("/login/password", { method: "POST", headers: { "content-type": "application/json", origin: w.base, "cf-connecting-ip": ip }, body: JSON.stringify({ identifier, password }) });
+  for (let i = 0; i < 25; i++) assert.equal((await tryOne("198.51.100.1", "alice", pw)).status, 200, "signing in again and again is no guess");
+  const many = await Promise.all(Array.from({ length: 30 }, (_, i) => tryOne("2001:db8:1:2::" + i.toString(16), i % 2 ? "alice" : "nobody", "wrong wrong " + i)));
+  assert.deepEqual([many.filter((r) => r.status === 401).length, many.filter((r) => r.status === 429).length], [20, 10], "side by side, all are counted; an IPv6 /64 is one address");
+  assert.equal((await many.at(-1).json()).error, "password_tries");
+  assert.equal((await tryOne("2001:db8:1:2::ffff", "alice", pw)).status, 429);
+  assert.equal((await tryOne("198.51.100.1", "alice", pw)).status, 200, "another address goes on");
+  // over many addresses, one account
+  const spread = await Promise.all(Array.from({ length: 110 }, (_, i) => tryOne("203.0.113." + i, "alice", "wrong " + i)));
+  assert.ok(spread.filter((r) => r.status === 401).length <= 100);
+  assert.equal((await tryOne("198.51.100.1", "alice", pw)).status, 429);
+  await w.env.AUTH_DB.prepare("UPDATE attempts SET until = 1").run();
+  assert.equal((await tryOne("198.51.100.1", "alice", pw)).status, 200, "a quarter of an hour later");
+  assert.equal((await w.env.AUTH_DB.prepare("SELECT count(*) AS n FROM attempts WHERE until = 1").first()).n, 0, "nothing old is kept");
+});
+
+test("Guessing: codes sent side by side are counted one by one, and a right one counts once", async () => {
+  const w = await ruledWorld();
+  const alice = await w.reg("alice"), uid = await w.uid("alice");
+  const setup = await w.ask(alice, "/account/totp/setup");
+  const step = Math.floor(Date.now() / 1000 / 30);
+  const on = await w.ask(alice, "/account/totp/confirm", { code: await totpFor(setup.secret, step) });
+  assert.equal(on.res.status, 200);
+  const off = (code) => w.ask(alice, "/account/totp/disable", { code }).then((r) => r.res.status);
+  const all = await Promise.all(Array.from({ length: 40 }, () => off("000000")));
+  assert.deepEqual([all.filter((s) => s === 401).length, all.filter((s) => s === 429).length], [5, 35]);
+  await w.env.AUTH_DB.prepare("DELETE FROM attempts WHERE key = ?").bind("mfa:" + uid).run();
+  await w.env.AUTH_KV.delete("totp_last:" + uid);
+  const code = await totpFor(setup.secret, step + 1);
+  const again = await Promise.all([1, 2, 3].map(() => w.ask(alice, "/account/backup/regenerate", { code }).then((r) => r.res.status)));
+  assert.deepEqual(again.sort(), [200, 401, 401]);
+});
+
+test("An app's request with a parameter too long to keep is refused", async () => {
+  const w = await ruledWorld();
+  const at = new URL("/authorize?" + new URLSearchParams({ response_type: "code", client_id: "dashboard-fucloudflare", redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback", code_challenge: "x".repeat(43), code_challenge_method: "S256", state: "s".repeat(5000) }), w.base);
+  assert.equal((await w.call(at.pathname + at.search)).status, 400);
+  at.searchParams.set("state", "s".repeat(3000));
+  assert.equal((await w.call(at.pathname + at.search)).status, 200);
 });

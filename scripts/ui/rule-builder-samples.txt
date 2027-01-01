@@ -79,6 +79,54 @@ http.request.full_uri strict wildcard "https://www.example.com/a?b=1"
 not http.request.full_uri strict wildcard "https://www.example.com/a?b=1"
 http.request.full_uri matches "https://www.example.com/a?b=1"
 not http.request.full_uri matches "https://www.example.com/a?b=1"
+raw.http.request.uri.path eq "/%61dmin"
+raw.http.request.uri.path ne "/%61dmin"
+raw.http.request.uri.path contains "/%61dmin"
+not raw.http.request.uri.path contains "/%61dmin"
+starts_with(raw.http.request.uri.path, "/%61dmin")
+not starts_with(raw.http.request.uri.path, "/%61dmin")
+ends_with(raw.http.request.uri.path, "/%61dmin")
+not ends_with(raw.http.request.uri.path, "/%61dmin")
+raw.http.request.uri.path in {"CN" "HK"}
+not raw.http.request.uri.path in {"CN" "HK"}
+raw.http.request.uri.path wildcard "/%61dmin"
+not raw.http.request.uri.path wildcard "/%61dmin"
+raw.http.request.uri.path strict wildcard "/%61dmin"
+not raw.http.request.uri.path strict wildcard "/%61dmin"
+raw.http.request.uri.path matches "/%61dmin"
+not raw.http.request.uri.path matches "/%61dmin"
+raw.http.request.uri eq "/search?q=x"
+raw.http.request.uri ne "/search?q=x"
+raw.http.request.uri contains "/search?q=x"
+not raw.http.request.uri contains "/search?q=x"
+starts_with(raw.http.request.uri, "/search?q=x")
+not starts_with(raw.http.request.uri, "/search?q=x")
+ends_with(raw.http.request.uri, "/search?q=x")
+not ends_with(raw.http.request.uri, "/search?q=x")
+raw.http.request.uri in {"CN" "HK"}
+not raw.http.request.uri in {"CN" "HK"}
+raw.http.request.uri wildcard "/search?q=x"
+not raw.http.request.uri wildcard "/search?q=x"
+raw.http.request.uri strict wildcard "/search?q=x"
+not raw.http.request.uri strict wildcard "/search?q=x"
+raw.http.request.uri matches "/search?q=x"
+not raw.http.request.uri matches "/search?q=x"
+raw.http.request.full_uri eq "https://www.example.com/a?b=1"
+raw.http.request.full_uri ne "https://www.example.com/a?b=1"
+raw.http.request.full_uri contains "https://www.example.com/a?b=1"
+not raw.http.request.full_uri contains "https://www.example.com/a?b=1"
+starts_with(raw.http.request.full_uri, "https://www.example.com/a?b=1")
+not starts_with(raw.http.request.full_uri, "https://www.example.com/a?b=1")
+ends_with(raw.http.request.full_uri, "https://www.example.com/a?b=1")
+not ends_with(raw.http.request.full_uri, "https://www.example.com/a?b=1")
+raw.http.request.full_uri in {"CN" "HK"}
+not raw.http.request.full_uri in {"CN" "HK"}
+raw.http.request.full_uri wildcard "https://www.example.com/a?b=1"
+not raw.http.request.full_uri wildcard "https://www.example.com/a?b=1"
+raw.http.request.full_uri strict wildcard "https://www.example.com/a?b=1"
+not raw.http.request.full_uri strict wildcard "https://www.example.com/a?b=1"
+raw.http.request.full_uri matches "https://www.example.com/a?b=1"
+not raw.http.request.full_uri matches "https://www.example.com/a?b=1"
 http.request.method eq "POST"
 http.request.method ne "POST"
 http.request.method contains "POST"

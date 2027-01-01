@@ -309,7 +309,7 @@ async fn sign_ins_at_the_built_in_site_take_a_check_each() {
         async move { ask_host(&edge, AUTH, V4, "POST", path, &[("content-type", "application/json"), ("sec-fetch-mode", "cors"), ("cookie", &cookie)], "{}".into()).await }
     };
     let asks = |r: &(StatusCode, hyper::HeaderMap, String)| r.1.get("fcf-mitigated").is_some();
-    for path in ["/login/password", "/register", "/login/qr/begin", "/login/qr/scan", "/qr/k/ask", "/login/%70assword"] {
+    for path in ["/login/password", "/register", "/login/qr/begin", "/login/qr/scan", "/qr/k/ask", "/login/%70assword", "/login\\password", "/login\\qr/begin"] {
         assert!(asks(&post(path, String::new()).await), "{path}");
     }
     // (a script reads the method in capitals)
@@ -317,6 +317,21 @@ async fn sign_ins_at_the_built_in_site_take_a_check_each() {
     assert!(head.contains_key("fcf-mitigated"));
     for path in ["/login/passkey/begin", "/login/passkey/finish", "/login/qr/poll", "/login/qr/finish", "/qr/k/look", "/token", "/mfa/verify", "/logout"] {
         assert!(!asks(&post(path, String::new()).await), "{path}");
+    }
+    // sign-ins begun, for which the site keeps something: so many a minute from one address
+    let begin = |from: &'static str, method: &'static str, path: &'static str| {
+        let edge = edge.clone();
+        async move { ask_host(&edge, AUTH, from, method, path, &[], String::new()).await.0 }
+    };
+    let begun = crate::edge::signin::BEGUN_A_MINUTE as usize;
+    for (i, path) in ["/authorize?client_id=a", "/login/oauth/github", "/authorize?client_id=b"].iter().cycle().take(begun).enumerate() {
+        assert_ne!(begin("2001:470:5::1", "GET", path).await, 429, "{i}");
+    }
+    for (method, path) in [("GET", "/authorize?client_id=a"), ("GET", "/authorize?pending=&client_id=a"), ("GET", "/login/oauth/github"), ("POST", "/login/passkey/begin")] {
+        assert_eq!(begin("2001:470:5::2", method, path).await, 429, "{path}");
+    }
+    for (method, path) in [("GET", "/authorize?pending=abc"), ("GET", "/login/oauth/github/callback?code=1"), ("GET", "/login"), ("POST", "/login/passkey/finish")] {
+        assert_ne!(begin("2001:470:5::2", method, path).await, 429, "{path}");
     }
     // one check, one sign-in
     let config: serde_json::Value = serde_json::from_str(&post("/login/password", String::new()).await.2).unwrap();

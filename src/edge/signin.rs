@@ -43,8 +43,30 @@ pub fn at_the_site(snap: &Snapshot, zone: &ZoneSnap, info: &ReqInfo) -> bool {
     if snap.deployment.sign_in_check_off || !info.method.eq_ignore_ascii_case("POST") {
         return false;
     }
-    let path = percent_encoding::percent_decode_str(&info.path).decode_utf8_lossy();
+    // (the script reads the path as the URL Standard has it: a `\` in it is a `/`)
+    let path = percent_encoding::percent_decode_str(&info.rule_path()).decode_utf8_lossy().replace('\\', "/");
     SITE.contains(&&*path) && zone.worker_for(&info.host, &info.path) == Some(crate::workers::auth_service::SCRIPT_NAME)
+}
+
+/// The name sign-ins begun are counted under.
+pub const BEGUN: &str = "fucf_sign_in_begun";
+/// How many one address (an IPv6 /64) may begin in a minute.
+pub const BEGUN_A_MINUTE: u32 = if cfg!(test) { 5 } else { 120 };
+
+/// Does this request begin a sign-in at the built-in site? Anybody may, without a human
+/// check, and the site keeps something in the fleet's storage for each (the app's
+/// request, a passkey's challenge, the way back from a provider), so one address may
+/// only begin so many. The steps after it, which answer one begun, are not counted.
+pub fn begins(zone: &ZoneSnap, info: &ReqInfo) -> bool {
+    let path = percent_encoding::percent_decode_str(&info.rule_path()).decode_utf8_lossy().replace('\\', "/");
+    // (an empty `pending` is none)
+    let goes_on = info.query.strip_prefix("pending=").is_some_and(|id| id.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    let begun = match info.method.to_ascii_uppercase().as_str() {
+        "POST" => path == "/login/passkey/begin",
+        "GET" => (path == "/authorize" && !goes_on) || path.strip_prefix("/login/oauth/").is_some_and(|rest| !rest.contains('/')),
+        _ => false,
+    };
+    begun && zone.worker_for(&info.host, &info.path) == Some(crate::workers::auth_service::SCRIPT_NAME)
 }
 
 /// Has the request still to pass the check? Not once it brought its pass, nor

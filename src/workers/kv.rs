@@ -125,9 +125,17 @@ fn now_iso() -> String {
 
 /// How long past its expiration a key is still kept (and taken in from a
 /// peer), so that nodes whose clocks differ a little agree on what is gone.
-const EXPIRED_GRACE_SECS: u64 = 3600;
-/// How long the stamp of a key dropped for having expired is kept.
+const EXPIRED_GRACE_SECS: u64 = 600;
+/// How long the stamp of a key dropped for having expired is kept, and that
+/// of a key deleted.
 const SWEPT_KEPT_SECS: u64 = 30 * 86_400;
+/// How many such stamps of each kind a namespace keeps, the newest ones: the
+/// index is written whole at every change, and short-lived keys (sign-ins
+/// begun and left) must not make it grow for a month. Stamps younger than
+/// [`STAMP_SAFE_SECS`] of deleted keys are kept whatever their number: peers
+/// are still hearing of them.
+const STAMPS_KEPT: usize = if cfg!(test) { 50 } else { 20_000 };
+const STAMP_SAFE_SECS: u64 = 3600;
 /// The expiration under which a dropped key's stamp is told: long past, so
 /// that a node (of an older build too) takes it for an expired value.
 const SWEPT_EXPIRATION: u64 = 1;
@@ -136,6 +144,42 @@ pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600)
 
 fn now_secs() -> u64 {
     unix_ms() / 1000
+}
+
+/// Drop the stamps of expired and deleted keys that are too old, or too many
+/// (see [`STAMPS_KEPT`]). Whether any went.
+fn trim_stamps(idx: &mut KvIndex, now: u64) -> bool {
+    /// Keep what is young enough, and of that the newest `STAMPS_KEPT` (and all younger than `safe`).
+    fn trim<V>(stamps: &mut BTreeMap<String, V>, at: impl Fn(&V) -> u64, now: u64, safe: u64) -> bool {
+        let before = stamps.len();
+        stamps.retain(|_, v| now.saturating_sub(at(v)) <= SWEPT_KEPT_SECS);
+        if stamps.len() > STAMPS_KEPT {
+            let mut times: Vec<u64> = stamps.values().map(&at).collect();
+            times.sort_unstable_by(|a, b| b.cmp(a));
+            let oldest = times[STAMPS_KEPT - 1].min(now.saturating_sub(safe));
+            // (of those of the very same second only as many as fit)
+            let mut room = STAMPS_KEPT.saturating_sub(times.iter().filter(|t| **t > oldest).count());
+            stamps.retain(|_, v| match at(v).cmp(&oldest) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal if room > 0 => {
+                    room -= 1;
+                    true
+                }
+                _ => false,
+            });
+        }
+        stamps.len() != before
+    }
+    let mut any = false;
+    for m in idx.swept.values_mut() {
+        any |= trim(m, |(_, at)| *at, now, 0);
+    }
+    for m in idx.entry_tombstones.values_mut() {
+        any |= trim(m, |t| t.updated_ms / 1000, now, STAMP_SAFE_SECS);
+    }
+    idx.swept.retain(|_, m| !m.is_empty());
+    idx.entry_tombstones.retain(|_, m| !m.is_empty());
+    any
 }
 
 fn new_id() -> String {
@@ -882,16 +926,15 @@ impl KvStore {
                 keep
             });
         }
-        let stale_swept = idx.swept.values().flat_map(|m| m.values()).any(|(_, at)| now.saturating_sub(*at) > SWEPT_KEPT_SECS);
-        if gone.is_empty() && !stale_swept {
+        let trimmed = trim_stamps(&mut idx, now);
+        if gone.is_empty() && !trimmed {
             return 0;
         }
         idx.entries.retain(|_, m| !m.is_empty());
         for (ns_id, key, sync) in &gone {
             idx.swept.entry(ns_id.clone()).or_default().insert(key.clone(), (sync.clone(), now));
         }
-        idx.swept.values_mut().for_each(|m| m.retain(|_, (_, at)| now.saturating_sub(*at) <= SWEPT_KEPT_SECS));
-        idx.swept.retain(|_, m| !m.is_empty());
+        trim_stamps(&mut idx, now);
         if let Err(e) = self.save_index_snapshot(&idx) {
             tracing::warn!("kv: expired keys not dropped, the index could not be saved: {e}");
             return 0;
@@ -1489,6 +1532,40 @@ mod tests {
         assert_eq!(a.sweep_expired(), 1);
         a.merge_delta(&older, &clk).unwrap();
         assert!(!a.index.lock().unwrap().entries.get(&ns2.id).is_some_and(|m| m.contains_key("k")));
+    }
+
+    #[test]
+    fn the_stamps_of_gone_keys_stay_few() {
+        let a = KvStore::open_ephemeral_writable(Arc::new(HlcClock::default()), "au".into());
+        let ns = a.create_namespace("sessions").unwrap();
+        for i in 0..STAMPS_KEPT + 20 {
+            a.put(&ns.id, &format!("begun{i}"), b"1", None, Some(60), None).unwrap();
+            a.put(&ns.id, &format!("done{i}"), b"1", None, Some(60), None).unwrap();
+            a.delete(&ns.id, &format!("done{i}")).unwrap();
+        }
+        let now = now_secs();
+        let age = |by: u64| {
+            let mut idx = a.index.lock().unwrap();
+            idx.entries.get_mut(&ns.id).into_iter().flat_map(|m| m.values_mut()).for_each(|e| e.expiration = Some(now - EXPIRED_GRACE_SECS - 60));
+            idx.entry_tombstones.get_mut(&ns.id).into_iter().flat_map(|m| m.values_mut()).enumerate().for_each(|(i, t)| t.updated_ms = (now - by - i as u64) * 1000);
+        };
+        let kept = || {
+            let idx = a.index.lock().unwrap();
+            (idx.swept.get(&ns.id).map_or(0, |m| m.len()), idx.entry_tombstones.get(&ns.id).map_or(0, |m| m.len()))
+        };
+        age(0);
+        assert_eq!(a.sweep_expired(), STAMPS_KEPT + 20);
+        assert_eq!(kept(), (STAMPS_KEPT, STAMPS_KEPT + 20), "peers may still be hearing of what was deleted just now");
+        age(STAMP_SAFE_SECS + 60);
+        a.sweep_expired();
+        assert_eq!(kept(), (STAMPS_KEPT, STAMPS_KEPT));
+        assert!(a.index.lock().unwrap().entry_tombstones[&ns.id].values().all(|t| t.updated_ms / 1000 > now - STAMP_SAFE_SECS - 61 - STAMPS_KEPT as u64), "the newest stay");
+        age(SWEPT_KEPT_SECS + 60);
+        a.sweep_expired();
+        assert_eq!(kept().1, 0);
+        // a key that was deleted can be written again
+        a.put(&ns.id, "done1", b"2", None, None, None).unwrap();
+        assert_eq!(&a.get_with_metadata(&ns.id, "done1").unwrap().unwrap().0[..], b"2");
     }
 
     #[test]

@@ -568,8 +568,11 @@ impl RateLimit {
 
     /// What the requests of one client are counted under.
     pub fn key(&self, info: &crate::expr::ReqInfo, ip: std::net::IpAddr) -> String {
+        // (an IPv6 visitor has a whole /64 to choose addresses from: it is one client, as for every
+        // other count of this edge)
+        let client = || crate::edge::ddos::Key::source(ip).to_string();
         if self.characteristics.is_empty() {
-            return ip.to_string();
+            return client();
         }
         let cookie = |name: &str| info.header("cookie").split(';').filter_map(|kv| kv.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v.to_string()).unwrap_or_default();
         let part = |c: &String| match c.split_once(':') {
@@ -579,8 +582,8 @@ impl RateLimit {
                 "asn" => info.asn.to_string(),
                 "country" => info.country.clone(),
                 "host" => info.host.clone(),
-                "path" => info.path.clone(),
-                _ => ip.to_string(),
+                "path" => info.rule_path().into_owned(),
+                _ => client(),
             },
         };
         self.characteristics.iter().map(part).collect::<Vec<_>>().join("\u{1f}")
