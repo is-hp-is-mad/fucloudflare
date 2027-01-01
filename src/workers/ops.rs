@@ -139,7 +139,7 @@ impl HostBody {
 
 /// A body on its way out through a codec.
 pub(super) fn through(mut from: Body, mut codec: Codec) -> Body {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, BoxError>>(2);
+    let (tx, rx) = mpsc::channel::<Piece>(2);
     tokio::spawn(async move {
         while let Some(frame) = from.frame().await {
             let step = match frame {
@@ -153,14 +153,14 @@ pub(super) fn through(mut from: Body, mut codec: Codec) -> Body {
             if step.as_ref().is_ok_and(|b| b.is_empty()) {
                 continue;
             }
-            if tx.send(step).await.is_err() || failed {
+            if tx.send((step, None)).await.is_err() || failed {
                 return;
             }
         }
         let end = codec.finish().map(Bytes::from).map_err(BoxError::from);
         let whole = end.is_ok();
-        if end.as_ref().is_ok_and(|b| b.is_empty()) || tx.send(end).await.is_ok() && whole {
-            let _ = tx.send(Ok(OVER)).await;
+        if end.as_ref().is_ok_and(|b| b.is_empty()) || tx.send((end, None)).await.is_ok() && whole {
+            let _ = tx.send((Ok(OVER), None)).await;
         }
     });
     Piped { rx, length: None, over: false }.boxed()
@@ -169,10 +169,14 @@ pub(super) fn through(mut from: Body, mut codec: Codec) -> Body {
 /// What says that a [`Piped`] body is over: an empty piece, sent for nothing else.
 const OVER: Bytes = Bytes::new();
 
+/// What goes through the channel of a [`Piped`] body, counted until it is
+/// taken out of there when a script wrote it.
+type Piece = (Result<Bytes, BoxError>, Option<Written>);
+
 /// A body fed through a channel: what a script writes, piece by piece. One
 /// whose sender goes away without saying that it is over is broken off.
 pub(super) struct Piped {
-    rx: mpsc::Receiver<Result<Bytes, BoxError>>,
+    rx: mpsc::Receiver<Piece>,
     /// Its end was sent ([`OVER`]).
     over: bool,
     /// What a `FixedLengthStream` promised.
@@ -188,7 +192,7 @@ impl hyper::body::Body for Piped {
         if self.over {
             return Poll::Ready(None);
         }
-        match self.rx.poll_recv(cx) {
+        match self.rx.poll_recv(cx).map(|piece| piece.map(|(data, _)| data)) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
                 self.over = true;
@@ -256,7 +260,7 @@ pub(super) struct Ops {
     timer_at: HashMap<u64, Instant>,
     /// Bodies being written, by number: [`ANSWER`], and those of the
     /// script's `fetch()`es after it.
-    out: Vec<Option<mpsc::Sender<Result<Bytes, BoxError>>>>,
+    out: Vec<Option<mpsc::Sender<Piece>>>,
     watchers: Vec<Option<tokio::task::AbortHandle>>,
     codecs: Vec<Codec>,
     /// Text decoders in use (crate::workers::web), and whether they are `fatal`.
@@ -270,6 +274,8 @@ pub(super) struct Ops {
     read: Arc<std::sync::atomic::AtomicUsize>,
     /// Bytes read before the script asked for them (see [`AHEAD_BUDGET`]).
     ahead: Arc<std::sync::atomic::AtomicUsize>,
+    /// Bytes written that are still on their way out (see [`WRITTEN_BUDGET`]).
+    written: Arc<std::sync::atomic::AtomicUsize>,
     /// The `fetch()`es that wait for their answer (see [`MAX_ASKING`]).
     asking: Arc<tokio::sync::Semaphore>,
 }
@@ -286,6 +292,10 @@ const AHEAD_BUDGET: usize = 64 * 1024 * 1024;
 /// Bytes of incoming bodies one invocation may read into the script in all,
 /// but for the one it streams on: past it a read fails.
 const READ_BUDGET: usize = 256 * 1024 * 1024;
+/// Bytes one invocation may have on their way out at a time, over all bodies
+/// and connections it writes to: they are copies on the node's side, which
+/// the script's own limit (crate::workers::mem) does not see.
+const WRITTEN_BUDGET: usize = 8 * WORKER_BODY_LIMIT;
 /// Timers one invocation may have at a time.
 const MAX_TIMERS: usize = 10_000;
 /// How long a piece of an answer waits for the visitor to read those before it.
@@ -312,6 +322,7 @@ impl Default for Ops {
             rewriters: HashMap::new(),
             read: Arc::default(),
             ahead: Arc::default(),
+            written: Arc::default(),
             asking: Arc::new(tokio::sync::Semaphore::new(MAX_ASKING)),
         }
     }
@@ -540,6 +551,34 @@ fn buffer_arg(args: &[JsValue], i: usize) -> JsResult<Bytes> {
     Ok(JsArrayBuffer::from_object(obj)?.to_vec().ok_or_else(|| throw("the ArrayBuffer is detached"))?.into())
 }
 
+/// Bytes a script wrote that nobody took yet, counted until dropped. (What
+/// was taken is its taker's: a visitor's connection passes it on, the cache
+/// may keep it, each within limits of its own.)
+struct Written(usize, Arc<std::sync::atomic::AtomicUsize>);
+
+impl Written {
+    /// Count `n` with what is on its way out already, if it fits.
+    fn count(all: &Arc<std::sync::atomic::AtomicUsize>, n: usize) -> Result<Written, String> {
+        let counted = Written(n, all.clone());
+        if all.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n > WRITTEN_BUDGET {
+            return Err("too many bytes were written that nobody has read yet: wait for earlier writes to finish".into());
+        }
+        Ok(counted)
+    }
+}
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        self.1.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What a request does not take along to another origin than the one its
+/// headers were meant for.
+fn leave_behind(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(n, _)| !["authorization", "proxy-authorization", "cookie"].iter().any(|h| n.eq_ignore_ascii_case(h)));
+}
+
 /// Redirects one `fetch()` follows.
 const MAX_REDIRECTS: usize = 20;
 /// A body of no more than this, whose length is known, is read before the
@@ -604,7 +643,7 @@ async fn fetch(state: FetchState, call: FetchCall, body: Sent) -> Result<Answer,
             headers.retain(|(n, _)| !n.to_ascii_lowercase().starts_with("content-"));
         }
         if next.origin() != from.origin() {
-            headers.retain(|(n, _)| !n.eq_ignore_ascii_case("authorization"));
+            leave_behind(&mut headers);
         }
         url = next.into();
         guarded |= edge.guards(snap, &url);
@@ -747,13 +786,14 @@ pub(super) fn host_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
                 let call: BodyCall = serde_json::from_str(&json).map_err(bad)?;
                 let to = s.ops.out.get(call.id).and_then(Clone::clone).ok_or_else(|| throw("the answer is over"))?;
                 let data = bytes.ok_or_else(|| throw("expected an ArrayBuffer"))?;
+                let counted = Written::count(&s.ops.written, data.len()).map_err(throw)?;
                 s.ops.start(&runtime, async move {
                     // (nothing is what the end is said with)
                     if data.is_empty() {
                         return Ok(Answer::Null);
                     }
                     // (a visitor that reads nothing for so long is gone)
-                    match tokio::time::timeout(WRITE_WAIT, to.send(Ok(data))).await {
+                    match tokio::time::timeout(WRITE_WAIT, to.send((Ok(data), Some(counted)))).await {
                         Ok(Ok(())) => Ok(Answer::Null),
                         _ => Err("the visitor is gone".to_string()),
                     }
@@ -770,7 +810,14 @@ pub(super) fn host_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
                 let conn = s.ops.conns.get(call.id).map_err(throw)?;
                 match kind.as_str() {
                     "tcpRead" => s.ops.start(&runtime, conn.read()),
-                    "tcpWrite" => s.ops.start(&runtime, conn.write(bytes.ok_or_else(|| throw("expected an ArrayBuffer"))?)),
+                    "tcpWrite" => {
+                        let data = bytes.ok_or_else(|| throw("expected an ArrayBuffer"))?;
+                        let counted = Written::count(&s.ops.written, data.len()).map_err(throw)?;
+                        s.ops.start(&runtime, async move {
+                            let _counted = counted;
+                            conn.write(data).await
+                        })
+                    }
                     "tcpFinish" => s.ops.start(&runtime, conn.finish()),
                     "tcpClose" => s.ops.start(&runtime, conn.close()),
                     _ => s.ops.start(&runtime, conn.start_tls(s.edge.clone(), call.host)),
@@ -842,7 +889,7 @@ pub(super) fn host_body_end(_: &JsValue, args: &[JsValue], ctx: &mut Context) ->
             s.go_on();
         }
         let end = if whole { Ok(OVER) } else { Err("the Worker's answer broke off".into()) };
-        s.runtime.spawn(async move { tx.send(end).await });
+        s.runtime.spawn(async move { tx.send((end, None)).await });
     });
     Ok(JsValue::undefined())
 }
@@ -988,5 +1035,48 @@ impl OutBody {
                 None => plain,
             }))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_written_is_counted_until_it_is_taken() {
+        let all: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let held = || all.load(std::sync::atomic::Ordering::Relaxed);
+        let (a, b) = (Written::count(&all, WRITTEN_BUDGET / 2).ok().unwrap(), Written::count(&all, WRITTEN_BUDGET / 2).ok().unwrap());
+        assert!(Written::count(&all, 1).is_err());
+        assert_eq!(held(), WRITTEN_BUDGET, "what was refused is not counted");
+        drop(a);
+        assert!(Written::count(&all, 1).is_ok());
+        drop(b);
+        assert_eq!(held(), 0);
+    }
+
+    /// What waits in a body's channel counts; what was taken out of it does
+    /// not, however long its taker keeps it.
+    #[tokio::test]
+    async fn a_piece_counts_until_the_body_gives_it() {
+        let all: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let held = || all.load(std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel::<Piece>(2);
+        let mut body = Piped { rx, length: None, over: false };
+        for _ in 0..2 {
+            tx.send((Ok(Bytes::from_static(b"abc")), Written::count(&all, 3).ok())).await.unwrap();
+        }
+        assert_eq!(held(), 6);
+        let kept = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!((&kept[..], held()), (&b"abc"[..], 3));
+        drop(body);
+        assert_eq!(held(), 0, "a visitor who leaves takes what waits along");
+    }
+
+    #[test]
+    fn another_origin_gets_no_credentials() {
+        let mut headers: Vec<(String, String)> = ["Authorization", "cookie", "Proxy-Authorization", "accept"].iter().map(|n| (n.to_string(), "v".to_string())).collect();
+        leave_behind(&mut headers);
+        assert_eq!(headers, [("accept".to_string(), "v".to_string())]);
     }
 }

@@ -45,6 +45,7 @@ mod node;
 mod oauth;
 mod origin_ca;
 mod panel_live;
+mod perpeer;
 mod release;
 mod reports;
 mod rtt;

@@ -557,6 +557,7 @@ fn zh(en: &str) -> Option<&'static str> {
         "invalid Host header" => "Host 头无效。",
         "the panel request went from node to node" => "面板请求在节点之间来回转发。",
         "reading the request body failed" => "无法读取请求体。",
+        "the request cannot be described to the sign-in service" => "无法把这个请求转述给登录服务。",
         "the Worker of this custom domain is not on this node" => "这个自定义域名的 Worker 不在本节点上。",
         "this Worker runs on the fleet's full nodes only" => "这个 Worker 只在机群的完整节点上运行。",
         "this site takes only visitors with a valid client certificate" => "这个站点只接受带有效客户端证书的访客。",

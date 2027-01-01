@@ -29,6 +29,11 @@ use tokio_tungstenite::tungstenite::Message;
 const MESSAGE_LIMIT: usize = super::WORKER_BODY_LIMIT;
 /// Bytes one WebSocket may have waiting to go out.
 const QUEUE_LIMIT: usize = 2 * MESSAGE_LIMIT;
+/// Bytes all WebSockets of one invocation may have waiting to go out.
+const QUEUES_LIMIT: usize = 8 * MESSAGE_LIMIT;
+/// KiB of messages that wait for the script at a time, over all its
+/// WebSockets; the senders wait with more.
+const INBOXES_KIB: usize = (4 * MESSAGE_LIMIT) >> 10;
 /// Messages that wait for the script at a time; the sender waits with more.
 const INBOX: usize = 32;
 /// How long a script's WebSocket may live.
@@ -78,10 +83,22 @@ impl Drop for Task {
 }
 
 /// What an invocation has of them.
-#[derive(Default)]
 pub(super) struct Sockets {
     all: Vec<Socket>,
     slot: Option<OwnedSemaphorePermit>,
+    /// Room for what waits for the script (see [`INBOXES_KIB`]).
+    room: Arc<Semaphore>,
+}
+
+impl Default for Sockets {
+    fn default() -> Self {
+        Sockets { all: Vec::new(), slot: None, room: Arc::new(Semaphore::new(INBOXES_KIB)) }
+    }
+}
+
+/// The room a message of `len` bytes takes, in KiB.
+fn room_of(len: usize) -> u32 {
+    u32::try_from((len >> 10) + 1).unwrap_or(u32::MAX).min(INBOXES_KIB as u32)
 }
 
 impl Sockets {
@@ -116,10 +133,10 @@ pub(super) enum Happened {
     Closed(u16, String, bool),
 }
 
-/// A message on its way to the script, holding its place in the inbox.
-pub(super) struct News(pub usize, pub Happened, Option<OwnedSemaphorePermit>);
+/// A message on its way to the script, holding its place in the inbox and its room.
+pub(super) struct News(pub usize, pub Happened, [Option<OwnedSemaphorePermit>; 2]);
 
-async fn talk(id: usize, end: DuplexStream, role: Role, mut orders: mpsc::UnboundedReceiver<Message>, queued: Arc<std::sync::atomic::AtomicUsize>, events: mpsc::UnboundedSender<Event>) {
+async fn talk(id: usize, end: DuplexStream, role: Role, mut orders: mpsc::UnboundedReceiver<Message>, queued: Arc<std::sync::atomic::AtomicUsize>, room: Arc<Semaphore>, events: mpsc::UnboundedSender<Event>) {
     let config = WebSocketConfig::default().max_message_size(Some(MESSAGE_LIMIT)).max_frame_size(Some(MESSAGE_LIMIT));
     let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(end, role, Some(config)).await;
     let (mut to, mut from) = ws.split();
@@ -154,8 +171,14 @@ async fn talk(id: usize, end: DuplexStream, role: Role, mut orders: mpsc::Unboun
         loop {
             let place = inbox.clone().acquire_owned().await.ok();
             match from.next().await {
-                Some(Ok(Message::Text(text))) => { let _ = events.send(Event::Socket(News(id, Happened::Text(text.as_str().to_string()), place))); }
-                Some(Ok(Message::Binary(data))) => { let _ = events.send(Event::Socket(News(id, Happened::Bytes(data), place))); }
+                Some(Ok(Message::Text(text))) => {
+                    let room = room.clone().acquire_many_owned(room_of(text.len())).await.ok();
+                    let _ = events.send(Event::Socket(News(id, Happened::Text(text.as_str().to_string()), [place, room])));
+                }
+                Some(Ok(Message::Binary(data))) => {
+                    let room = room.clone().acquire_many_owned(room_of(data.len())).await.ok();
+                    let _ = events.send(Event::Socket(News(id, Happened::Bytes(data), [place, room])));
+                }
                 Some(Ok(Message::Close(frame))) => {
                     return Some(frame.map_or((1005, String::new(), true), |f| (f.code.into(), f.reason.as_str().to_string(), true)));
                 }
@@ -171,7 +194,7 @@ async fn talk(id: usize, end: DuplexStream, role: Role, mut orders: mpsc::Unboun
     let _ = to.flush().await;
     let (code, reason, clean) = closed.unwrap_or((1006, "WebSocket disconnected without sending Close frame.".into(), false));
     let _ = to.close().await;
-    let _ = events.send(Event::Socket(News(id, Happened::Closed(code, reason, clean), None)));
+    let _ = events.send(Event::Socket(News(id, Happened::Closed(code, reason, clean), [None, None])));
 }
 
 /// `__socketPair()`: a pipe between the script and its visitor: the number of
@@ -198,12 +221,12 @@ pub(super) fn host_socket_open(_: &JsValue, args: &[JsValue], ctx: &mut Context)
         if s.ops.sockets.slot.is_none() {
             s.ops.sockets.slot = Some(TAKEN.clone().try_acquire_owned().map_err(|_| throw("too many WebSockets are open in Workers of this node"))?);
         }
-        let events = s.ops.events();
+        let (events, room) = (s.ops.events(), s.ops.sockets.room.clone());
         let slot = s.ops.sockets.all.get_mut(id).ok_or_else(|| throw("unknown WebSocket"))?;
         let Socket::Raw(end, role) = std::mem::replace(slot, Socket::Gone) else { return Err(throw("the WebSocket is not there to accept")) };
         let (out, orders) = mpsc::unbounded_channel();
         let queued: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
-        let task = s.runtime.spawn(talk(id, end, role, orders, queued.clone(), events)).abort_handle();
+        let task = s.runtime.spawn(talk(id, end, role, orders, queued.clone(), room, events)).abort_handle();
         *slot = Socket::Open { out, queued, _task: Task(task) };
         // (one taken before the answer lives on from there, see `State::go_on`)
         if s.deliver.is_none() {
@@ -215,11 +238,14 @@ pub(super) fn host_socket_open(_: &JsValue, args: &[JsValue], ctx: &mut Context)
 
 fn order(id: usize, message: Message) -> JsResult<JsValue> {
     STATE.with_borrow(|s| {
-        let Some(Socket::Open { out, queued, .. }) = s.as_ref().and_then(|s| s.ops.sockets.all.get(id)) else { return Err(throw("Can't call WebSocket send() after close().")) };
+        let all = s.as_ref().map_or(&[][..], |s| &s.ops.sockets.all);
+        let Some(Socket::Open { out, queued, .. }) = all.get(id) else { return Err(throw("Can't call WebSocket send() after close().")) };
         let size = message.len();
         // (only this thread adds to it)
         let waits = queued.load(std::sync::atomic::Ordering::Relaxed);
-        if !matches!(message, Message::Close(_)) && (size > MESSAGE_LIMIT || waits + size > QUEUE_LIMIT) {
+        let waiting = |s: &Socket| if let Socket::Open { queued, .. } = s { queued.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+        let over = || waits + size > QUEUE_LIMIT || all.iter().map(waiting).sum::<usize>() + size > QUEUES_LIMIT;
+        if !matches!(message, Message::Close(_)) && (size > MESSAGE_LIMIT || over()) {
             return Err(throw("too much waits to be sent on this WebSocket"));
         }
         queued.fetch_add(size, std::sync::atomic::Ordering::Relaxed);

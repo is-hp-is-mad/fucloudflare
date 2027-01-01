@@ -5030,7 +5030,7 @@ const A = {
   },
   pwChange: () => openForm("修改密码", [
     { k: "current", label: "当前密码", type: "password" }, { k: "new", label: "新密码（至少 8 位）", type: "password", auto: "new-password" }, { k: "again", label: "再输一遍新密码", type: "password", auto: "new-password" },
-    { k: "keep_tokens", label: "保留我的 API 令牌（agent 的授权总会失效）", type: "check" },
+    { k: "keep_tokens", label: "保留我的 API 令牌和 Global API Key（agent 的授权总会失效）", type: "check" },
   ], {}, async v => { if (v.new !== v.again) throw new Error("两次输入的新密码不一样"); let r; try { r = await api("POST", "/account/password", { current: v.current, new: v.new, keep_tokens: !!v.keep_tokens }); } catch (e) { throw new Error(PW_TEXT(e.message)); } if (r && r.revoked_tokens) toast(`密码已修改，${r.revoked_tokens} 个令牌已失效`); }),
   tfaOn: async () => {
     const t = await api("POST", "/account/totp/begin");
@@ -10488,7 +10488,7 @@ const I18N_EN = {
   "已将 {} 移出 {}": "Removed {} from {}",
   "调度规则至少需要保留一个节点": "A steering rule needs at least one node",
   "已更新规则节点顺序": "Rule node order updated",
-  "保留我的 API 令牌（agent 的授权总会失效）": "Keep my API tokens (agents' grants always end)",
+  "保留我的 API 令牌和 Global API Key（agent 的授权总会失效）": "Keep my API tokens and Global API Key (agents' grants always end)",
   "密码已修改，{} 个令牌已失效": "Password changed; {} tokens no longer work",
   "1. 用验证器 App 扫码": "1. Scan the code with an authenticator app",
   "2. 输入 App 里显示的 6 位验证码": "2. Enter the 6-digit code the app shows",

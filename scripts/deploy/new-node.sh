@@ -90,10 +90,9 @@ install)
         curl -fsSL --retry 3 -m 60 -o "$work/$f" "$raw/$f"
     done
     echo "== download $tag"
-    curl -fsSL --retry 3 -m 600 -o /tmp/fucf "https://github.com/$REPO/releases/download/$tag/fucf-linux-x86_64"
-    got=$(sha256sum /tmp/fucf | cut -d' ' -f1)
-    [ "$got" = "$want" ] || { echo "!!!! the download is not build ${want:0:12} (got ${got:0:12})"; rm -f /tmp/fucf; exit 3; }
-    cp "$work/fucf.service" /tmp/fucf.service
+    curl -fsSL --retry 3 -m 600 -o "$work/fucf" "https://github.com/$REPO/releases/download/$tag/fucf-linux-x86_64"
+    got=$(sha256sum "$work/fucf" | cut -d' ' -f1)
+    [ "$got" = "$want" ] || { echo "!!!! the download is not build ${want:0:12} (got ${got:0:12})"; rm -rf "$work"; exit 3; }
     echo "== tune"
     bash "$work/tune-node.sh"
     v4=$(public_v4) v6=$(global_v6)
@@ -102,7 +101,7 @@ install)
     [ -n "$RELEASE_KEY" ] || echo "note: no RELEASE_KEY given, so this node will not take signed auto-updates"
     echo "== install $name (edge $edge)"
     NODE="$name" PRIMARY="${PRIMARY:-$name}" EDGE_IPS="$edge" API_TOKEN="$tok" RELEASE_KEY="$RELEASE_KEY" \
-        PEERS="${PEERS:-}" bash "$work/install-node.sh"
+        BIN="$work/fucf" UNIT="$work/fucf.service" PEERS="${PEERS:-}" bash "$work/install-node.sh"
     rm -rf "$work"; rm -f "$KEY"
     echo "== done, key removed"
     ;;

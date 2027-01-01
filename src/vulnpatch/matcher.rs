@@ -195,7 +195,7 @@ impl Compiled {
     }
 
     fn compile_sig(rule: usize, sig: &Signature) -> Option<(CompiledSig, Option<String>)> {
-        if sig.path.iter().map(String::len).sum::<usize>() > super::nuclei::MAX_PATH_LEN {
+        if sig.path.len() > super::nuclei::MAX_PIECES || sig.path.iter().map(String::len).sum::<usize>() > super::nuclei::MAX_PATH_LEN {
             return None;
         }
         let (path, key) = compile_path(&sig.path)?;

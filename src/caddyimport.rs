@@ -129,7 +129,16 @@ fn is(t: &Tok, s: &str) -> bool {
     !t.quoted && t.text == s
 }
 
-fn parse_lines(toks: &[Tok], i: &mut usize, nested: bool) -> Result<Vec<Line>, String> {
+/// How deep blocks may nest, as they are written (each is a call deeper here).
+const MAX_NESTING: usize = 32;
+/// Bytes that imports may add in all, so that snippets that import each
+/// other many times do not grow without end.
+const MAX_IMPORTED: usize = 8 << 20;
+/// Rules one Caddyfile may become.
+const MAX_RULES: usize = 5_000;
+
+fn parse_lines(toks: &[Tok], i: &mut usize, depth: usize) -> Result<Vec<Line>, String> {
+    let nested = depth > 0;
     let mut out = Vec::new();
     loop {
         let Some(t) = toks.get(*i) else {
@@ -155,8 +164,11 @@ fn parse_lines(toks: &[Tok], i: &mut usize, nested: bool) -> Result<Vec<Line>, S
                 break;
             }
             if is(t, "{") {
+                if depth >= MAX_NESTING {
+                    return Err(format!("line {}: blocks nest more than {MAX_NESTING} deep", t.line));
+                }
                 *i += 1;
-                block = Some(parse_lines(toks, i, true)?);
+                block = Some(parse_lines(toks, i, depth + 1)?);
                 break;
             }
             args.push(t.text.clone());
@@ -360,6 +372,8 @@ struct Ctx<'a> {
     docker_hint: bool,
     files_hint: bool,
     auto_https_off: bool,
+    /// What imports may still add (see [`MAX_IMPORTED`]).
+    room: usize,
 }
 
 impl Ctx<'_> {
@@ -373,8 +387,8 @@ pub fn import(text: &str, opts: &Options) -> Result<Imported, String> {
     let text = substitute_env(text, opts, &mut warnings);
     let toks = tokenize(&text)?;
     let mut i = 0;
-    let lines = parse_lines(&toks, &mut i, false)?;
-    let mut ctx = Ctx { warnings, snippets: BTreeMap::new(), opts, docker_hint: false, files_hint: false, auto_https_off: false };
+    let lines = parse_lines(&toks, &mut i, 0)?;
+    let mut ctx = Ctx { warnings, snippets: BTreeMap::new(), opts, docker_hint: false, files_hint: false, auto_https_off: false, room: MAX_IMPORTED };
 
     // snippets first: `import` may come before their definition
     let mut top = Vec::new();
@@ -413,7 +427,7 @@ pub fn import(text: &str, opts: &Options) -> Result<Imported, String> {
         }
     }
 
-    let mut built = Vec::new();
+    let (mut built, mut total) = (Vec::new(), 0);
     // Caddy keeps the error routes of a listener together: the `handle_errors`
     // of a site without a host answers the errors of every site on its port
     // that has none of its own.
@@ -433,6 +447,10 @@ pub fn import(text: &str, opts: &Options) -> Result<Imported, String> {
             }
             if site.hosts.is_empty() && hides_errors {
                 catchall_errors.insert(site_port(&site));
+            }
+            total += routes.len();
+            if total > MAX_RULES {
+                return Err(format!("more than {MAX_RULES} rules would come of it: import it in parts"));
             }
             built.push((site, routes, hides_errors, line));
         }
@@ -541,6 +559,9 @@ fn expand_imports(ctx: &mut Ctx, lines: Vec<Line>, depth: usize) -> Result<Vec<L
                     None => continue,
                 }
             };
+            let longest = params.join(" ").len();
+            let size = body.iter().fold(0usize, |n, l| n.saturating_add(size_with(l, longest)));
+            ctx.room = ctx.room.checked_sub(size).ok_or_else(|| format!("line {}: what is imported grows too large", l.line))?;
             let body = body.into_iter().map(|x| with_args(x, &params)).collect();
             out.extend(expand_imports(ctx, body, depth + 1)?);
             continue;
@@ -572,16 +593,38 @@ fn read_import(ctx: &mut Ctx, name: &str, line: usize) -> Result<Option<Vec<Line
     ctx.warnings.extend(w);
     let toks = tokenize(&text).map_err(|e| format!("{name}: {e}"))?;
     let mut i = 0;
-    Ok(Some(parse_lines(&toks, &mut i, false).map_err(|e| format!("{name}: {e}"))?))
+    Ok(Some(parse_lines(&toks, &mut i, 0).map_err(|e| format!("{name}: {e}"))?))
+}
+
+/// The most memory `l` may take once parameters of `longest` bytes together
+/// are written into it.
+fn size_with(l: &Line, longest: usize) -> usize {
+    let args = l.args.iter().fold(64usize, |n, a| n.saturating_add(32 + a.len()).saturating_add(a.matches("{args").count().saturating_mul(longest)));
+    l.block.iter().flatten().fold(args, |n, b| n.saturating_add(size_with(b, longest)))
 }
 
 fn with_args(mut l: Line, params: &[String]) -> Line {
+    // (in one go: what a parameter says is not looked at for more of them)
     let sub = |s: &str| -> String {
-        let mut s = s.replace("{args[:]}", &params.join(" "));
-        for (n, p) in params.iter().enumerate() {
-            s = s.replace(&format!("{{args[{n}]}}"), p).replace(&format!("{{args.{n}}}"), p);
+        let (mut out, mut rest) = (String::new(), s);
+        while let Some(at) = rest.find("{args") {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let found = rest.find('}').and_then(|end| {
+                let which = &rest["{args".len()..end];
+                let value = if which == "[:]" {
+                    params.join(" ")
+                } else {
+                    let n = which.strip_prefix('[').and_then(|n| n.strip_suffix(']')).or_else(|| which.strip_prefix('.'))?;
+                    params.get(n.parse::<usize>().ok()?)?.clone()
+                };
+                Some((value, end + 1))
+            });
+            let (value, taken) = found.unwrap_or_else(|| ("{args".to_string(), "{args".len()));
+            out.push_str(&value);
+            rest = &rest[taken..];
         }
-        s
+        out + rest
     };
     l.args = l.args.iter().map(|a| sub(a)).collect();
     l.block = l.block.map(|b| b.into_iter().map(|x| with_args(x, params)).collect());
@@ -1585,6 +1628,34 @@ mod tests {
 
     fn run(text: &str) -> Imported {
         import(text, &Options { nodes: vec![], priority: 100, base_dir: None, env: false }).unwrap()
+    }
+
+    /// What is pasted is bounded before it is taken apart.
+    #[test]
+    fn a_caddyfile_that_grows_or_nests_without_end_is_refused() {
+        let opts = Options { nodes: vec![], priority: 100, base_dir: None, env: false };
+        let refused = |text: &str| import(text, &opts).map(|_| ()).unwrap_err();
+        assert!(refused(&"{ ".repeat(500_000)).contains("nest"), "one block in another");
+        assert!(refused(&format!("a.example {}", "route {\n".repeat(200_000))).contains("nest"));
+        // snippets that each import the next ten times
+        let mut text = String::from("(s0) {\n header X 1\n}\n");
+        for n in 1..8 {
+            text += &format!("(s{n}) {{\n{}}}\n", format!(" import s{}\n", n - 1).repeat(10));
+        }
+        assert!(refused(&format!("{text}a.example {{\n import s7\n}}\n")).contains("too large"));
+        // and a parameter that is written a hundred times at each step
+        let mut text = String::from("(p0) {\n header X {args[0]}\n}\n");
+        for n in 1..9 {
+            text += &format!("(p{n}) {{\n import p{} {}\n}}\n", n - 1, "{args[0]}".repeat(100));
+        }
+        assert!(refused(&format!("{text}a.example {{\n import p8 xyz\n}}\n")).contains("too large"));
+        let sites = |n: usize| (0..n).map(|n| format!("h{n}.example {{\n respond /x 200\n}}\n")).collect::<String>();
+        assert!(refused(&sites(MAX_RULES + 1)).contains("rules would come of it"));
+        assert_eq!(run(&sites(50)).rules.len(), 50);
+        // what parameters are for works as before
+        let params: Vec<String> = ["one", "{args[0]}"].map(String::from).into();
+        let line = Line { args: vec!["{args[0]}-{args.1}-{args[:]}-{args[7]}-{args".into()], block: None, line: 1, quoted: vec![false] };
+        assert_eq!(with_args(line, &params).args, ["one-{args[0]}-one {args[0]}-{args[7]}-{args"]);
     }
 
     fn valid(v: &Value) -> LocalProxyRule {

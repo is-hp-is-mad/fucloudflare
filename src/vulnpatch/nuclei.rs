@@ -42,6 +42,10 @@ pub const MAX_TOKENS: usize = 3;
 pub const MAX_TOKEN_LEN: usize = 64;
 /// Longest path pattern kept (bytes, the pieces together).
 pub const MAX_PATH_LEN: usize = 512;
+/// Pieces a path may have between its variables.
+pub const MAX_PIECES: usize = 32;
+/// Longest request kept once a payload is written into it.
+const MAX_REQUEST_LEN: usize = super::yaml::MAX_BYTES;
 /// Requests looked at per template.
 const MAX_REQUESTS: usize = 64;
 
@@ -373,7 +377,8 @@ fn variants(s: &str, payloads: &[(String, Vec<String>)]) -> Vec<String> {
     let names = used_names(s);
     let used: Vec<&(String, Vec<String>)> = payloads.iter().filter(|(n, _)| names.contains(&n.as_str())).collect();
     match used.as_slice() {
-        [(name, values)] => values.iter().map(|v| substitute(s, Some((name, v)))).collect(),
+        // (a short name written many times makes a long text of a payload)
+        [(name, values)] => values.iter().map(|v| substitute(s, Some((name, v)))).filter(|t| t.len() <= MAX_REQUEST_LEN).take(MAX_REQUESTS + 1).collect(),
         _ => vec![substitute(s, None)],
     }
 }
@@ -409,7 +414,8 @@ fn parse_raw(raw: &str) -> Option<Request> {
     Some(req)
 }
 
-/// The requests of one entry of `http:`.
+/// The requests of one entry of `http:`, added to `out`; one more than
+/// [`MAX_REQUESTS`] at most, which is then too many.
 fn requests_of(block: &Value, out: &mut Vec<Request>) {
     // short lists of plain payload values are tried one by one
     let payloads: Vec<(String, Vec<String>)> = block
@@ -427,6 +433,9 @@ fn requests_of(block: &Value, out: &mut Vec<Request>) {
     if let Some(raws) = block.get("raw").and_then(Value::as_array) {
         for raw in raws.iter().filter_map(text) {
             for variant in variants(&raw, &payloads) {
+                if out.len() > MAX_REQUESTS {
+                    return;
+                }
                 if let Some(mut r) = parse_raw(&variant) {
                     r.method = r.method.to_ascii_uppercase();
                     out.push(r);
@@ -449,6 +458,9 @@ fn requests_of(block: &Value, out: &mut Vec<Request>) {
     };
     for p in paths {
         for target in variants(&p, &payloads) {
+            if out.len() > MAX_REQUESTS {
+                return;
+            }
             out.push(Request { method: method.clone(), target, headers: headers.clone(), body: body.clone() });
         }
     }
@@ -527,6 +539,9 @@ fn signature(req: &Request, versions_only: bool) -> Result<(Signature, bool), St
     let path_marker = kind != PathKind::Any && (find_marker(&literal).is_some() || literal.contains('?'));
     if literal.len() > MAX_PATH_LEN {
         return Err("path too long".into());
+    }
+    if pieces.len() > MAX_PIECES {
+        return Err("too many variables in the path".into());
     }
 
     // fragments: query parameters, body lines, unusual headers
@@ -675,6 +690,7 @@ pub fn convert(template: &str) -> Result<Converted, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     pub(crate) fn fixture(name: &str) -> &'static str {
         super::super::feed::tests::fixture(name)
@@ -756,6 +772,23 @@ mod tests {
         let long_marker = format!("id: CVE-2020-0005\nhttp:\n  - method: POST\n    path:\n      - \"{{{{BaseURL}}}}/\"\n    body: \"x={}<?php{}\"\n", "a".repeat(5000), "b".repeat(5000));
         let c = convert(&long_marker).unwrap();
         assert!(c.signatures[0].tokens.iter().all(|t| t.value.len() <= MAX_TOKEN_LEN));
+        // a path of hardly anything but variables
+        let vars = convert(&format!("id: CVE-2020-0006\nhttp:\n  - path:\n      - \"{{{{BaseURL}}}}/vendor/module/{}\"\n", "{{a}}".repeat(1000)));
+        assert!(vars.unwrap_err().contains("too many variables"));
+        // many paths, tried with many payloads, each with the same large body: no more are made than are looked at
+        let block = json!({
+            "path": (0..5000).map(|i| format!("{{{{BaseURL}}}}/x{i}/{{{{p}}}}")).collect::<Vec<_>>(),
+            "payloads": { "p": (0..16).map(|i| format!("v{i}")).collect::<Vec<_>>() },
+            "body": "b".repeat(100_000),
+        });
+        let mut made = Vec::new();
+        requests_of(&block, &mut made);
+        assert_eq!(made.len(), MAX_REQUESTS + 1);
+        // and one whose payload would make it much longer is left out
+        let grows = json!({ "raw": [format!("GET /{} HTTP/1.1", "{{p}}".repeat(50_000))], "payloads": { "p": ["z".repeat(256), "z"] } });
+        let mut made = Vec::new();
+        requests_of(&grows, &mut made);
+        assert_eq!(made.len(), 1);
     }
 
     fn one(path: &str, extra: &str) -> Result<Converted, String> {

@@ -3411,7 +3411,10 @@ module, or uses them without asking whether they are there.
 
 A module runs in strict mode. An invocation may wait 100 seconds for a request, 15 minutes for a cron run and 60
 seconds otherwise; a streamed answer may go on for an hour, a WebSocket for a day, and `waitUntil` gets 30
-seconds after the answer. It makes at most 500 subrequests.
+seconds after the answer. It makes at most 500 subrequests. What it has written to bodies and TCP
+connections and nobody has read yet is at most 128 MiB, and so is what waits on its WebSockets; a write
+beyond that fails. A redirect that `fetch()` follows to another origin takes no `Authorization`,
+`Proxy-Authorization` or `Cookie` along.
 
 A script may hold 512 MiB of memory (half of what the process may have where that is less, but never less than
 256 MiB); one that holds more ends with `exceeded the memory limit`, as one that spent its CPU time ends with
@@ -4776,7 +4779,10 @@ CRUD   /zones/{id}/spectrum/apps          {"protocol": "tcp/2222", "dns": {"name
                                            "origin_direct": ["tcp://192.0.2.1:22"], "proxy_protocol": "off|v1"}
 ```
 
-One app per protocol and port across the fleet; `proxy_protocol` is for TCP only.
+One app per protocol and port across the fleet; `proxy_protocol` is for TCP only. On each node an
+app carries at most 10000 TCP connections or 1024 UDP sessions at a time, and one address (an IPv6
+`/64`) at most a quarter of them; what comes over a front on the node itself (loopback) is not
+bounded by address.
 
 ### Analytics
 
@@ -5198,7 +5204,8 @@ POST   /proxy/rules                       {"name", "nodes", "listen_port", "host
 GET    /proxy/rules/{id}  PUT  PATCH  DELETE
 POST   /proxy/rules/caddy_import          {"caddyfile", "nodes", "priority", "apply"}: a Caddyfile as rules; answers
                                            {"rules", "warnings", "problems", "saved"}; with "apply": true saves them all
-                                           (none when one is refused). Administrators
+                                           (none when one is refused). Administrators. At most 1 MiB, blocks 32
+                                           deep, 8 MiB once imports are written out, 5000 rules
 GET    /releases                          the binary each node runs, and the roll-out
 PUT    /releases/{sha256}?signature=      the body is the signed binary: start rolling it out. A node that has
                                           passed the trial of a release signed with a time (signature=2.<secs>.<sig>)

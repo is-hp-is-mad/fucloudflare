@@ -4,6 +4,7 @@
 //! them whenever the configuration changes.
 
 use crate::items::SpectrumApp;
+use crate::perpeer::{Counted, PerPeer};
 use crate::store::Store;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -19,6 +20,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const MAX_TCP_CONNS: usize = 10_000;
 const MAX_UDP_SESSIONS: usize = 1_024;
+/// Of those, from one address (crate::perpeer): a quarter.
+const MAX_TCP_PER_PEER: u32 = MAX_TCP_CONNS as u32 / 4;
+const MAX_UDP_PER_PEER: u32 = MAX_UDP_SESSIONS as u32 / 4;
 
 /// Everything that requires restarting a listener when it changes.
 fn fingerprint(app: &SpectrumApp, restricted: bool) -> String {
@@ -134,6 +138,7 @@ async fn serve_tcp(listener: TcpListener, app: SpectrumApp, restricted: bool) {
     let send_proxy = app.proxy_protocol == "v1";
     let limit = Arc::new(Semaphore::new(MAX_TCP_CONNS));
     let next = Arc::new(AtomicUsize::new(0));
+    let per_peer = PerPeer::default();
     loop {
         let Ok(permit) = limit.clone().acquire_owned().await else { return };
         let (mut client, peer) = match listener.accept().await {
@@ -147,9 +152,10 @@ async fn serve_tcp(listener: TcpListener, app: SpectrumApp, restricted: bool) {
         if !crate::edge::ddos::admit_tcp(peer.ip()) {
             continue;
         }
+        let Some(counted) = per_peer.one(peer.ip(), MAX_TCP_PER_PEER) else { continue };
         let (origins, next) = (origins.clone(), next.clone());
         tokio::spawn(async move {
-            let _permit = permit;
+            let _held = (permit, counted);
             let _ = client.set_nodelay(true);
             let Some(mut origin) = connect_origin(&origins, next.fetch_add(1, Ordering::Relaxed), restricted).await else {
                 return;
@@ -170,6 +176,7 @@ async fn serve_tcp(listener: TcpListener, app: SpectrumApp, restricted: bool) {
 struct Session {
     upstream: Arc<UdpSocket>,
     last_seen: Mutex<Instant>,
+    _counted: Counted,
 }
 
 type Sessions = Arc<Mutex<HashMap<SocketAddr, Arc<Session>>>>;
@@ -192,6 +199,7 @@ async fn open_session(origins: &[String], start: usize, restricted: bool) -> Opt
 async fn serve_udp(sock: Arc<UdpSocket>, app: SpectrumApp, restricted: bool) {
     let origins = app.origins();
     let sessions: Sessions = Arc::default();
+    let per_peer = PerPeer::default();
     let mut next = 0usize;
     let mut buf = vec![0u8; 65535];
     loop {
@@ -213,9 +221,10 @@ async fn serve_udp(sock: Arc<UdpSocket>, app: SpectrumApp, restricted: bool) {
                 if sessions.lock().unwrap().len() >= MAX_UDP_SESSIONS {
                     continue;
                 }
+                let Some(counted) = per_peer.one(client.ip(), MAX_UDP_PER_PEER) else { continue };
                 next = next.wrapping_add(1);
                 let Some(upstream) = open_session(&origins, next, restricted).await else { continue };
-                let session = Arc::new(Session { upstream: Arc::new(upstream), last_seen: Mutex::new(Instant::now()) });
+                let session = Arc::new(Session { upstream: Arc::new(upstream), last_seen: Mutex::new(Instant::now()), _counted: counted });
                 sessions.lock().unwrap().insert(client, session.clone());
                 tokio::spawn(relay_replies(sock.clone(), client, session.clone(), sessions.clone()));
                 session

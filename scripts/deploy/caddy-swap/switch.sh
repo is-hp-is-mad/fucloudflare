@@ -78,7 +78,7 @@ envval() { { grep -E "^$1=" "$ENV" || true; } | tail -1 | cut -d= -f2- | tr -d '
 api() { # method path [body-file]
     local tok; tok=$(envval FUCF_API_TOKEN)
     local listen; listen=$(envval FUCF_API_LISTEN); listen=${listen:-127.0.0.1:8787}
-    curl -fsS -X "$1" -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' \
+    curl -fsS -X "$1" -K <(printf 'header = "Authorization: Bearer %s"\n' "$tok") -H 'Content-Type: application/json' \
         ${3:+--data-binary @"$3"} "http://$listen/client/v4$2"
 }
 envadd() { # KEY VALUE: VALUE joins the comma separated list KEY in fucf.env
@@ -313,7 +313,7 @@ $START_CADDY
 TOK=\$(grep -E '^FUCF_API_TOKEN=' "$B/fucf.env" | cut -d= -f2- | tr -d '"')
 API=\$(grep -E '^FUCF_API_LISTEN=' "$B/fucf.env" | cut -d= -f2- | tr -d '"'); API=\${API:-127.0.0.1:8787}
 [ -s "$B/adopted-ids" ] && echo "the rule(s) imported on a peer for $NODE stay: remove them there (ids in $B/adopted-ids)"
-while read -r id; do [ -n "\$id" ] && curl -fsS -X DELETE -H "Authorization: Bearer \$TOK" "http://\$API/client/v4/proxy/rules/\$id" >/dev/null && echo "rule \$id removed"; done < "$B/rule-ids"
+while read -r id; do [ -n "\$id" ] && curl -fsS -X DELETE -K <(printf 'header = "Authorization: Bearer %s"\n' "\$TOK") "http://\$API/client/v4/proxy/rules/\$id" >/dev/null && echo "rule \$id removed"; done < "$B/rule-ids"
 if ! cmp -s "$B/fucf.env" "$ENV"; then cp -a "$B/fucf.env" "$ENV"; systemctl restart fucf; fi
 $DROPIN_UNDO
 echo "rolled back: caddy $CADDY_STATE, haproxy \$(systemctl is-active haproxy), fucf \$(systemctl is-active fucf)"

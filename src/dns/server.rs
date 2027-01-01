@@ -1,9 +1,9 @@
 //! UDP and TCP listeners for the authoritative DNS server.
 
 use super::resolver::Resolver;
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use crate::perpeer::PerPeer;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -11,8 +11,7 @@ use tokio::sync::Semaphore;
 
 const TCP_IDLE: Duration = Duration::from_secs(10);
 const MAX_TCP_CONNS: usize = 1024;
-/// Of those, from one address (an IPv6 /64), so that nobody holds them all;
-/// a front on this host, which every query then comes from, is not counted.
+/// Of those, from one address (crate::perpeer).
 const MAX_TCP_PER_PEER: u32 = 64;
 
 /// Bind both transports; fails fast if the address is unavailable.
@@ -77,39 +76,6 @@ pub async fn serve_udp(sock: UdpSocket, resolver: Arc<Resolver>) {
     }
 }
 
-/// The connections open from each address.
-type PerPeer = Arc<Mutex<HashMap<IpAddr, u32>>>;
-
-/// One connection counted, until dropped.
-struct Counted(PerPeer, IpAddr);
-
-impl Counted {
-    /// `None`: the address has [`MAX_TCP_PER_PEER`] open already.
-    fn one(open: &PerPeer, ip: IpAddr) -> Option<Counted> {
-        let here = ip.to_canonical().is_loopback();
-        let ip = crate::mail::peer_key(ip);
-        let mut held = open.lock().unwrap();
-        let n = held.entry(ip).or_insert(0);
-        if *n >= MAX_TCP_PER_PEER && !here {
-            return None;
-        }
-        *n += 1;
-        Some(Counted(open.clone(), ip))
-    }
-}
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        let mut held = self.0.lock().unwrap();
-        if let Some(n) = held.get_mut(&self.1) {
-            *n -= 1;
-            if *n == 0 {
-                held.remove(&self.1);
-            }
-        }
-    }
-}
-
 pub async fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>) {
     let limit = Arc::new(Semaphore::new(MAX_TCP_CONNS));
     let per_peer = PerPeer::default();
@@ -117,7 +83,7 @@ pub async fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>) {
         let Ok(permit) = limit.clone().acquire_owned().await else { return };
         match listener.accept().await {
             Ok((stream, peer)) => {
-                let Some(counted) = Counted::one(&per_peer, peer.ip()) else { continue };
+                let Some(counted) = per_peer.one(peer.ip(), MAX_TCP_PER_PEER) else { continue };
                 let resolver = resolver.clone();
                 tokio::spawn(async move {
                     let _counted = counted;
@@ -176,19 +142,6 @@ async fn tcp_conn(mut stream: TcpStream, resolver: Arc<Resolver>) -> std::io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn one_address_does_not_hold_every_tcp_connection() {
-        let open = PerPeer::default();
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        let held: Vec<Counted> = (0..MAX_TCP_PER_PEER).map(|n| Counted::one(&open, ip(&format!("2001:db8::{n:x}"))).unwrap()).collect();
-        assert!(Counted::one(&open, ip("2001:db8::ffff")).is_none(), "the /64 counts as one");
-        assert!(Counted::one(&open, ip("2001:db8:0:1::1")).is_some() && Counted::one(&open, ip("192.0.2.1")).is_some());
-        let front: Vec<_> = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].iter().flat_map(|a| (0..MAX_TCP_PER_PEER + 1).map(|_| Counted::one(&open, ip(a))).collect::<Vec<_>>()).collect();
-        assert!(front.iter().all(Option::is_some));
-        drop((held, front));
-        assert!(open.lock().unwrap().is_empty() && Counted::one(&open, ip("2001:db8::1")).is_some());
-    }
 
     #[test]
     fn knows_the_machines_own_addresses() {
