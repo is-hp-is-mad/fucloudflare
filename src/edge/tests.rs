@@ -2172,7 +2172,7 @@ async fn node_limits_stop_and_slow_the_node() {
     let stream = connector.connect(rustls::pki_types::ServerName::try_from("example.com").unwrap(), tcp).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
     tokio::spawn(conn);
-    let call = Request::builder().method("POST").uri("https://example.com/pkg.Echo/Once").header("content-type", "application/grpc").body(full("ping")).unwrap();
+    let call = Request::builder().method("POST").uri("https://example.com/pkg.Echo/Once").header("content-type", "application/grpc").body(full("\0\0\0\0\x04ping")).unwrap();
     let resp = sender.send_request(call).await.unwrap();
     assert_eq!((resp.status(), resp.headers()["grpc-status"].to_str().unwrap()), (StatusCode::OK, "8"));
 
@@ -2653,7 +2653,7 @@ async fn proxies_grpc() {
     assert_eq!((resp.status(), resp.headers()["content-type"].to_str().unwrap()), (StatusCode::OK, "application/grpc"));
     assert_eq!(resp.headers()["x-origin-saw"], "HTTP/2.0 authority=grpc.example.com te=trailers type=application/grpc path=/pkg.Echo/Chat");
     let mut body = resp.into_body();
-    for message in ["one", "two", "three"] {
+    for message in ["\0\0\0\0\x03one", "\0\0\0\0\x03two", "\0\0\0\0\x05three"] {
         tx.send(Bytes::from(message)).await.unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(5), body.frame()).await.expect("the answer is not held back").unwrap().unwrap();
         assert_eq!(frame.into_data().unwrap(), format!("echo:{message}"));
@@ -2666,7 +2666,7 @@ async fn proxies_grpc() {
     // a whole call: response head, messages, trailers
     let unary = |host: &'static str, path: &'static str, content_type: &'static str| {
         let mut call = sender.clone();
-        let req = request(host, path, content_type, full("ping"));
+        let req = request(host, path, content_type, full("\0\0\0\0\x04ping"));
         async move {
             let (parts, mut body) = call.send_request(req).await.unwrap().into_parts();
             let (mut data, mut trailers) = (Vec::new(), None);
@@ -2687,7 +2687,7 @@ async fn proxies_grpc() {
     // an origin behind TLS, under the name the origin rule gives it
     let (parts, data, trailers) = unary("grpcs.example.com", "/pkg.Echo/Once", "application/grpc+proto").await;
     assert_eq!(parts.headers["x-origin-saw"], "HTTP/2.0 authority=backend.internal te=trailers type=application/grpc+proto path=/pkg.Echo/Once");
-    assert_eq!((data.as_str(), trailers.unwrap()["grpc-status"].to_str().unwrap()), ("echo:ping", "0"));
+    assert_eq!((data.as_str(), trailers.unwrap()["grpc-status"].to_str().unwrap()), ("echo:\0\0\0\0\x04ping", "0"));
 
     // what the edge refuses or cannot deliver reaches the client as a gRPC status, not as a page
     let (parts, data, _) = unary("grpc.example.com", "/pkg.Echo/down", "application/grpc").await;
@@ -2725,7 +2725,7 @@ async fn proxies_grpc() {
     });
     let req = request("grpc.example.com", "/pkg.Echo/Quic", "application/grpc", full("")).map(|_| ());
     let mut stream = h3_sender.send_request(req).await.unwrap();
-    stream.send_data(Bytes::from("over quic")).await.unwrap();
+    stream.send_data(Bytes::from("\0\0\0\0\x09over quic")).await.unwrap();
     stream.finish().await.unwrap();
     let resp = stream.recv_response().await.unwrap();
     assert!(resp.headers()["x-origin-saw"].to_str().unwrap().starts_with("HTTP/2.0 authority=grpc.example.com te=trailers "));
@@ -2733,7 +2733,7 @@ async fn proxies_grpc() {
     while let Some(mut chunk) = stream.recv_data().await.unwrap() {
         data.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
     }
-    assert_eq!(data, b"echo:over quic");
+    assert_eq!(data, b"echo:\0\0\0\0\x09over quic");
     assert_eq!(stream.recv_trailers().await.unwrap().expect("trailers over HTTP/3")["grpc-status"], "0");
 }
 
@@ -5111,3 +5111,4 @@ mod guard;
 mod oncepass;
 
 mod rawheaders;
+mod spellings;

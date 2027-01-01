@@ -72,6 +72,35 @@ pub fn negotiate(accept_encoding: &str) -> Option<Encoding> {
     [Encoding::Brotli, Encoding::Zstd, Encoding::Gzip].into_iter().find(|e| accepts(accept_encoding, e.name()))
 }
 
+/// What a coding of `Content-Encoding` stands for, up to `limit` bytes of it
+/// (of a body cut short, what there is). `None`: no coding known here, or not
+/// a byte of it can be read.
+pub fn decode_start(coding: &str, data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    fn start(from: impl Read, limit: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        // (a broken or cut body: what came before the break)
+        let _ = from.take(limit as u64).read_to_end(&mut out);
+        out
+    }
+    let out = match coding.to_ascii_lowercase().as_str() {
+        "gzip" | "x-gzip" => start(flate2::read::MultiGzDecoder::new(data), limit),
+        // (zlib by the standard, bare deflate by some senders)
+        "deflate" => match start(flate2::read::ZlibDecoder::new(data), limit) {
+            out if out.is_empty() => start(flate2::read::DeflateDecoder::new(data), limit),
+            out => out,
+        },
+        "br" => start(brotli::Decompressor::new(data, 4096), limit),
+        "zstd" => {
+            let mut decoder = zstd::stream::read::Decoder::new(data).ok()?;
+            decoder.window_log_max(23).ok()?;
+            start(decoder, limit)
+        }
+        _ => return None,
+    };
+    (!out.is_empty()).then_some(out)
+}
+
 pub fn encode(encoding: Encoding, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 3 + 64);
     match encoding {

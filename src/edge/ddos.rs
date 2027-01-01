@@ -25,7 +25,12 @@
 //! back from to TCP. Those bans go into nftables sets of their own
 //! (`udpbanned4`, ...), which a host only uses if it adds rules for them.
 //!
-//! Never banned: the fleet's own nodes (and `--edge-ip`), the networks and IP
+//! Besides, one source may hold only so many connections open at the same
+//! time ([`hold`]): quiet ones cost it nothing and would otherwise take every
+//! place a listener has. That is no flood and bans nobody; the connection over
+//! the limit is closed.
+//!
+//! Never banned (nor held to that limit): the fleet's own nodes (and `--edge-ip`), the networks and IP
 //! lists given in `--ddos-allow`, and addresses that are not public
 //! (loopback, private, link-local, CGNAT, ULA): behind a load balancer
 //! without PROXY protocol every visitor comes from one private address. A
@@ -656,6 +661,77 @@ fn make_room(bans: &mut HashMap<Key, Ban>, now: u64, max: usize) {
 
 // ------------------------------------------------------- this process ----
 
+// -------------------------------------------------- open connections ----
+
+/// The most connections a listener keeps open for one source: far more than
+/// the browsers behind one carrier's NAT address hold at a time.
+const OPEN_PER_SOURCE: usize = 2048;
+/// The same once half of the listener's places are taken.
+const OPEN_PER_SOURCE_BUSY: usize = 256;
+/// A prefix may hold this many times what one source may.
+const OPEN_PREFIX_FACTOR: usize = 4;
+
+/// The connections a listener has open, by source and by prefix.
+#[derive(Default)]
+pub struct Open {
+    by: Mutex<HashMap<Key, usize>>,
+    refused: AtomicU64,
+}
+
+/// A connection counted in [`Open`], until it is dropped.
+pub struct Held {
+    open: Arc<Open>,
+    keys: [Key; 2],
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut by = self.open.by.lock().unwrap_or_else(PoisonError::into_inner);
+        for key in self.keys {
+            if let Some(n) = by.get_mut(&key) {
+                *n -= 1;
+                if *n == 0 {
+                    by.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+impl Open {
+    /// Count a connection of `ip` in, if it may have one more: `Err` if not,
+    /// `Ok(None)` for an address that is not counted. `busy`: half of the
+    /// listener's places are taken. `share`: what part of the limits is this
+    /// listener's (HTTP/3 has fewer places than TCP).
+    fn hold(self: &Arc<Self>, guard: &Guard, ip: IpAddr, busy: bool, share: usize) -> Result<Option<Held>, ()> {
+        let keys = [Key::source(ip), Key::prefix(ip)];
+        let spared = || guard.spared.read().unwrap_or_else(PoisonError::into_inner).covers(&keys[0]);
+        if !guard.config.enabled || !public(keys[0].ip()) || spared() {
+            return Ok(None);
+        }
+        let most = if busy { OPEN_PER_SOURCE_BUSY } else { OPEN_PER_SOURCE } / share.max(1);
+        let mut by = self.by.lock().unwrap_or_else(PoisonError::into_inner);
+        let have = |key: &Key| by.get(key).copied().unwrap_or(0);
+        if have(&keys[0]) >= most || have(&keys[1]) >= most * OPEN_PREFIX_FACTOR {
+            drop(by);
+            let n = self.refused.fetch_add(1, Ordering::Relaxed);
+            if n.is_power_of_two() || n == 0 {
+                tracing::warn!(source = %keys[0], refused = n + 1, "a source holds as many connections open as one may: more are closed");
+            }
+            return Err(());
+        }
+        for key in keys {
+            *by.entry(key).or_default() += 1;
+        }
+        Ok(Some(Held { open: self.clone(), keys }))
+    }
+}
+
+/// See [`Open::hold`], with the process's own [`Guard`].
+pub fn hold(open: &Arc<Open>, ip: IpAddr, busy: bool, share: usize) -> Result<Option<Held>, ()> {
+    open.hold(guard(), ip, busy, share)
+}
+
 static GUARD: OnceLock<Guard> = OnceLock::new();
 
 /// Set the thresholds, before the first listener counts anything. False
@@ -961,6 +1037,34 @@ mod tests {
         assert_eq!(status["bans"][0]["source"], "2001:db8:7::/64");
         assert_eq!(status["bans"][0]["udp_only"], true);
         assert_eq!(status["bans"][0]["reason"], "quic_invalid");
+    }
+
+    #[test]
+    fn one_source_cannot_take_all_the_places_of_a_listener() {
+        let guard = Guard::new(Config::default());
+        let open = Arc::new(Open::default());
+        let take = |ip_: &str, busy| open.hold(&guard, ip(ip_), busy, 1);
+        let held: Vec<_> = (0..OPEN_PER_SOURCE).map(|_| take("198.51.100.7", false).expect("within its limit")).collect();
+        assert!(take("198.51.100.7", false).is_err(), "one more is refused");
+        assert!(take("198.51.100.8", false).is_ok(), "its neighbour has its own");
+        drop(held);
+        assert!(open.by.lock().unwrap().is_empty(), "closed connections are not counted");
+        // a listener that fills up gives each less, and an IPv6 /64 is one source
+        let held: Vec<_> = (0..OPEN_PER_SOURCE_BUSY).map(|i| take(&format!("2001:470:1:2::{i:x}"), true).expect("within its limit")).collect();
+        assert!(take("2001:470:1:2:ffff::1", true).is_err());
+        assert!(take("2001:470:1:3::1", true).is_ok());
+        drop(held);
+        // a /48 is no way round it
+        let held: Vec<_> = (0..OPEN_PER_SOURCE_BUSY * OPEN_PREFIX_FACTOR).map(|i| take(&format!("2001:470:1:{i:x}::1"), true).expect("within its limit")).collect();
+        assert!(take("2001:470:1:ffff::1", true).is_err());
+        drop(held);
+        // an address that stands for many (a load balancer) or that is spared has no limit
+        let mut spared = Spared::default();
+        spared.add(ip("198.51.100.9"), 128);
+        guard.set_spared(spared);
+        for address in ["10.0.0.1", "127.0.0.1", "198.51.100.9"] {
+            assert!((0..OPEN_PER_SOURCE * 2).all(|_| matches!(take(address, true), Ok(None))), "{address}");
+        }
     }
 
     #[test]

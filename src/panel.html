@@ -1213,6 +1213,9 @@ const XB_FIELDS = [
   { f: "http.request.uri.query", t: "s", g: "请求", l: "查询串", ph: "id=1", hint: "? 后面的部分，不含 ?" },
   { f: "http.request.uri", t: "s", g: "请求", l: "路径 + 查询串", ph: "/search?q=x" },
   { f: "http.request.full_uri", t: "s", g: "请求", l: "完整 URL", ph: "https://www.example.com/a?b=1" },
+  { f: "raw.http.request.uri.path", t: "s", g: "请求", l: "路径（原样）", ph: "/%61dmin", hint: "访客原样发来的路径；上面的“路径”是解开转义、合并连续斜杠之后的，一般用那个" },
+  { f: "raw.http.request.uri", t: "s", g: "请求", l: "路径 + 查询串（原样）", ph: "/search?q=x" },
+  { f: "raw.http.request.full_uri", t: "s", g: "请求", l: "完整 URL（原样）", ph: "https://www.example.com/a?b=1" },
   { f: "http.request.method", t: "s", g: "请求", l: "请求方法", ph: "POST", sug: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].map(m => [m, ""]), hint: "大写，如 GET、POST" },
   { f: "http.user_agent", t: "s", g: "请求头", l: "User-Agent", ph: "curl/8" },
   { f: "http.referer", t: "s", g: "请求头", l: "Referer（来源页）", ph: "https://example.com/" },
@@ -1489,7 +1492,7 @@ function xbStars(src) {
   try { return walk(xbParse(String(src || ""))); } catch { return false; }
 }
 // fields that always have a value, where comparing with "" is a value forgotten
-const XB_NEVER_EMPTY = ["http.host", "http.request.uri.path", "http.request.uri", "http.request.full_uri", "http.request.method"];
+const XB_NEVER_EMPTY = ["http.host", "http.request.uri.path", "http.request.uri", "http.request.full_uri", "raw.http.request.uri.path", "raw.http.request.uri", "raw.http.request.full_uri", "http.request.method"];
 // what is wrong with a condition, in words for the person filling it in; "" when nothing
 function xbCheck(c) {
   const fd = xbField(c.f);
@@ -8457,6 +8460,10 @@ const I18N_EN = {
   "? 后面的部分，不含 ?": "The part after ?, without the ?",
   "路径 + 查询串": "Path + query string",
   "完整 URL": "Full URL",
+  "路径（原样）": "Path (as sent)",
+  "路径 + 查询串（原样）": "Path + query string (as sent)",
+  "完整 URL（原样）": "Full URL (as sent)",
+  "访客原样发来的路径；上面的“路径”是解开转义、合并连续斜杠之后的，一般用那个": "The path exactly as the visitor sent it; the “Path” above has escapes decoded and slashes merged, and is the one to use as a rule",
   "请求方法": "Request method",
   "大写，如 GET、POST": "Upper case, e.g. GET, POST",
   "请求头": "Request header",

@@ -435,7 +435,8 @@ impl ZoneSnap {
         if let Some(script) = self.worker_domains.get(host) {
             return Some(script);
         }
-        self.routes.iter().find(|r| r.matches(host, path)).and_then(|r| r.script.as_deref())
+        let path = crate::expr::normal_path(path);
+        self.routes.iter().find(|r| r.matches(host, &path)).and_then(|r| r.script.as_deref())
     }
 
     /// Whether the host is one of the zone's custom domains.

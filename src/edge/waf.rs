@@ -832,6 +832,13 @@ impl Waf {
         self.fleet.remote(rule, key, super::stats::now_secs())
     }
 
+    /// A sign-in begun at the built-in site from `ip` (crate::edge::signin::begins): how
+    /// long it has to wait when that address began too many.
+    pub fn sign_in_begun(&self, ip: IpAddr) -> Option<u64> {
+        let key = super::ddos::Key::source(ip).to_string();
+        self.count(super::signin::BEGUN, &key, super::signin::BEGUN_A_MINUTE, 60, 0)
+    }
+
     /// Count one request; `Some(retry_after_secs)` when over the limit, by
     /// this node's count and a share of the other nodes' (see super::fleetrate).
     fn count(&self, rule_id: &str, key: &str, threshold: u32, period: u32, timeout: u32) -> Option<u64> {
@@ -1255,6 +1262,8 @@ mod tests {
         assert_eq!(rule.status_codes, [401, 403]);
         let plain: crate::items::RateLimit = serde_json::from_value(serde_json::json!({ "threshold": 1, "period": 1 })).unwrap();
         assert_eq!(plain.key(&info, "198.51.100.7".parse().unwrap()), "198.51.100.7");
+        let v6 = |ip: &str| plain.key(&info, ip.parse().unwrap());
+        assert!(v6("2001:470:1:2::1") == v6("2001:470:1:2:ffff::9") && v6("2001:470:1:2::1") != v6("2001:470:1:3::1"), "an IPv6 visitor is its /64");
     }
 
     #[test]
