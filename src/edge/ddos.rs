@@ -279,7 +279,7 @@ impl fmt::Display for Key {
 /// private, link-local, CGNAT, unique local, multicast, unspecified or
 /// reserved: such an address stands for many (a load balancer, a NAT) or
 /// for this host.
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
             let o = a.octets();

@@ -30,8 +30,13 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 pub(crate) const MAX_MESSAGE: usize = 25 << 20;
 /// Concurrent SMTP sessions (keeps memory bounded on small nodes).
 const MAX_SESSIONS: usize = 64;
-/// Concurrent DATA transfers in flight at once (avoids OOM under large-message floods).
+/// What a message may hold before it counts as large. Every session may hold
+/// that much, so that ordinary mail waits for nobody.
+const SMALL_MESSAGE: usize = 256 << 10;
+/// Large messages in flight at once (avoids OOM under large-message floods),
+/// and of those from one address (an IPv6 /64), which may send them slowly.
 const MAX_INFLIGHT_DATA: usize = 4;
+const MAX_LARGE_PER_PEER: u32 = 2;
 /// Sessions at once from one address (an IPv6 /64): one sender cannot hold all of them.
 const MAX_SESSIONS_PER_PEER: u32 = 8;
 /// The longest a message may take to arrive after DATA, however it trickles in.
@@ -518,7 +523,7 @@ impl Conn {
 
 /// The address a sender's sessions are counted under: an IPv6 address by
 /// its /64, which one sender usually holds whole.
-fn peer_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn peer_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let mut s = v6.segments();
@@ -723,8 +728,8 @@ pub struct Mail {
     /// The email Workers that ran lately, by message and recipient, with
     /// what each forwarded to: a sender's retry does not run one again.
     worker_runs: Mutex<HashMap<String, (Instant, Vec<String>)>>,
-    /// Caps concurrent DATA payloads buffered in memory.
-    data_slots: Arc<tokio::sync::Semaphore>,
+    /// Caps the large messages buffered in memory.
+    large: Large,
     /// Edge handle so Email Routing Workers can execute `fetch()` subrequests.
     pub edge: std::sync::OnceLock<Arc<crate::edge::Edge>>,
     pub listening: Mutex<Option<SocketAddr>>,
@@ -743,7 +748,7 @@ impl Mail {
             activity: Mutex::default(),
             delivered: Mutex::default(),
             worker_runs: Mutex::default(),
-            data_slots: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_DATA)),
+            large: Large { places: tokio::sync::Semaphore::new(MAX_INFLIGHT_DATA), by_peer: Mutex::default() },
             edge: std::sync::OnceLock::new(),
             listening: Mutex::default(),
         })
@@ -1231,18 +1236,24 @@ impl Mail {
                 },
                 "DATA" if routes.is_empty() => "503 5.5.1 no recipients".into(),
                 "DATA" => {
-                    let Ok(_data_permit) = tokio::time::timeout(Duration::from_secs(10), self.data_slots.acquire()).await else {
-                        conn.send(b"451 4.3.2 busy: try again later\r\n").await?;
-                        continue;
-                    };
                     conn.send(b"354 end with a line that has only a dot\r\n").await?;
                     let from = sender.take().unwrap_or_default();
                     let taken = std::mem::take(&mut routes);
-                    let Ok(data) = tokio::time::timeout(DATA_DEADLINE, conn.data(MAX_MESSAGE)).await else {
+                    // (held until the message is handed on)
+                    let mut place = None;
+                    let Ok(data) = tokio::time::timeout(DATA_DEADLINE, conn.data_within(MAX_MESSAGE, Some((&self.large, peer_key(peer.ip()), &mut place)))).await else {
                         conn.send(b"451 4.4.2 the message took too long to arrive\r\n").await?;
                         return Ok(());
                     };
-                    match data? {
+                    let data = match data {
+                        // (the rest of it is not read: the sender tries again with another connection)
+                        Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
+                            conn.send(b"421 4.3.2 busy with large messages: try again later\r\n").await?;
+                            return Ok(());
+                        }
+                        other => other?,
+                    };
+                    match data {
                         None => "552 5.3.4 the message is too big".into(),
                         Some(body) if header_fields(&body) > MAX_FIELDS => "552 5.3.4 the message has too many header fields".into(),
                         Some(body) if body.split(|b| *b == b'\n').take_while(|l| !l.is_empty() && *l != b"\r").filter(|l| l.len() >= 9 && l[..9].eq_ignore_ascii_case(b"received:")).count() > MAX_HOPS => {
@@ -1328,13 +1339,61 @@ pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// The places for large messages.
+struct Large {
+    places: tokio::sync::Semaphore,
+    by_peer: Mutex<HashMap<IpAddr, u32>>,
+}
+
+/// One of them, given back when dropped.
+struct LargePlace<'a> {
+    of: &'a Large,
+    peer: IpAddr,
+    place: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+
+impl Large {
+    async fn place(&self, peer: IpAddr) -> Option<LargePlace<'_>> {
+        let mut mine = {
+            let mut by_peer = self.by_peer.lock().unwrap();
+            let n = by_peer.entry(peer).or_insert(0);
+            if *n >= MAX_LARGE_PER_PEER {
+                return None;
+            }
+            *n += 1;
+            LargePlace { of: self, peer, place: None }
+        };
+        mine.place = Some(tokio::time::timeout(Duration::from_secs(10), self.places.acquire()).await.ok()?.ok()?);
+        Some(mine)
+    }
+}
+
+impl Drop for LargePlace<'_> {
+    fn drop(&mut self) {
+        let mut by_peer = self.of.by_peer.lock().unwrap();
+        if let Some(n) = by_peer.get_mut(&self.peer) {
+            *n -= 1;
+            if *n == 0 {
+                by_peer.remove(&self.peer);
+            }
+        }
+    }
+}
+
 impl Conn {
     /// What follows DATA, up to the line with only a dot (`<CRLF>.<CRLF>`),
     /// with dot-stuffing removed. Only CRLF ends a line here: a bare LF (or
     /// CR) is data, so `<LF>.<CRLF>` does not end DATA (SMTP smuggling: a
     /// second message made up behind the first, as from the server that
     /// passed it on); it becomes CRLF afterwards. None: more than the limit.
+    #[cfg(test)]
     async fn data(&mut self, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+        self.data_within(limit, None).await
+    }
+
+    /// The same, with a place among the `large` ones once it holds more than
+    /// [`SMALL_MESSAGE`] (`ResourceBusy` when there is none for it).
+    async fn data_within<'a>(&mut self, limit: usize, mut large: Option<(&'a Large, IpAddr, &mut Option<LargePlace<'a>>)>) -> std::io::Result<Option<Vec<u8>>> {
         let (mut body, mut over) = (Vec::new(), false);
         // how much of the buffer is known to hold no line end: a long line
         // arriving in many reads is searched once, not once per read
@@ -1354,6 +1413,9 @@ impl Conn {
                     cut = true;
                 }
                 scanned = self.buf.len();
+                if let Some((large, peer, place)) = large.as_mut().filter(|(_, _, place)| !over && place.is_none() && body.len() + self.buf.len() > SMALL_MESSAGE) {
+                    **place = Some(large.place(*peer).await.ok_or(std::io::ErrorKind::ResourceBusy)?);
+                }
                 self.fill().await?;
                 continue;
             };
@@ -1804,6 +1866,39 @@ pub(crate) mod tests {
         assert_eq!(got.len(), (6 << 20) + 2);
         assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
         sender.await.unwrap();
+    }
+
+    /// Whoever sends large messages slowly, from one address, holds up neither
+    /// ordinary mail nor everybody else's large mail.
+    #[tokio::test]
+    async fn the_places_for_large_messages_are_not_one_senders() {
+        let large = Large { places: tokio::sync::Semaphore::new(MAX_INFLIGHT_DATA), by_peer: Mutex::default() };
+        let (one, other): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        let (a, b) = (large.place(one).await.unwrap(), large.place(one).await.unwrap());
+        assert!(large.place(one).await.is_none());
+        let c = large.place(other).await.unwrap();
+        drop((a, b));
+        assert!(large.place(one).await.is_some() && large.by_peer.lock().unwrap().len() == 1, "given back");
+        drop(c);
+        assert!(large.by_peer.lock().unwrap().is_empty() && large.places.available_permits() == MAX_INFLIGHT_DATA);
+
+        // (a place is asked for only past what an ordinary message holds)
+        let held = [large.place(one).await.unwrap(), large.place(one).await.unwrap()];
+        for (size, busy) in [(SMALL_MESSAGE / 2, false), (SMALL_MESSAGE * 2, true)] {
+            let (mut client, server) = tokio::io::duplex(64 << 10);
+            let mut conn = Conn::new(server);
+            let sent = tokio::spawn(async move {
+                let _ = client.write_all("a line of it\r\n".repeat(size / 14).as_bytes()).await;
+                let _ = client.write_all(b".\r\n").await;
+                client
+            });
+            let mut place = None;
+            let got = conn.data_within(MAX_MESSAGE, Some((&large, one, &mut place))).await;
+            assert_eq!(got.is_err(), busy, "{size}");
+            drop(conn);
+            let _ = sent.await;
+        }
+        drop(held);
     }
 
     #[tokio::test]

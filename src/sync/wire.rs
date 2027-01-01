@@ -35,6 +35,10 @@ pub const BINARY_LEVEL: i32 = 9;
 /// release binary is far below it.
 pub const MAX_UNPACKED: usize = 1 << 30;
 
+/// The same for what an accelerate node pushes, which is only its own
+/// report: as much as it may send uncompressed.
+pub const MAX_REPORT: usize = 32 << 20;
+
 /// `data` compressed, when that makes it smaller and it is worth it.
 pub fn pack(data: &[u8], level: i32) -> Option<Vec<u8>> {
     if data.len() < MIN_SIZE {

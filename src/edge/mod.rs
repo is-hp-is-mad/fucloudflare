@@ -392,6 +392,11 @@ fn mark_cache(resp: &mut Response<Body>, colo: &str) {
 
 /// Set on panel requests a node passes on to the node that runs the panel.
 const PANEL_HOP: &str = "fucf-panel-hop";
+/// A panel request goes to this node's own API: what shows that the edge sent it.
+fn for_own_api(headers: &mut HeaderMap) {
+    headers.remove(PANEL_HOP);
+    headers.insert(crate::api::OWN_EDGE, crate::api::own_edge().clone());
+}
 /// Set (with the same seal) on sync requests a node sends to another node by
 /// its address: that node answers them itself instead of passing them on.
 pub const SYNC_DIRECT: &str = "fucf-sync-direct";
@@ -562,6 +567,7 @@ fn zh(en: &str) -> Option<&'static str> {
         "invalid Host header" => "Host 头无效。",
         "the panel request went from node to node" => "面板请求在节点之间来回转发。",
         "reading the request body failed" => "无法读取请求体。",
+        "the request cannot be described to the sign-in service" => "无法把这个请求转述给登录服务。",
         "the Worker of this custom domain is not on this node" => "这个自定义域名的 Worker 不在本节点上。",
         "this Worker runs on the fleet's full nodes only" => "这个 Worker 只在机群的完整节点上运行。",
         "this site takes only visitors with a valid client certificate" => "这个站点只接受带有效客户端证书的访客。",
@@ -973,12 +979,20 @@ const UNKEYED_OVERRIDES: &[&str] = &[
     "forwarded",
 ];
 
-/// Take the visitor's [`UNKEYED_OVERRIDES`] off a request the cache may
-/// answer or keep, before the zone's rules and Worker (which may still set
-/// them for the origin): those a cache rule of the zone keys on stay.
-fn strip_unkeyed_overrides(headers: &mut HeaderMap, zone: &ZoneSnap) {
-    for name in UNKEYED_OVERRIDES {
-        if headers.contains_key(*name) && !zone.cache_rules.iter().any(|(r, _)| r.cache_key_headers.iter().any(|k| k == name)) {
+/// The visitor's [`UNKEYED_OVERRIDES`], except those a cache rule of the
+/// zone keys on.
+fn unkeyed_overrides(headers: &HeaderMap, zone: &ZoneSnap) -> Vec<(&'static str, HeaderValue)> {
+    let keyed = |name: &str| zone.cache_rules.iter().any(|(r, _)| r.cache_key_headers.iter().any(|k| k == name));
+    UNKEYED_OVERRIDES.iter().filter_map(|name| Some((*name, headers.get(*name)?.clone()))).filter(|(name, _)| !keyed(name)).collect()
+}
+
+/// Take them off a request the cache may answer or keep: before the zone's
+/// rules and Worker (which may still set them for the origin), and again
+/// after the rules when it is only they that let the cache have a part in it
+/// (one that takes `Authorization` off). What a rule set itself stays.
+fn strip_overrides(headers: &mut HeaderMap, theirs: &[(&'static str, HeaderValue)]) {
+    for (name, value) in theirs {
+        if headers.get(*name) == Some(value) {
             headers.remove(*name);
         }
     }
@@ -2382,6 +2396,25 @@ impl Edge {
         let method = Method::from_bytes(info.method.as_bytes())
             .map_err(|_| EdgeError::new(400, "Bad request", "invalid method"))?;
         let uri = info.uri();
+        // A body sent with a GET is no part of the cache's key, and an origin may well read
+        // it: the answer is this visitor's alone. (Over HTTP/3, and chunked, whether there
+        // is one is known only once its first piece or its end is there.)
+        let asks = matches!(method, Method::GET | Method::HEAD) && on_upgrade.is_none() && !grpc;
+        let body = match body {
+            ReqBody::Stream(s) if asks && !hyper::body::Body::is_end_stream(&s) => {
+                match tokio::time::timeout(INSPECT_WITHIN, read_up_to(s, 0)).await.map_err(|_| slow_body())? {
+                    Ok((chunks, None)) => ReqBody::Buffered(Bytes::from(chunks.concat())),
+                    Ok((chunks, Some(rest))) => ReqBody::Stream(Prefixed { head: chunks.into(), rest }.boxed()),
+                    Err(_) => return Err(EdgeError::new(400, "Bad request", "reading request body failed")),
+                }
+            }
+            other => other,
+        };
+        let with_body = asks
+            && match &body {
+                ReqBody::Buffered(b) => !b.is_empty(),
+                ReqBody::Stream(s) => !hyper::body::Body::is_end_stream(s),
+            };
         let settings = &zone.zone.settings;
         let rule = zone.cache_rules.iter().find(|(_, e)| e.matches(&info)).map(|(r, _)| r);
         let (force, ttl_override) = (rule.is_some_and(|r| r.cache), rule.and_then(|r| r.edge_ttl).map(u64::from));
@@ -2400,6 +2433,7 @@ impl Edge {
         let mut why = match cache::not_cacheable(&method, &headers) {
             _ if leg == Leg::ForNode => Some("for_node"),
             _ if zone.zone.paused || settings.development_mode => Some("dev_mode"),
+            None if with_body => Some("method"),
             other => other,
         };
         let eligible = why.is_none();
@@ -2669,6 +2703,11 @@ impl Edge {
             }
             // Managed Transforms: after the rules and the Worker, so neither can set the edge's headers
             managedheaders::request(&mut headers, &settings.managed_headers, &info);
+            // (an origin written for Cloudflare believes these: they are the edge's to say, never the visitor's)
+            for name in ["cf-ray", "cf-connecting-ipv6", "cf-pseudo-ipv4"] {
+                headers.remove(name);
+            }
+            headers.insert("cf-visitor", HeaderValue::from_static(if info.ssl { r#"{"scheme":"https"}"# } else { r#"{"scheme":"http"}"# }));
             headers.insert("x-forwarded-proto", HeaderValue::from_static(if info.ssl { "https" } else { "http" }));
             // (not to the zone's upper tier, a node of this fleet, which would take it for a loop)
             if !target.as_ref().is_some_and(|t| t.upper_tier) {
@@ -3736,7 +3775,10 @@ impl Edge {
             if direct && req.uri().path() == "/client/v4/replication/mail" {
                 req.extensions_mut().insert(upstream::ResponseWait(crate::mail_out::HANDED_WAIT + std::time::Duration::from_secs(15)));
             }
-            if let (true, Some(seal)) = (forwarding, seal.and_then(|s| HeaderValue::from_str(s).ok())) {
+            req.headers_mut().remove(crate::api::OWN_EDGE);
+            if !forwarding {
+                for_own_api(req.headers_mut());
+            } else if let Some(seal) = seal.and_then(|s| HeaderValue::from_str(s).ok()) {
                 req.headers_mut().insert(PANEL_HOP, seal);
             } else {
                 req.headers_mut().remove(PANEL_HOP);
@@ -3745,7 +3787,7 @@ impl Edge {
                 // (the panel's node not reached lately: this node answers, as for any panel request, see `to_panel`)
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 let target = if forwarding && self.panel_down_until.load(Ordering::Relaxed) > now && !self.accelerate.load(Ordering::Relaxed) {
-                    req.headers_mut().remove(PANEL_HOP);
+                    for_own_api(req.headers_mut());
                     &local
                 } else {
                     &target
@@ -3933,8 +3975,9 @@ impl Edge {
         // the Web Analytics beacon goes into the zone's pages (crate::edge::webanalytics)
         let wants_beacon = webanalytics::wanted(settings, zone.zone.paused, &parts.method);
         let mut headers = parts.headers;
-        if !zone.zone.paused && !settings.development_mode && cache::request_cacheable(&parts.method, &headers) {
-            strip_unkeyed_overrides(&mut headers, zone);
+        let mut overrides = if zone.zone.paused || settings.development_mode { Vec::new() } else { unkeyed_overrides(&headers, zone) };
+        if cache::may_be_cacheable(&parts.method, &headers) {
+            strip_overrides(&mut headers, &std::mem::take(&mut overrides));
         }
         // Access (crate::edge::access): after the firewall rules (where they run: a paused
         // zone has none), before the waiting room, the cache, snippets, Workers and the origin
@@ -4138,6 +4181,10 @@ impl Edge {
             response_rules = matching;
             // snippets: after the transform rules, before the route to a Worker (crate::workers::snippets)
             snippets = crate::workers::snippets::on_request(zone, snap.worker_limits.snippet_cpu_ms, &mut info, &mut headers).await?;
+            if !overrides.is_empty() && Method::from_bytes(info.method.as_bytes()).is_ok_and(|m| cache::may_be_cacheable(&m, &headers)) {
+                strip_overrides(&mut headers, &overrides);
+                info.headers = header_pairs(&headers);
+            }
 
             // the Worker custom domain of the host, else the most specific route (crate::workers::domains);
             // for a `/cdn-cgi/` path, a route written for it
@@ -4539,7 +4586,7 @@ impl Edge {
         }
         let (mut parts, body) = req.into_parts();
         if self.panel_down_until.load(Ordering::Relaxed) > now {
-            parts.headers.remove(PANEL_HOP);
+            for_own_api(&mut parts.headers);
             return Ok(self.upstream.send(local, Request::from_parts(parts, body)).await?);
         }
         let (chunks, rest) = read_up_to(body, PANEL_RETRY_BODY).await.map_err(|_| EdgeError::new(400, "Bad request", "reading the request body failed"))?;
@@ -4553,7 +4600,7 @@ impl Edge {
             if let Some(h) = b.headers_mut() {
                 *h = parts.headers.clone();
                 if !hop {
-                    h.remove(PANEL_HOP);
+                    for_own_api(h);
                 }
             }
             b.body(full(body)).map_err(|e| EdgeError::new(400, "Bad request", e.to_string()))
@@ -4596,6 +4643,8 @@ impl Edge {
         // (fetched whole, whatever part of it this visitor asked for)
         headers.remove(header::RANGE);
         headers.remove(header::IF_RANGE);
+        // (and without a body, whatever length this one stated)
+        headers.remove(header::CONTENT_LENGTH);
         self.queue_refresh(Refresh { key: key.to_string(), zone_id: zone_id.to_string(), info: info.clone(), headers, leg: leg.clone(), worker: None })
     }
 

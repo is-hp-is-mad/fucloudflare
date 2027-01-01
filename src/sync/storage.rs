@@ -207,6 +207,10 @@ impl NetForward {
         let Some(n) = snap.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(node)) else {
             return Vec::new();
         };
+        // (`post` shows what this node holds, which may be the fleet's token)
+        if self.sync.fleet.is_accelerate(n) || self.sync.fleet.bearer_for(&self.sync.token, n, &snap.fleet_security).is_none() {
+            return Vec::new();
+        }
         [n.ipv4.map(IpAddr::V4), n.ipv6.map(IpAddr::V6)]
             .into_iter()
             .flatten()

@@ -105,7 +105,12 @@ fn external_targets(snap: &Snapshot) -> HashSet<String> {
 #[derive(Default)]
 pub struct Flattener {
     table: RwLock<HashMap<String, Vec<IpAddr>>>,
+    /// The targets whose last lookup gave nothing: asked after the others.
+    failed: std::sync::Mutex<HashSet<String>>,
 }
+
+/// Targets looked up at the same time.
+const LOOKUPS: usize = 8;
 
 impl Flattener {
     pub fn lookup(&self, name: &str) -> Vec<IpAddr> {
@@ -115,21 +120,42 @@ impl Flattener {
     /// Look up every target the configuration refers to. A lookup that
     /// fails keeps the addresses known so far.
     pub async fn refresh(&self, snap: &Snapshot) {
-        let mut table = HashMap::new();
-        for name in external_targets(snap) {
-            let found = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name.clone(), 0))).await;
-            let mut addrs: Vec<IpAddr> = match found {
+        self.ask(external_targets(snap), |name| async move {
+            match tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name, 0))).await {
                 Ok(Ok(addrs)) => addrs.map(|a| a.ip().to_canonical()).collect(),
                 _ => Vec::new(),
-            };
-            addrs.sort();
-            addrs.dedup();
-            if addrs.is_empty() {
-                addrs = self.lookup(&name);
             }
-            table.insert(name, addrs);
-        }
-        *self.table.write().unwrap() = table;
+        })
+        .await;
+    }
+
+    /// Ask `find` about each of `names`. The targets are everybody's: each
+    /// answer counts as soon as it is there, and the names that gave none
+    /// the last time come last, so that whoever refers to many that time out
+    /// does not keep the others' waiting.
+    async fn ask<F: std::future::Future<Output = Vec<IpAddr>>>(&self, names: HashSet<String>, find: impl Fn(String) -> F) {
+        use futures_util::StreamExt;
+        self.table.write().unwrap().retain(|n, _| names.contains(n));
+        let mut order: Vec<(bool, String)> = {
+            let mut failed = self.failed.lock().unwrap();
+            failed.retain(|n| names.contains(n));
+            names.into_iter().map(|n| (failed.contains(&n), n)).collect()
+        };
+        order.sort();
+        let find = &find;
+        futures_util::stream::iter(order)
+            .for_each_concurrent(LOOKUPS, |(_, name)| async move {
+                let mut addrs = find(name.clone()).await;
+                addrs.sort();
+                addrs.dedup();
+                if addrs.is_empty() {
+                    self.failed.lock().unwrap().insert(name);
+                } else {
+                    self.failed.lock().unwrap().remove(&name);
+                    self.table.write().unwrap().insert(name, addrs);
+                }
+            })
+            .await;
     }
 
     /// Keep the table current: once a minute, and whenever the configuration
@@ -1244,6 +1270,43 @@ mod tests {
         fresh.store.save_node(None, json!({ "name": "us", "ipv4": "203.0.113.1" })).unwrap();
         fresh.store.save_node(None, json!({ "name": "iad2", "ipv4": "203.0.113.2", "awaiting_probe": false })).unwrap();
         assert_eq!(answered(&fresh), "us iad2");
+    }
+
+    /// One user's targets that never answer do not keep everybody else's waiting.
+    #[tokio::test]
+    async fn targets_that_time_out_are_asked_last() {
+        let flat = Flattener::default();
+        let names = || (0..40).map(|i| format!("dead{i}.example")).chain(["live.example".to_string()]).collect::<HashSet<_>>();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let find = |name: String| {
+            asked.lock().unwrap().push(name.clone());
+            async move {
+                tokio::task::yield_now().await;
+                if name == "live.example" { vec!["192.0.2.7".parse().unwrap(), "192.0.2.7".parse().unwrap()] } else { Vec::new() }
+            }
+        };
+        flat.ask(names(), &find).await;
+        assert_eq!(flat.lookup("live.example"), ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+        asked.lock().unwrap().clear();
+        flat.ask(names(), &find).await;
+        let order = std::mem::take(&mut *asked.lock().unwrap());
+        assert_eq!((order.len(), order[0].as_str()), (41, "live.example"));
+        // an answer counts while others are still waited for
+        let flat = Flattener::default();
+        let slow = |name: String| async move {
+            if name == "live.example" {
+                return vec!["192.0.2.7".parse().unwrap()];
+            }
+            std::future::pending().await
+        };
+        let some = ["a.example", "live.example"].map(String::from).into();
+        assert!(tokio::time::timeout(Duration::from_millis(50), flat.ask(some, slow)).await.is_err());
+        assert_eq!(flat.lookup("live.example").len(), 1);
+        // what failed keeps its addresses, what nobody refers to any more goes
+        flat.ask(["live.example".to_string()].into(), |_| async { Vec::new() }).await;
+        assert_eq!(flat.lookup("live.example").len(), 1);
+        flat.ask(HashSet::new(), |_| async { Vec::new() }).await;
+        assert!(flat.lookup("live.example").is_empty());
     }
 
     #[tokio::test]

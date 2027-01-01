@@ -603,7 +603,11 @@ impl Outbound {
         let mut last = Failure::temporary("no sending node could take the message right now");
         for name in names.iter().take(HOPS) {
             let Some(node) = snap.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(name)) else { continue };
-            let Ok(answer) = tokio::time::timeout(HOP_TIMEOUT, hand_to(link, node, domain, from, to, data, quotas)).await else {
+            let Some(bearer) = link.fleet.bearer_for(&link.token, node, &snap.fleet_security) else {
+                tracing::warn!(node = %name, "mail not handed to the sending node: it was not heard of since this node started, or its credential was revoked");
+                continue;
+            };
+            let Ok(answer) = tokio::time::timeout(HOP_TIMEOUT, hand_to(link, node, &bearer, domain, from, to, data, quotas)).await else {
                 // it may still be sending it: not handed to another node as well (that would be twice)
                 tracing::warn!(node = %name, "the sending node did not answer in time: the message may still go");
                 self.cooling.lock().unwrap().insert(name.clone(), Instant::now());
@@ -1423,9 +1427,10 @@ impl Hand {
 
 /// The sending node `node` is asked to send the message, at each of its
 /// addresses in turn, under the panel's name (which its certificate is
-/// for), with the fleet's token, as nodes speak to each other for sync.
-/// Ok(its answer: sent, or what the destination said).
-async fn hand_to(link: &PeerLink, node: &crate::items::EdgeNode, domain: &str, from: &str, to: &[String], data: &[u8], quotas: &[Quota]) -> Result<Result<(), Failure>, Hand> {
+/// for), with `bearer` (crate::fleet::Fleet::bearer_for), as nodes speak to
+/// each other for sync. Ok(its answer: sent, or what the destination said).
+#[allow(clippy::too_many_arguments)]
+async fn hand_to(link: &PeerLink, node: &crate::items::EdgeNode, bearer: &str, domain: &str, from: &str, to: &[String], data: &[u8], quotas: &[Quota]) -> Result<Result<(), Failure>, Hand> {
     use http_body_util::BodyExt;
     let addrs: Vec<IpAddr> = [node.ipv4.map(IpAddr::V4), node.ipv6.map(IpAddr::V6)].into_iter().flatten().collect();
     if addrs.is_empty() {
@@ -1442,7 +1447,7 @@ async fn hand_to(link: &PeerLink, node: &crate::items::EdgeNode, domain: &str, f
         query.push_str(&format!("&quota={}&quota_limit={}", enc(&q.key), q.limit));
     }
     let uri = format!("/client/v4/replication/mail?{query}");
-    let seal = crate::fleetkey::direct_seal(&link.token);
+    let seal = crate::fleetkey::direct_seal(bearer);
     let mut miss = Hand::Unreachable("no address answered".into());
     for ip in addrs {
         let mut target = template.clone();
@@ -1450,7 +1455,7 @@ async fn hand_to(link: &PeerLink, node: &crate::items::EdgeNode, domain: &str, f
         let req = hyper::Request::builder()
             .method(hyper::Method::POST)
             .uri(uri.as_str())
-            .header("authorization", format!("Bearer {}", link.token))
+            .header("authorization", format!("Bearer {bearer}"))
             .header("x-fucf-node-role", "peer")
             .header("content-type", "message/rfc822")
             .header(crate::edge::SYNC_DIRECT, seal.as_str())

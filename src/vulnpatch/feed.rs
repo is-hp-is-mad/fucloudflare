@@ -456,8 +456,9 @@ async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fet
     }
     to_fetch.truncate(MAX_FETCHES_PER_RUN);
 
-    // download the templates, a few at a time
-    let mut fetched: HashMap<String, Result<String, String>> = HashMap::new();
+    // download the templates, a few at a time; each is converted at once, so
+    // that no more than those few are held whole
+    let mut fetched: HashMap<String, Result<Result<nuclei::Converted, String>, String>> = HashMap::new();
     for chunk in to_fetch.chunks(PARALLEL) {
         let mut tasks = tokio::task::JoinSet::new();
         for e in chunk {
@@ -469,7 +470,7 @@ async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fet
         }
         while let Some(done) = tasks.join_next().await {
             if let Ok((id, got)) = done {
-                fetched.insert(id, got);
+                fetched.insert(id, got.map(|text| nuclei::convert(&text)));
             }
         }
     }
@@ -480,9 +481,9 @@ async fn refresh_inner(cfg: &VulnConfig, old: &VulnRuleSet, fetcher: Arc<dyn Fet
         let source = format!("{}{}", cfg.templates_url, e.file_path);
         let previous = old_rules.get(e.id.as_str()).copied();
         let rule = match fetched.remove(&e.id) {
-            Some(Ok(text)) => {
+            Some(Ok(converted)) => {
                 status.templates_fetched += 1;
-                match nuclei::convert(&text) {
+                match converted {
                     Ok(c) if c.id == e.id => {
                         status.templates_converted += 1;
                         skipped_cache.remove(&e.id);

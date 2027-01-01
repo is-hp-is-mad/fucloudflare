@@ -2944,6 +2944,12 @@ impl Store {
         .await
     }
 
+    /// Bindings as an older version may have left them, unchecked.
+    #[cfg(test)]
+    pub async fn set_worker_settings_for_test(&self, name: &str, kv: BTreeMap<String, String>, d1: BTreeMap<String, String>) {
+        self.change_worker_async(None, name, WorkerChange { kv_bindings: Some(kv), d1_bindings: Some(d1), ..Default::default() }).await.unwrap();
+    }
+
     // ---- zone settings ----
 
     /// Set one setting. Accepts Cloudflare-style `"on"`/`"off"` for booleans.
@@ -4366,6 +4372,12 @@ fn apply_delete_worker(d: &mut Data, clock: &HlcClock, sync_node: &str, actor: O
     }
     if let Some(w) = d.workflows.iter().find(|w| w.script_name == name) {
         return Err(StoreError::Conflict(format!("script still runs the workflow '{}'", w.name)));
+    }
+    // (else whoever takes the name next gets that zone's mail; a rule of a zone it does not serve is none of its)
+    let of = d.workers.iter().find(|w| w.name == name).and_then(|w| w.owner.clone());
+    let serves = |zone: &str| d.zones.iter().any(|z| z.id == zone && crate::tenancy::may_reference(z.owner.as_deref(), of.as_deref()));
+    if let Some(r) = d.email_rules.iter().find(|r| r.action == "worker" && r.worker.as_deref() == Some(name) && serves(&r.meta.zone_id)) {
+        return Err(StoreError::Conflict(format!("script still takes the mail of the e-mail rule for '{}'", r.address)));
     }
     let before = d.workers.len();
     d.workers.retain(|w| w.name != name);
@@ -5826,6 +5838,22 @@ mod tests {
 
     /// A peer with a zone, two firewall rules, a Worker with a route and an
     /// IP list, and an accelerate node that has taken all of it.
+    /// A Worker that still takes a zone's mail stays: whoever made one of its
+    /// name afterwards would get that mail.
+    #[tokio::test]
+    async fn a_worker_that_an_email_rule_names_is_not_deleted() {
+        use crate::items::EmailRule;
+        let path = std::env::temp_dir().join(format!("fucf-mailworker-{}.json", uuid::Uuid::new_v4().simple()));
+        let store = Store::open(&path, Vec::new()).unwrap();
+        let zone = store.create_zone("mail.example").unwrap();
+        store.change_worker_async(None, "inbox", WorkerChange { script: Some("export default {}".into()), ..Default::default() }).await.unwrap();
+        let rule = store.save_item::<EmailRule>(&zone.id, None, serde_json::json!({ "address": "a", "action": "worker", "worker": "inbox" }), true).unwrap();
+        assert!(matches!(store.delete_worker_async("inbox").await, Err(StoreError::Conflict(m)) if m.contains("e-mail rule")));
+        store.delete_item::<EmailRule>(&zone.id, &rule.meta.id).unwrap();
+        assert!(store.delete_worker_async("inbox").await.is_ok());
+        let _ = std::fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn forwarding_destinations_are_adopted_once_then_need_their_link() {
         use crate::items::EmailRule;

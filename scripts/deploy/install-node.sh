@@ -2,7 +2,9 @@
 # Runs ON a node (as root). Installs fucf behind the existing haproxy SNI
 # split and makes it the node's public DNS server.
 #
-# Expects /tmp/fucf (binary) and /tmp/fucf.service, and the environment:
+# Expects /tmp/fucf (binary) and /tmp/fucf.service (or BIN and UNIT: other
+# places, which on a machine with other users should be root's own), and the
+# environment:
 #   NODE       node name (us / eu / au)
 #   PRIMARY    name of the primary node (holds the configuration)
 #   EDGE_IPS   public addresses of this node, comma separated
@@ -35,6 +37,7 @@ for arg in "$@"; do
         *) echo "unknown option: $arg" >&2; exit 1 ;;
     esac
 done
+BIN=${BIN:-/tmp/fucf} UNIT=${UNIT:-/tmp/fucf.service}
 NODE=${NODE:-${FUCF_NODE_NAME:-}}
 : "${NODE:?}" "${PRIMARY:?}" "${EDGE_IPS:?}" "${API_TOKEN:?}"
 # What this node runs with now, so that a reinstall keeps it.
@@ -98,7 +101,7 @@ for f in /usr/local/bin/fucf /etc/fucf/fucf.env "$STATE"; do
     if [ -e "$f" ]; then cp -p "$f" "$f.prev"; else rm -f "$f.prev"; fi
 done
 
-install -m 0755 /tmp/fucf /usr/local/bin/fucf
+install -m 0755 "$BIN" /usr/local/bin/fucf
 id fucf >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin fucf
 
 # Public DNS binds the node's own addresses (systemd-resolved keeps 127.0.0.53).
@@ -177,7 +180,7 @@ elif [ "$NODE" != "$PRIMARY" ]; then
 fi
 } > /etc/fucf/fucf.env
 umask 022
-install -m 0644 /tmp/fucf.service /etc/systemd/system/fucf.service
+install -m 0644 "$UNIT" /etc/systemd/system/fucf.service
 sed -i -e "s/^MemoryHigh=.*/MemoryHigh=${MEMORY_HIGH}/" -e "s/^MemoryMax=.*/MemoryMax=${MEMORY_MAX}/" /etc/systemd/system/fucf.service
 systemctl daemon-reload
 
@@ -283,9 +286,9 @@ if ! settled; then
         systemctl restart fucf
         if settled; then echo "!!!! $NODE runs its previous build again" >&2; else echo "!!!! and the previous build does not come up either: look at $NODE now" >&2; fi
     fi
-    rm -f /tmp/fucf /tmp/fucf.service
+    rm -f "$BIN" "$UNIT"
     exit 1
 fi
 if [ -f "$CFG" ]; then systemctl is-active fucf haproxy; else systemctl is-active fucf; fi
 ss -tulnpH | grep -E '"fucf"' | awk '{print $1, $5}' | sort -u | tr '\n' ' '; echo
-rm -f /tmp/fucf /tmp/fucf.service
+rm -f "$BIN" "$UNIT"

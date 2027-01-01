@@ -185,6 +185,13 @@ fn deliver(outcome: Result<String, String>) {
     }
 }
 
+/// The KV namespaces and D1 databases that `script` would reach.
+#[cfg(test)]
+pub fn reach_for_test(edge: &Arc<Edge>, script: &WorkerScript) -> Vec<String> {
+    let s = State::new(edge.clone(), edge.store.snapshot(), script, ReqInfo::default(), Vec::new());
+    s.allowed_kv.into_iter().chain(s.allowed_d1).collect()
+}
+
 impl State {
     /// How long the invocation may go on now that its answer is out: for as
     /// long as a WebSocket of its own may live, or a stream (the answer, or the
@@ -213,15 +220,23 @@ impl State {
         let fits = |to: Option<&str>| crate::tenancy::may_reference(owner, to);
         let kv = edge.kv.get().cloned();
         let d1 = edge.d1.get().cloned();
+        // the auth service's storage, with its signing key, is its own script's alone
+        let closed: HashSet<&String> = if script.name == auth_service::SCRIPT_NAME {
+            HashSet::new()
+        } else {
+            edge.store.with_data(|d| script.kv_bindings.values().chain(script.d1_bindings.values()).filter(|id| auth_service::is_reserved(d, id)).collect())
+        };
         let allowed_kv = script
             .kv_bindings
             .values()
+            .filter(|id| !closed.contains(id))
             .filter(|id| owner.is_none() || kv.as_ref().and_then(|k| k.get_namespace(id)).is_some_and(|ns| fits(ns.owner.as_deref())))
             .cloned()
             .collect();
         let allowed_d1 = script
             .d1_bindings
             .values()
+            .filter(|id| !closed.contains(id))
             .filter(|id| owner.is_none() || d1.as_ref().and_then(|d| d.get_database(id)).is_some_and(|db| fits(db.owner.as_deref())))
             .cloned()
             .collect();

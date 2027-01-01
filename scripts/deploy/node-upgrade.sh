@@ -49,14 +49,16 @@ if [ "$(sha /usr/local/bin/fucf)" = "$want" ] && [ "$(running)" = "$want" ]; the
     echo "OK already running ${want:0:12}"; exit 0
 fi
 backup || { echo "!!!! the backup failed: nothing changed"; exit 6; }
-curl -fsSL --retry 3 -m 600 -o /tmp/fucf "https://github.com/is-hp-is-mad/fucloudflare/releases/download/$tag/fucf-linux-x86_64"
-[ "$(sha /tmp/fucf)" = "$want" ] || { echo "!!!! the download is not build ${want:0:12}"; rm -f /tmp/fucf; exit 3; }
+# (in a directory of root's own: at a fixed name in /tmp another user here could swap it once it was checked)
+new=$(mktemp -d); trap 'echo "exit $?"; rm -rf "$new"' EXIT
+curl -fsSL --retry 3 -m 600 -o "$new/fucf" "https://github.com/is-hp-is-mad/fucloudflare/releases/download/$tag/fucf-linux-x86_64"
+[ "$(sha "$new/fucf")" = "$want" ] || { echo "!!!! the download is not build ${want:0:12}"; exit 3; }
 
 STATE=/var/lib/fucf/releases/state.json
 cp -p /usr/local/bin/fucf /usr/local/bin/fucf.prev
 [ -e "$STATE" ] && cp -p "$STATE" "$STATE.prev" || true
-install -m 0755 /tmp/fucf /usr/local/bin/fucf
-rm -f /tmp/fucf
+install -m 0755 "$new/fucf" /usr/local/bin/fucf
+rm -f "$new/fucf"
 healthy() {
     systemctl is-active --quiet fucf || return 1
     api /system > /dev/null || return 1

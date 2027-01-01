@@ -103,6 +103,31 @@ fn copy_pair(spec: &str) -> Option<(HeaderName, HeaderName)> {
     Some((HeaderName::from_bytes(from.trim().as_bytes()).ok()?, HeaderName::from_bytes(to.trim().as_bytes()).ok()?))
 }
 
+/// Say in `ask` what the visitor asked for, which is what the service judges:
+/// whatever the visitor's own headers say of that comes off first, under
+/// each of the names a service may read it from, and a value that cannot be
+/// written refuses the request rather than leave it unsaid.
+fn describe(ask: &mut HeaderMap, said: &[(&'static str, &str)]) -> Result<(), EdgeError> {
+    let theirs: Vec<HeaderName> = ask
+        .keys()
+        .filter(|name| {
+            // (to a CGI or WSGI service `_` and `-` in a name are the same)
+            let n = name.as_str().replace('_', "-");
+            n.starts_with("x-forwarded-") || n.starts_with("x-original-") || matches!(n.as_str(), "x-rewrite-url" | "forwarded" | "x-real-ip" | "x-http-method" | "x-http-method-override" | "x-method-override")
+        })
+        .cloned()
+        .collect();
+    for name in theirs {
+        ask.remove(name);
+    }
+    for (name, value) in said {
+        // (a path may hold bytes that are not ASCII, and so may a header)
+        let value = HeaderValue::from_bytes(value.as_bytes()).map_err(|_| EdgeError::new(400, "Bad request", "the request cannot be described to the sign-in service"))?;
+        ask.insert(*name, value);
+    }
+    Ok(())
+}
+
 /// Ask the service: `Ok(())` lets the request go on (with the headers it
 /// said to copy now in `headers`), `Err(answer)` is what the visitor gets.
 pub async fn forward_auth(edge: &Edge, fa: &ForwardAuth, vars: &Vars, ip: IpAddr, headers: &mut HeaderMap) -> Result<Result<(), Response<Body>>, EdgeError> {
@@ -130,17 +155,18 @@ pub async fn forward_auth(edge: &Edge, fa: &ForwardAuth, vars: &Vars, ip: IpAddr
     for name in [header::HOST, header::CONTENT_LENGTH, header::TRANSFER_ENCODING, header::EXPECT] {
         ask.remove(name);
     }
-    let set = |ask: &mut HeaderMap, name: &'static str, value: &str| {
-        if let Ok(v) = HeaderValue::from_str(value) {
-            ask.insert(name, v);
-        }
-    };
-    set(&mut ask, "x-forwarded-method", &vars.method);
-    set(&mut ask, "x-forwarded-uri", &vars.expand("{orig_uri}"));
-    set(&mut ask, "x-forwarded-host", &vars.hostport);
-    set(&mut ask, "x-forwarded-proto", vars.scheme);
-    set(&mut ask, "x-forwarded-for", &ip.to_string());
-    set(&mut ask, "x-real-ip", &ip.to_string());
+    let (ip, uri_asked) = (ip.to_string(), vars.expand("{orig_uri}"));
+    describe(
+        &mut ask,
+        &[
+            ("x-forwarded-method", &vars.method),
+            ("x-forwarded-uri", &uri_asked),
+            ("x-forwarded-host", &vars.hostport),
+            ("x-forwarded-proto", vars.scheme),
+            ("x-forwarded-for", &ip),
+            ("x-real-ip", &ip),
+        ],
+    )?;
 
     let mut req = Request::new(full(Bytes::new()));
     *req.method_mut() = Method::GET;
@@ -175,6 +201,33 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
         h
+    }
+
+    /// The service judges what the edge says was asked for, never what the
+    /// visitor says of it, whatever bytes the path holds.
+    #[test]
+    fn the_sign_in_service_is_told_what_was_asked_by_the_edge_alone() {
+        let mut ask = HeaderMap::new();
+        for (name, value) in [
+            ("x-forwarded-uri", "/public/"),
+            ("x-forwarded-prefix", "/public"),
+            ("x-original-url", "https://site.test/public/"),
+            ("x-original-uri", "/public/"),
+            ("x-original-method", "GET"),
+            ("x-rewrite-url", "/public/"),
+            ("x_forwarded_uri", "/public/"),
+            ("forwarded", "host=public.test"),
+            ("cookie", "sid=1"),
+        ] {
+            ask.insert(name, HeaderValue::from_static(value));
+        }
+        assert!(describe(&mut ask, &[("x-forwarded-uri", "/admin?q=\u{e9}"), ("x-forwarded-method", "POST")]).is_ok());
+        assert_eq!(ask["x-forwarded-uri"].as_bytes(), "/admin?q=\u{e9}".as_bytes());
+        assert_eq!(ask["x-forwarded-method"], "POST");
+        assert_eq!(ask["cookie"], "sid=1");
+        assert_eq!(ask.len(), 3, "{ask:?}");
+        assert!(describe(&mut ask, &[("x-forwarded-uri", "/a\nb")]).is_err(), "never left unsaid");
+        assert!(ask.get("x-forwarded-uri").is_none());
     }
 
     #[tokio::test]

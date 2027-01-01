@@ -1068,10 +1068,11 @@ impl PeerSync {
             self.cursors.lock().await[idx].peer_node = peer_node.to_string();
             let peer_ver = res.version.as_deref().unwrap_or_default();
             let peer_build = res.build.as_deref().unwrap_or_default();
-            self.fleet.seen(peer_node, peer_ver, peer_build);
+            // (the role first: it is never taken for a full node in between)
             if let Some(role_str) = res.role.as_deref() {
                 self.fleet.set_role(peer_node, role_str);
             }
+            self.fleet.seen(peer_node, peer_ver, peer_build);
         }
 
         // a fellow full node whose configuration is another than this one's
@@ -1333,10 +1334,10 @@ impl PeerSync {
             self.cursors.lock().await[idx].peer_node = peer_node.to_string();
             let peer_ver = res["version"].as_str().unwrap_or_default();
             let peer_build = res["build"].as_str().unwrap_or_default();
-            self.fleet.seen(peer_node, peer_ver, peer_build);
             if let Some(role_str) = res["role"].as_str() {
                 self.fleet.set_role(peer_node, role_str);
             }
+            self.fleet.seen(peer_node, peer_ver, peer_build);
         }
 
         let mut cursors = self.cursors.lock().await;

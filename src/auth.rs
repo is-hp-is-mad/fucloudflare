@@ -36,6 +36,10 @@ const SESSION_SEEN_SYNC_SECS: i64 = 3600;
 const SESSION_PREFIX: &str = "fucf_s_";
 /// Wrong passwords in a row before an account is locked for a while.
 const FREE_ATTEMPTS: u32 = 5;
+/// How long `failed` wrong attempts in a row lock what they were made at, if they do yet.
+fn lock_secs(failed: u32) -> Option<i64> {
+    (failed >= FREE_ATTEMPTS).then(|| (60i64 << (failed - FREE_ATTEMPTS).min(4)).min(900))
+}
 const BACKUP_CODES: usize = 10;
 /// How long a login waits for its second step, and a passkey ceremony for its answer.
 const PENDING_SECS: i64 = 300;
@@ -60,13 +64,13 @@ pub fn digest_hex(bytes: &[u8]) -> String {
     hex(&sha256(bytes))
 }
 
-fn random(len: usize) -> Vec<u8> {
+pub(crate) fn random(len: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; len];
     ring::rand::SystemRandom::new().fill(&mut bytes).expect("the system has randomness");
     bytes
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -487,10 +491,19 @@ struct User {
     created_on: String,
     #[serde(default)]
     last_login_on: Option<String>,
+    /// Wrong passwords in a row, and until when the lock they brought holds
+    /// (see [`Accounts::held_until`]: anybody who knows the e-mail address can
+    /// bring it about).
     #[serde(default)]
     failed: u32,
     #[serde(default)]
     locked_until: i64,
+    /// The same for wrong second steps, which only somebody past the first
+    /// step can make: that lock holds for everybody.
+    #[serde(default)]
+    second_failed: u32,
+    #[serde(default)]
+    second_locked_until: i64,
     /// Digest of the Global API Key (X-Auth-Email + X-Auth-Key), if one was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     api_key: Option<String>,
@@ -507,8 +520,13 @@ impl User {
         json!({
             "id": self.id, "email": self.email, "role": self.role, "disabled": self.disabled,
             "two_factor": self.two_factor(), "passkeys": self.passkeys.len(), "must_change_password": self.must_change_password,
-            "created_on": self.created_on, "last_login_on": self.last_login_on, "locked": self.locked_until > now(),
+            "created_on": self.created_on, "last_login_on": self.last_login_on, "locked": self.locked_until.max(self.second_locked_until) > now(),
+            "api_key": self.api_key.is_some(),
         })
+    }
+
+    fn unlock(&mut self) {
+        (self.failed, self.locked_until, self.second_failed, self.second_locked_until) = (0, 0, 0, 0);
     }
 }
 
@@ -1004,26 +1022,35 @@ const IP_TRACKED: usize = 10_000;
 #[derive(Default)]
 struct IpFailures(Mutex<HashMap<String, (i64, u32, i64)>>);
 
-impl IpFailures {
-    fn key(ip: &str) -> Option<String> {
-        match ip.parse::<std::net::IpAddr>().ok()?.to_canonical() {
-            std::net::IpAddr::V4(v4) => Some(v4.to_string()),
-            std::net::IpAddr::V6(v6) => {
-                let s = v6.segments();
-                Some(format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3]))
-            }
+/// Whom an address is counted as: an IPv4 address itself, an IPv6 one with
+/// its /64 (one customer's, who can use any address in it).
+pub(crate) fn address_key(ip: &str) -> Option<String> {
+    match ip.parse::<std::net::IpAddr>().ok()?.to_canonical() {
+        std::net::IpAddr::V4(v4) => Some(v4.to_string()),
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            Some(format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3]))
         }
     }
+}
+
+impl IpFailures {
 
     /// Seconds the address must still wait, if it is locked out.
     fn locked(&self, ip: &str, now: i64) -> Option<i64> {
-        let key = Self::key(ip)?;
+        let key = address_key(ip)?;
         let map = self.0.lock().unwrap();
         map.get(&key).map(|&(_, _, until)| until - now).filter(|&left| left > 0)
     }
 
+    /// The wrong sign-ins of the address in the window it is in.
+    fn count(&self, ip: &str, now: i64) -> u32 {
+        let Some(key) = address_key(ip) else { return 0 };
+        self.0.lock().unwrap().get(&key).filter(|(since, _, _)| now - since < IP_WINDOW).map_or(0, |&(_, count, _)| count)
+    }
+
     fn failed(&self, ip: &str, now: i64) {
-        let Some(key) = Self::key(ip) else { return };
+        let Some(key) = address_key(ip) else { return };
         let mut map = self.0.lock().unwrap();
         if map.len() >= IP_TRACKED && !map.contains_key(&key) {
             map.retain(|_, (since, _, until)| *until > now || now - *since < IP_WINDOW);
@@ -1412,6 +1439,8 @@ impl Accounts {
                 last_login_on: None,
                 failed: 0,
                 locked_until: 0,
+                second_failed: 0,
+                second_locked_until: 0,
                 api_key: None,
                 sync,
             };
@@ -1471,8 +1500,12 @@ impl Accounts {
                     changes.push(if disabled { "disabled" } else { "enabled" }.to_string());
                 }
                 if let Some(hash) = hash {
-                    (user.password, user.must_change_password, user.failed, user.locked_until) = (hash, true, 0, 0);
+                    (user.password, user.must_change_password) = (hash, true);
+                    user.unlock();
                     changes.push("password reset".into());
+                    if user.api_key.take().is_some() {
+                        changes.push("the Global API Key removed".into());
+                    }
                 }
             }
             if reset_password {
@@ -1609,11 +1642,28 @@ impl Accounts {
         });
         let u_sync = stamp_acc(data, clock, node, false);
         let user = data.users.iter_mut().find(|u| u.id == user_id).expect("the user signing in exists");
-        (user.failed, user.locked_until, user.last_login_on) = (0, 0, Some(crate::store::now()));
+        user.unlock();
+        user.last_login_on = Some(crate::store::now());
         user.sync = u_sync;
         let (view, email) = (user.view(), user.email.clone());
         Self::record(data, clock, node, &email, "login", method, &client.ip);
         (token, view)
+    }
+
+    /// Until when `user` may not sign in with a password from `ip`.
+    ///
+    /// Whoever knows an e-mail address can make wrong attempts at it, and one
+    /// more each time the lock ends keeps it up for good. So the lock that
+    /// wrong passwords bring does not hold where the user is signed in now,
+    /// for as many wrong attempts of that address as an account has: no more
+    /// guesses than without a lock, and nobody elsewhere can shut the user out.
+    fn held_until(&self, data: &Data, user: &User, ip: &str) -> i64 {
+        let at = now();
+        let theirs = address_key(ip).is_some_and(|here| {
+            self.ip_failures.count(ip, at) < FREE_ATTEMPTS
+                && data.sessions.iter().any(|s| s.user_id == user.id && s.expires > at && s.last_seen + SESSION_IDLE_SECS > at && address_key(&s.ip).as_ref() == Some(&here))
+        });
+        if theirs { user.second_locked_until } else { user.locked_until.max(user.second_locked_until) }
     }
 
     /// First step: e-mail address and password. (Slow on purpose: call it
@@ -1626,16 +1676,16 @@ impl Accounts {
         let email = email.trim().to_ascii_lowercase();
         let found = {
             let data = self.data.lock().unwrap();
-            data.users.iter().find(|u| u.email == email).map(|u| (u.id.clone(), u.password.clone(), u.locked_until))
+            data.users.iter().find(|u| u.email == email).map(|u| (u.id.clone(), u.password.clone(), self.held_until(&data, u, &client.ip)))
         };
-        let Some((id, hash, locked_until)) = found else {
+        let Some((id, hash, held_until)) = found else {
             // the same work as for a user that exists, so that the time taken says nothing
             PasswordHash { salt: b64(&[0u8; 16]), rounds: KDF_ROUNDS, hash: b64(&[0u8; 32]) }.matches(password);
             self.ip_failures.failed(&client.ip, now());
             return Err(AuthError::credentials());
         };
-        if locked_until > now() {
-            return Err(AuthError::locked(locked_until - now()));
+        if held_until > now() {
+            return Err(AuthError::locked(held_until - now()));
         }
         let right = hash.matches(password);
         // a right password does not clear the address's count: whoever knows one
@@ -1647,13 +1697,19 @@ impl Accounts {
         let outcome = {
             let mut data = self.data.lock().unwrap();
             let idx = data.users.iter().position(|u| u.id == id).ok_or_else(AuthError::credentials)?;
+            // asked again: of many attempts made at once, each found no lock
+            // before its (slow) look at the password
+            let held_until = self.held_until(&data, &data.users[idx], &client.ip);
+            if held_until > now() {
+                return Err(AuthError::locked(held_until - now()));
+            }
             if !right {
                 let u_sync = stamp_acc(&mut data, &self.clock, &node, false);
                 let failed = {
                     let user = &mut data.users[idx];
-                    user.failed += 1;
-                    if user.failed >= FREE_ATTEMPTS {
-                        user.locked_until = now() + (60i64 << (user.failed - FREE_ATTEMPTS).min(4)).min(900);
+                    user.failed = user.failed.saturating_add(1);
+                    if let Some(wait) = lock_secs(user.failed) {
+                        user.locked_until = now() + wait;
                     }
                     user.sync = u_sync;
                     user.failed
@@ -1711,10 +1767,10 @@ impl Accounts {
                 .iter()
                 .position(|u| u.id == user_id && !u.disabled && u.two_factor())
                 .ok_or_else(AuthError::expired)?;
-            // a locked account takes no codes, not even on tickets fetched
-            // before it was locked: each ticket has wrong guesses of its own,
+            // an account locked by wrong codes takes no more, not even on tickets
+            // fetched before it was: each ticket has wrong guesses of its own,
             // so tickets gathered beforehand would otherwise go on guessing
-            let locked_until = data.users[idx].locked_until;
+            let locked_until = data.users[idx].second_locked_until;
             if locked_until > now() {
                 return Err(AuthError::locked(locked_until - now()));
             }
@@ -1775,15 +1831,12 @@ impl Accounts {
                     let u_sync = stamp_acc(&mut data, &self.clock, &node, false);
                     let (locked, email) = {
                         let user = &mut data.users[idx];
-                        user.failed += 1;
+                        user.second_failed = user.second_failed.saturating_add(1);
                         user.sync = u_sync;
-                        let locked = if user.failed >= FREE_ATTEMPTS {
-                            let wait = (60i64 << (user.failed - FREE_ATTEMPTS).min(4)).min(900);
-                            user.locked_until = now() + wait;
-                            Some(wait)
-                        } else {
-                            None
-                        };
+                        let locked = lock_secs(user.second_failed);
+                        if let Some(wait) = locked {
+                            user.second_locked_until = now() + wait;
+                        }
                         (locked, user.email.clone())
                     };
                     if wrong + 1 < FREE_ATTEMPTS {
@@ -1915,7 +1968,6 @@ impl Accounts {
         let user = data.users.iter().find(|u| u.id == user_id)?;
         let mut view = user.view();
         view["backup_codes_left"] = json!(user.backup_codes.len());
-        view["api_key"] = json!(user.api_key.is_some());
         view["passkey_list"] = user.passkeys.iter().map(|p| json!({ "id": p.id, "name": p.name, "alg": p.alg, "created_on": p.created_on, "last_used_on": p.last_used_on })).collect();
         view["sessions"] = data
             .sessions
@@ -1968,8 +2020,8 @@ impl Accounts {
 
     /// Change one's own password. Every other session of the user ends, and
     /// so do the user's API tokens and agents' grants, since whoever knew the
-    /// old password may have made some; `keep_tokens` keeps the API tokens
-    /// (never the agents' grants). Returns how many tokens went.
+    /// old password may have made some; `keep_tokens` keeps the API tokens and
+    /// the Global API Key (never the agents' grants). Returns how many tokens went.
     pub fn change_password(&self, actor: &Principal, current: &str, new: &str, keep_tokens: bool, client: &Client) -> Result<usize, AuthError> {
         let user_id = Self::own_id(actor)?;
         check_password(new, &actor.email)?;
@@ -1992,7 +2044,14 @@ impl Accounts {
                 data.deleted_sessions.insert(sid, t);
             }
             let revoked = Self::revoke_tokens(data, clock, node, user_id, keep_tokens);
-            let note = if revoked > 0 { format!("{revoked} API token(s) revoked") } else { String::new() };
+            let mut notes = Vec::new();
+            if revoked > 0 {
+                notes.push(format!("{revoked} API token(s) revoked"));
+            }
+            if !keep_tokens && data.users[at].api_key.take().is_some() {
+                notes.push("the Global API Key removed".into());
+            }
+            let note = notes.join(", ");
             Self::record(data, clock, node, &actor.email, "password.change", note, &client.ip);
             Ok(revoked)
         })
@@ -2368,6 +2427,8 @@ impl Accounts {
                 last_login_on: None,
                 failed: 0,
                 locked_until: 0,
+                second_failed: 0,
+                second_locked_until: 0,
                 api_key: None,
                 sync,
             };
@@ -2409,7 +2470,8 @@ impl Accounts {
             let res = match data.users.iter().find(|u| u.id == user_id) {
                 None => Err(AuthError::expired()),
                 Some(u) if u.disabled => Err(AuthError::disabled()),
-                Some(u) if u.locked_until > now() => Err(AuthError::locked(u.locked_until - now())),
+                // (wrong passwords do not lock this way in: no password is asked for)
+                Some(u) if u.second_locked_until > now() => Err(AuthError::locked(u.second_locked_until - now())),
                 Some(u) if u.two_factor() => {
                     let mut methods = vec!["totp", "backup_code"];
                     if !u.passkeys.is_empty() {
@@ -3321,18 +3383,22 @@ mod tests {
         let (_, plain) = a.create_token(&ed, spec(), &client()).unwrap();
         let (_, agent) = a.create_agent_token(editor_id, "claude", 90, &client()).unwrap();
         let (_, owners) = a.create_token(&owner, spec(), &client()).unwrap();
+        let key = a.roll_api_key(&ed, "editor password", false, &client()).unwrap().unwrap();
         // asked to keep the API tokens: the agents' grants still go
         assert_eq!(a.change_password(&ed, "editor password", "second password", true, &client()).unwrap(), 1);
-        assert!(works(&plain) && !works(&agent));
+        assert!(works(&plain) && !works(&agent) && a.api_key("editor@example.com", &key).is_some());
         // by default every token of the user goes, and nobody else's
         let (_, agent) = a.create_agent_token(editor_id, "claude", 90, &client()).unwrap();
         assert_eq!(a.change_password(&ed, "second password", "third password", false, &client()).unwrap(), 2);
         assert!(!works(&plain) && !works(&agent) && works(&owners));
         assert!(a.tokens(&ed).is_empty());
+        assert!(a.api_key("editor@example.com", &key).is_none(), "nor does the Global API Key outlive it");
         // an administrator's reset of the password ends them too
         let (_, plain) = a.create_token(&ed, spec(), &client()).unwrap();
+        let key = a.roll_api_key(&ed, "third password", false, &client()).unwrap().unwrap();
         a.update_user(editor_id, None, None, true, false, &owner, &client()).unwrap();
         assert!(!works(&plain) && works(&owners));
+        assert!(a.api_key("editor@example.com", &key).is_none());
         assert!(first["id"].is_string());
     }
 
@@ -3731,6 +3797,59 @@ mod tests {
         let challenge = accounts.passkey_login_begin();
         assert!(accounts.passkey_login(&key.assert(&challenge, ORIGIN, 0x05), &client()).is_err());
         std::fs::remove_file(accounts.path.as_ref().unwrap()).ok();
+    }
+
+    #[test]
+    fn wrong_passwords_from_elsewhere_do_not_shut_out_whoever_is_signed_in() {
+        let a = accounts();
+        a.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let at = |ip: &str| Client { ip: ip.into(), agent: "tests".into() };
+        let good = |ip: &str| a.login("owner@example.com", "a good password", &at(ip));
+        let wrong = |ip: &str| a.login("owner@example.com", "guess", &at(ip)).unwrap_err().code;
+        assert!(matches!(good("2001:db8:1:2::7").unwrap(), Login::Session(..)));
+        for _ in 0..FREE_ATTEMPTS {
+            assert_eq!(wrong("203.0.113.5"), 2001);
+        }
+        assert_eq!(good("203.0.113.5").unwrap_err().code, 2002, "locked where the guesses come from");
+        assert_eq!(good("198.51.100.9").unwrap_err().code, 2002, "and anywhere the user is not signed in");
+        // single sign-on asks for no password: the lock is not in its way
+        // (looked at before a sign-in ends the lock, below)
+        assert!(a.data.lock().unwrap().users[0].locked_until > now());
+        let code = a.oauth_handoff("owner@example.com", None, &client()).unwrap();
+        assert!(matches!(a.oauth_redeem(&code, &at("198.51.100.9")).unwrap(), Login::Session(..)));
+        // locked again: where the user is signed in (the /64, for IPv6) the right password still is enough
+        for _ in 0..FREE_ATTEMPTS {
+            assert_eq!(wrong("203.0.113.6"), 2001);
+        }
+        assert_eq!(good("203.0.113.6").unwrap_err().code, 2002);
+        assert!(matches!(good("2001:db8:1:2:aaaa::1").unwrap(), Login::Session(..)));
+        // but it gives no more guesses there than an account has without a lock
+        for _ in 0..FREE_ATTEMPTS {
+            assert_eq!(wrong("203.0.113.7"), 2001);
+        }
+        for _ in 0..FREE_ATTEMPTS - 1 {
+            assert_eq!(wrong("2001:db8:1:2::8"), 2001);
+        }
+        assert_eq!(wrong("2001:db8:1:2::8"), 2002);
+        assert_eq!(good("2001:db8:1:2::8").unwrap_err().code, 2002);
+        std::fs::remove_file(a.path.as_ref().unwrap()).ok();
+    }
+
+    #[test]
+    fn guesses_made_at_once_are_no_more_than_guesses_made_in_turn() {
+        let a = accounts();
+        a.create_user("owner@example.com", Role::Admin, Some("a good password"), "owner@example.com", &client()).unwrap();
+        let codes: Vec<u32> = std::thread::scope(|s| {
+            let tries: Vec<_> = (0..FREE_ATTEMPTS + 7)
+                .map(|i| {
+                    let a = &a;
+                    s.spawn(move || a.login("owner@example.com", "guess", &Client { ip: format!("203.0.113.{i}"), agent: "tests".into() }).unwrap_err().code)
+                })
+                .collect();
+            tries.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(codes.iter().filter(|c| **c == 2001).count() as u32, FREE_ATTEMPTS, "{codes:?}");
+        std::fs::remove_file(a.path.as_ref().unwrap()).ok();
     }
 
     #[test]

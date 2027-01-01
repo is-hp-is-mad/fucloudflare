@@ -741,28 +741,46 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, toki
     }
 }
 
+/// Set by this node's edge, and by nothing else, on what it passes on to the
+/// API of its own process: [`own_edge`].
+pub const OWN_EDGE: &str = "fucf-own-edge";
+
+/// What [`OWN_EDGE`] holds: made anew by each process, and never sent anywhere else.
+pub fn own_edge() -> &'static HeaderValue {
+    static PROOF: std::sync::OnceLock<HeaderValue> = std::sync::OnceLock::new();
+    PROOF.get_or_init(|| {
+        let mut v = HeaderValue::from_str(&crate::auth::hex(&crate::auth::random(32))).expect("hexadecimal digits are a header's value");
+        v.set_sensitive(true);
+        v
+    })
+}
+
 impl Peer {
-    /// Is it this host (the edge, which names the visitor in
-    /// `X-Forwarded-For`), rather than somebody who reached an API that
-    /// listens on another address directly and could name anybody?
-    fn this_host(&self) -> bool {
+    /// Is it the edge of this node, which names the visitor in
+    /// `X-Forwarded-For`, rather than somebody who reached an API that
+    /// listens on another address directly and could name anybody? A
+    /// connection from this host's own address is not enough there: a
+    /// Worker's `fetch()` to that address comes from it too, with the
+    /// headers the Worker likes.
+    fn own_edge(&self, headers: &header::HeaderMap) -> bool {
         let ip = |a: std::net::SocketAddr| match a.ip() {
             std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
             v4 => v4,
         };
-        ip(self.remote).is_loopback() || ip(self.remote) == ip(self.local)
+        let proven = || headers.get(OWN_EDGE).is_some_and(|v| crate::auth::ct_eq(v.as_bytes(), own_edge().as_bytes()));
+        ip(self.remote).is_loopback() || (ip(self.remote) == ip(self.local) && proven())
     }
 }
 
 /// Where a request comes from. The API listens on loopback; what reaches it
 /// from outside came through the edge, which names the visitor. Where it
 /// listens on another address too, `X-Forwarded-For` is taken only from
-/// this host: anybody else is who connected. (A request with no connection
+/// this node's edge: anybody else is who connected. (A request with no connection
 /// behind it, an MCP tool call, goes by the header, which the MCP endpoint
 /// sets to the address its own caller was taken to have: crate::mcp.)
 fn client(headers: &header::HeaderMap, peer: Option<Peer>) -> Client {
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-    let ip = match peer.filter(|p| !p.this_host()) {
+    let ip = match peer.filter(|p| !p.own_edge(headers)) {
         Some(p) => p.remote.ip().to_canonical().to_string(),
         None => {
             let forwarded = text("x-forwarded-for");
@@ -797,7 +815,10 @@ async fn client_of(mut req: Request, next: Next) -> Response {
                     map.clear();
                 }
             }
-            let entry = map.entry(from.ip.clone()).or_insert((now, 0));
+            // (an IPv6 address with its /64, as where wrong sign-ins are counted:
+            // whoever has one address of it has them all)
+            let whose = crate::auth::address_key(&from.ip).unwrap_or_else(|| from.ip.clone());
+            let entry = map.entry(whose).or_insert((now, 0));
             if now.duration_since(entry.0) >= window {
                 *entry = (now, 0);
             }
@@ -882,7 +903,8 @@ fn accelerate_may(method: &axum::http::Method, path: &str) -> bool {
         // (crate::sync::storage; the handler keeps it to those)
         // and URLs to fetch into its own cache (`/replication/view`, kind cache_prefetch:
         // the handler takes that one alone, from its own name)
-        Method::POST => path == "/replication/sync" || path == "/replication/storage" || path == "/replication/view" || path == "/nodes",
+        // and mail for an accelerate node that sends the fleet's, from its own name too
+        Method::POST => path == "/replication/sync" || path == "/replication/storage" || path == "/replication/view" || path == "/replication/mail" || path == "/nodes",
         Method::PATCH => one_segment("/nodes/"),
         _ => false,
     }
@@ -1019,11 +1041,18 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
     // the built-in auth service's own KV namespace and D1 database hold its
     // live sessions, codes and signing key: like `/auth_service` itself they
     // are never an API token's, whatever KV or D1 rights it was given
-    if matches!(who.via, Via::Token | Via::Agent) && reserved_storage(path).is_some_and(|id| st.store.with_data(|d| crate::workers::auth_service::is_reserved(d, &id))) {
-        return ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()).into_response();
+    // (nor does one change a Worker that is bound to it, whose code reads it)
+    let reads = req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD;
+    if matches!(who.via, Via::Token | Via::Agent) {
+        let private = st.store.with_data(|d| {
+            reserved_storage(path).is_some_and(|id| crate::workers::auth_service::is_private(d, &id))
+                || (!reads && script_of(path).is_some_and(|name| crate::workers::auth_service::reads_private(d, &name)))
+        });
+        if private {
+            return ApiError(StatusCode::FORBIDDEN, 9109, "Unauthorized to access requested resource".into()).into_response();
+        }
     }
     // zones are their owners' (crate::tenancy), for every path under /zones/{zone_id}
-    let reads = req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD;
     match crate::tenancy::check(&who, reads, path, &st.store) {
         Ok(()) => {}
         Err(crate::tenancy::Denied::Zone) => return ApiError::from(StoreError::ZoneNotFound).into_response(),
@@ -1038,7 +1067,7 @@ async fn auth(State(st): St, mut req: Request, next: Next) -> Response {
         let Ok(bytes) = axum::body::to_bytes(body, 64 << 10).await else {
             return ApiError(StatusCode::PAYLOAD_TOO_LARGE, 1000, "a route or an e-mail rule is at most 64 KiB".into()).into_response();
         };
-        if let Some(name) = crate::tenancy::worker_named(&bytes) {
+        for name in crate::tenancy::workers_named(&bytes) {
             let me = who.user_id.as_deref();
             let mine = me.is_some() && st.store.snapshot().workers.get(&name).is_some_and(|w| w.owner.as_deref() == me);
             if !mine {
@@ -3785,6 +3814,23 @@ struct PackBody {
 /// them: each is a certificate the fleet asks a CA for and keeps renewing.
 const PACKS_PER_ZONE: usize = 50;
 
+/// Certificates a user may order an hour (on each node), however many zones
+/// they have: the CA limits how many the whole fleet's account orders, so
+/// one who ordered and deleted packs without end would keep everybody's
+/// certificates from being renewed.
+const PACKS_PER_HOUR: u32 = 20;
+
+/// Count an order of `user`: `false` when it is over [`PACKS_PER_HOUR`].
+fn order_counted(user: &str) -> bool {
+    static ORDERS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (i64, u32)>>> = std::sync::LazyLock::new(Default::default);
+    let hour = crate::acme::unix_now() / 3600;
+    let mut orders = ORDERS.lock().unwrap_or_else(|e| e.into_inner());
+    orders.retain(|_, (at, _)| *at == hour);
+    let n = &mut orders.entry(user.to_string()).or_insert((hour, 0)).1;
+    *n += 1;
+    *n <= PACKS_PER_HOUR
+}
+
 /// A failed certificate is asked for again at most this often on request
 /// (`PATCH`), whatever its pause after failures: CAs limit failed
 /// validations per name and hour.
@@ -3794,6 +3840,9 @@ async fn create_pack(State(st): St, axum::Extension(who): Who, Path(zone_id): Pa
     let b: PackBody = if bytes.is_empty() { PackBody::default() } else { body(&bytes)? };
     let order = json!({ "hosts": b.hosts, "validation_method": b.validation_method });
     let capped = who.role != Role::Admin;
+    if capped && !order_counted(who.user_id.as_deref().unwrap_or(&who.email)) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, 971, format!("at most {PACKS_PER_HOUR} certificates are ordered an hour: try again later")));
+    }
     let z = zone_id.clone();
     let pack = st
         .store
@@ -4458,14 +4507,25 @@ fn actor(who: &Principal) -> Result<Option<String>, ApiError> {
 /// administrators read, so neither can be given to one account alone.
 /// Workflow bindings are checked where they are set
 /// (crate::workers::workflows::set_bindings).
+/// Nobody's script is bound to the storage of the built-in auth service, which
+/// holds its signing key (crate::workers::auth_service::is_private).
 fn check_bindings(
     st: &ApiState,
+    who: &Principal,
     owner: Option<&str>,
     kv: Option<&std::collections::BTreeMap<String, String>>,
     d1: Option<&std::collections::BTreeMap<String, String>>,
     hyperdrive: Option<&std::collections::BTreeMap<String, String>>,
     analytics_engine: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<(), ApiError> {
+    let by_token = matches!(who.via, Via::Token | Via::Agent);
+    let closed = st.store.with_data(|d| {
+        let closed = |id: &&String| crate::workers::auth_service::is_reserved(d, id) || (by_token && crate::workers::auth_service::is_private(d, id));
+        kv.into_iter().chain(d1).flat_map(|b| b.values()).find(closed).cloned()
+    });
+    if let Some(id) = closed {
+        return Err(ApiError(StatusCode::FORBIDDEN, 9109, format!("'{id}' is the built-in auth service's own storage: no other Worker is bound to it")));
+    }
     let Some(owner) = owner else { return Ok(()) };
     if hyperdrive.is_some_and(|b| !b.is_empty()) || analytics_engine.is_some_and(|b| !b.is_empty()) {
         return Err(bad("Hyperdrive and Analytics Engine bindings are for the administrators' Workers only"));
@@ -4655,7 +4715,7 @@ async fn patch_worker_settings(State(st): St, axum::Extension(who): Who, Path(na
         // Worker's env will hold besides each, after this change: a new var
         // must not hide one either
         let w = own_worker(&st, &who, &name)?;
-        check_bindings(&st, w.owner.as_deref(), b.kv_bindings.as_ref(), b.d1_bindings.as_ref(), b.hyperdrive_bindings.as_ref(), b.analytics_engine_bindings.as_ref())?;
+        check_bindings(&st, &who, w.owner.as_deref(), b.kv_bindings.as_ref(), b.d1_bindings.as_ref(), b.hyperdrive_bindings.as_ref(), b.analytics_engine_bindings.as_ref())?;
         let hd = b.hyperdrive_bindings.as_ref().unwrap_or(&w.hyperdrive_bindings);
         let ae = b.analytics_engine_bindings.as_ref().unwrap_or(&w.analytics_engine_bindings);
         if !hd.is_empty() || !w.hyperdrive_bindings.is_empty() {
@@ -5118,6 +5178,15 @@ fn reserved_storage(path: &str) -> Option<String> {
         _ => return None,
     };
     Some(percent_encoding::percent_decode_str(id).decode_utf8_lossy().into_owned())
+}
+
+/// The Worker script a path is about, decoded the same way.
+fn script_of(path: &str) -> Option<String> {
+    let mut segs = path.trim_start_matches('/').split('/');
+    match (segs.next(), segs.next(), segs.next()) {
+        (Some("workers"), Some("scripts"), Some(name)) if !name.is_empty() => Some(percent_encoding::percent_decode_str(name).decode_utf8_lossy().into_owned()),
+        _ => None,
+    }
 }
 
 /// The built-in auth service's reserved storage (crate::workers::auth_service)
@@ -5608,7 +5677,8 @@ const REQLOG_PAGE_MAX: usize = 4 << 20;
 struct Reached {
     name: String,
     addrs: Vec<std::net::IpAddr>,
-    accelerate: bool,
+    /// What it is shown (crate::fleet::Fleet::bearer_for).
+    bearer: String,
     /// The panel's name (which a node's certificate is for), at whose place
     /// each of the node's addresses is put in turn.
     template: crate::edge::upstream::Target,
@@ -5624,8 +5694,9 @@ struct Others {
 /// The enabled nodes besides this one (`me`, lower case), or `only` the one
 /// named: each to be asked at its own addresses under the panel's name, or
 /// left out for a reason that needs no asking (this node cannot speak for
-/// the fleet, the node has not been heard of for ten minutes, the fleet has
-/// no address for it). `only` naming this node leaves nobody; naming nobody
+/// the fleet, the node has not been heard of for ten minutes or since this
+/// node started, its accelerate credential was revoked, the fleet has no
+/// address for it). `only` naming this node leaves nobody; naming nobody
 /// that serves requests is an error.
 fn fleet_others(st: &ApiState, me: &str, only: Option<&str>) -> Result<Others, ApiError> {
     use crate::fleetview::NodeMiss;
@@ -5659,8 +5730,11 @@ fn fleet_others(st: &ApiState, me: &str, only: Option<&str>) -> Result<Others, A
             out.missing.push((name, NodeMiss::NoAddress));
             continue;
         }
-        let accelerate = st.fleet.role(&name) == "accelerate";
-        out.reached.push(Reached { name, addrs, accelerate, template });
+        let Some(bearer) = st.fleet.bearer_for(&st.token, n, &snap.fleet_security) else {
+            out.missing.push((name, NodeMiss::Offline));
+            continue;
+        };
+        out.reached.push(Reached { name, addrs, bearer, template });
     }
     Ok(out)
 }
@@ -5693,16 +5767,8 @@ struct Ask {
 async fn ask_node(st: Arc<ApiState>, node: Reached, ask: Ask) -> (String, crate::fleetview::NodeView) {
     use crate::fleetview::NodeMiss;
     use http_body_util::BodyExt;
-    let Reached { name, addrs, accelerate, template } = node;
+    let Reached { name, addrs, bearer, template } = node;
     let what = ask.what;
-    let bearer = if accelerate {
-        match crate::fleetkey::issue(&st.token, &name) {
-            Ok(c) => c,
-            Err(_) => return (name, Err(NodeMiss::Refused)),
-        }
-    } else {
-        st.token.clone()
-    };
     let seal = crate::fleetkey::direct_seal(&bearer);
     let asking = async {
         let mut miss = NodeMiss::Unreachable;
@@ -5977,7 +6043,8 @@ async fn replication_reqlog(State(st): St, axum::Extension(who): Who, Query(mut 
 /// it went, else what the destination said (`permanent`: it never will);
 /// 409 when this node does not send the fleet's mail or will not take it.
 async fn replication_mail(State(st): St, axum::Extension(who): Who, Query(q): Query<Vec<(String, String)>>, bytes: Bytes) -> ApiResult {
-    if who.via != Via::System {
+    // (an accelerate node is shown the credential of its own name: crate::fleet::Fleet::bearer_for)
+    if who.via != Via::System && !who.accelerate_node().is_some_and(|n| n.eq_ignore_ascii_case(&st.node())) {
         return Err(ApiError(StatusCode::FORBIDDEN, 9109, "only the fleet's nodes hand each other mail".into()));
     }
     let Some(out) = st.sending() else {
@@ -6212,10 +6279,11 @@ async fn as_full_version(st: &ApiState, theirs: &str) -> String {
 
 fn record_peer_query(st: &ApiState, q: &HashMap<String, String>) {
     if let (Some(node), Some(theirs)) = (q.get("node").filter(|n| !n.is_empty()), q.get("version")) {
-        st.fleet.seen(node, theirs, q.get("build").map(String::as_str).unwrap_or(""));
+        // (the role first: it is never taken for a full node in between)
         if let Some(role) = q.get("role").filter(|r| !r.is_empty()) {
             st.fleet.set_role(node, role);
         }
+        st.fleet.seen(node, theirs, q.get("build").map(String::as_str).unwrap_or(""));
         if let Some(exe) = q.get("exe").filter(|exe| !exe.is_empty()) {
             let list = |key: &str| q.get(key).map(|l| l.split(',').filter(|s| !s.is_empty()).map(String::from).collect());
             st.fleet.runs(
@@ -6613,9 +6681,11 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
     }
     // sent compressed by a peer that knows this node takes it (crate::sync::wire)
     st.limits.add_fleet_kind(crate::limits::FleetKind::Sync, bytes.len() as u64);
-    let bytes = crate::sync::wire::request_body(&headers, bytes, crate::sync::wire::MAX_UNPACKED).map_err(bad)?;
-    let mut req: SyncPushBody = body(&bytes)?;
     let bound = who.accelerate_node();
+    // (an accelerate node pushes only its report, which is no larger unpacked than it may be unpacked already)
+    let most = if bound.is_some() { crate::sync::wire::MAX_REPORT } else { crate::sync::wire::MAX_UNPACKED };
+    let bytes = crate::sync::wire::request_body(&headers, bytes, most).map_err(bad)?;
+    let mut req: SyncPushBody = body(&bytes)?;
     if let Some(node) = bound {
         if !req.node.trim().is_empty() && !req.node.trim().eq_ignore_ascii_case(node) {
             return Err(not_its_node(node));
@@ -6652,12 +6722,13 @@ async fn replication_sync_push(State(st): St, axum::Extension(who): Who, headers
         }
     }
     if !peer_node.is_empty() && peer_node.len() <= 64 {
+        // (the role first: it is never taken for a full node in between)
+        if !req.role.is_empty() {
+            st.fleet.set_role(&peer_node, &req.role);
+        }
         st.fleet.seen(&peer_node, &req.version, &req.build);
         if !accel_caller {
             st.fleet.pushed(&peer_node);
-        }
-        if !req.role.is_empty() {
-            st.fleet.set_role(&peer_node, &req.role);
         }
         if let Some(tele) = req.telemetry {
             st.reports.take(
@@ -10513,7 +10584,8 @@ pub(crate) mod tests {
 
         let ask_node_log = |st: Arc<ApiState>, name: String, addrs: Vec<std::net::IpAddr>, accelerate: bool, template: crate::edge::upstream::Target, params: Vec<(String, String)>| {
             let ask = Ask { uri: format!("/client/v4/replication/reqlog?{}", query_string(&params)), sql: None, most: REQLOG_PAGE_MAX, within: crate::edge::reqlog::NODE_TIMEOUT, what: "request log" };
-            ask_node(st, Reached { name, addrs, accelerate, template }, ask)
+            let bearer = if accelerate { crate::fleetkey::issue(&st.token, &name).unwrap() } else { st.token.clone() };
+            ask_node(st, Reached { name, addrs, bearer, template }, ask)
         };
         let (name, page) = ask_node_log(au.clone(), "sgp".into(), here.clone(), false, template.clone(), params(None)).await;
         let page = page.unwrap();
@@ -10689,7 +10761,10 @@ pub(crate) mod tests {
         let app = router(sgp.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let template = crate::edge::upstream::Target::from_url(&format!("http://127.0.0.1:{port}")).unwrap();
-        let reached = |name: &str, accelerate: bool| Reached { name: name.into(), addrs: vec!["127.0.0.1".parse().unwrap()], accelerate, template: template.clone() };
+        let reached = |name: &str, accelerate: bool| {
+            let bearer = if accelerate { crate::fleetkey::issue(&au.token, name).unwrap() } else { au.token.clone() };
+            Reached { name: name.into(), addrs: vec!["127.0.0.1".parse().unwrap()], bearer, template: template.clone() }
+        };
         // sgp is asked; eu was not heard of for long, and is named without being asked
         let others = || Others { reached: vec![reached("sgp", false)], missing: vec![("eu".into(), NodeMiss::Offline)] };
         let zone = vec![("zone".to_string(), z.to_string())];
@@ -13887,6 +13962,26 @@ pub(crate) mod tests {
                 assert_eq!(sc, refused, "{method} {path}");
             }
         }
+        // nor by way of a Worker bound to it, whoever's it is and whoever asks
+        let (sc, _) = call(&mut app, "PUT", "/client/v4/workers/scripts/peek", b"export default { async fetch() { return new Response('x') } }".to_vec()).await;
+        assert_eq!(sc, StatusCode::OK);
+        for body in [json!({ "kv_bindings": { "KV": kv_id } }), json!({ "d1_bindings": { "DB": db_id } })] {
+            for bearer in [&as_admin, &token] {
+                let h = vec![("authorization", bearer.as_str()), ("content-type", "application/json")];
+                let (sc, _, b) = call_raw(&mut app, "PATCH", "/client/v4/workers/scripts/peek/settings", h, body.to_string().into_bytes()).await;
+                assert_eq!(sc, StatusCode::FORBIDDEN, "{body}: {}", String::from_utf8_lossy(&b));
+            }
+        }
+        // (a binding from before it was the service's own reaches nothing either)
+        st.store
+            .set_worker_settings_for_test("peek", [("KV".to_string(), kv_id.clone())].into(), [("DB".to_string(), db_id.clone())].into())
+            .await;
+        let peek = st.store.get_worker("peek").unwrap();
+        assert!(crate::workers::reach_for_test(&st.edge, &peek).is_empty());
+        assert_eq!(crate::workers::reach_for_test(&st.edge, &st.store.with_data(crate::workers::auth_service::builtin_script).unwrap()).len(), 2);
+        let h = vec![("authorization", token.as_str())];
+        let (sc, _, _) = call_raw(&mut app, "PUT", "/client/v4/workers/scripts/peek", h, b"export default {}".to_vec()).await;
+        assert_eq!(sc, StatusCode::FORBIDDEN, "a token does not change what runs next to it");
         // an editor's list holds none of it; the administrator still reads it
         let (sc, _, b) = call_raw(&mut app, "GET", "/client/v4/kv/namespaces", vec![("authorization", &editor)], vec![]).await;
         assert_eq!((sc, json_of(&b)["result"].clone()), (StatusCode::OK, json!([])));
@@ -14035,6 +14130,26 @@ pub(crate) mod tests {
         let (code, body) = worker_answer(&st, "GET", "auth.example.com", "/.well-known/openid-configuration", &[], "").await.unwrap();
         assert_eq!(code, 200, "{body}");
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["issuer"], json!("https://auth.example.com"));
+        // what it was copied from holds the same signing key: no API token reads it, in any way
+        for id in [&old_kv, &old_db, &s.kv_namespace_id, &s.d1_database_id] {
+            assert!(st.store.with_data(|d| crate::workers::auth_service::is_private(d, id)), "{id}");
+        }
+        assert!(st.store.with_data(|d| crate::workers::auth_service::reads_private(d, "auth-old") && !crate::workers::auth_service::reads_private(d, "empty")));
+        st.accounts.create_user("ops@example.com", Role::Admin, Some("strong-pass-123"), "ops@example.com", &Client::default()).unwrap();
+        let Login::Session(session, _) = st.accounts.login("ops@example.com", "strong-pass-123", &Client::default()).unwrap() else { panic!("signed in") };
+        let ops = st.accounts.session(&session).unwrap();
+        let spec = json!({ "name": "deploy", "policies": [{ "effect": "allow", "resources": { format!("com.cloudflare.api.account.{}", crate::tokens::account_id()): "*" }, "permission_groups": [{ "name": "Workers Scripts Write" }, { "name": "Workers KV Storage Write" }, { "name": "D1 Write" }] }] });
+        let (_, token) = st.accounts.create_token(&ops, serde_json::from_value(spec).unwrap(), &Client::default()).unwrap();
+        let bearer = format!("Bearer {token}");
+        for (method, path, body, want) in [
+            ("GET", format!("/client/v4/kv/namespaces/{old_kv}/values/signing_key"), String::new(), StatusCode::FORBIDDEN),
+            ("PUT", "/client/v4/workers/scripts/auth-old".to_string(), "export default {}".to_string(), StatusCode::FORBIDDEN),
+            ("PATCH", "/client/v4/workers/scripts/empty/settings".to_string(), json!({ "kv_bindings": { "K": old_kv } }).to_string(), StatusCode::FORBIDDEN),
+            ("PUT", "/client/v4/workers/scripts/empty".to_string(), String::from_utf8(old_js.clone()).unwrap(), StatusCode::OK),
+        ] {
+            let (sc, _, b) = call_raw(&mut app, method, &path, vec![("authorization", bearer.as_str())], body.into_bytes()).await;
+            assert_eq!(sc, want, "{method} {path}: {}", String::from_utf8_lossy(&b));
+        }
         assert_eq!(d1.table_counts(&s.d1_database_id).unwrap().iter().find(|(t, _)| t == "users").unwrap().1, 2, "the provider's own schema check kept the rows");
 
         // again: the built-in storage holds data now, so only with overwrite
@@ -15278,7 +15393,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn x_forwarded_for_names_the_client_only_when_this_host_connected() {
+    fn x_forwarded_for_names_the_client_only_when_this_nodes_edge_connected() {
         let mut h = header::HeaderMap::new();
         h.insert("x-forwarded-for", HeaderValue::from_static("10.0.0.1, 198.51.100.7"));
         let peer = |remote: &str, local: &str| Some(Peer { remote: remote.parse().unwrap(), local: local.parse().unwrap() });
@@ -15286,7 +15401,13 @@ pub(crate) mod tests {
         assert_eq!(client(&h, peer("127.0.0.1:50000", "127.0.0.1:8787")).ip, "198.51.100.7", "the edge on loopback");
         assert_eq!(client(&h, peer("[::1]:50000", "[::1]:8787")).ip, "198.51.100.7");
         assert_eq!(client(&h, peer("[::ffff:127.0.0.1]:50000", "[::]:8787")).ip, "198.51.100.7");
-        assert_eq!(client(&h, peer("10.0.0.5:50000", "10.0.0.5:8787")).ip, "198.51.100.7", "the edge of this host, at its address");
+        // at this host's own address: its edge, or a Worker that asks that address
+        let mut edge = h.clone();
+        edge.insert(OWN_EDGE, own_edge().clone());
+        assert_eq!(client(&edge, peer("10.0.0.5:50000", "10.0.0.5:8787")).ip, "198.51.100.7", "the edge of this node");
+        assert_eq!(client(&h, peer("10.0.0.5:50000", "10.0.0.5:8787")).ip, "10.0.0.5", "anything else on this host");
+        edge.insert(OWN_EDGE, HeaderValue::from_static("guessed"));
+        assert_eq!(client(&edge, peer("10.0.0.5:50000", "10.0.0.5:8787")).ip, "10.0.0.5");
         assert_eq!(client(&h, peer("203.0.113.9:50000", "10.0.0.5:8787")).ip, "203.0.113.9", "anybody else is who connected");
         assert_eq!(client(&h, peer("[::ffff:203.0.113.9]:50000", "[::]:8787")).ip, "203.0.113.9");
         assert_eq!(client(&header::HeaderMap::new(), peer("127.0.0.1:50000", "127.0.0.1:8787")).ip, "local");

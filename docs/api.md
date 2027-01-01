@@ -571,6 +571,8 @@ and `cf.api_gateway.fallthrough_detected` (see [API Shield](#api-shield)), `cf.w
 `fcf.signed_url.expired` (see [Signed URLs](#signed-urls)), `fcf.bot.ai_crawler` and
 `fcf.bot.ai_crawler.purpose` (see [AI crawlers](#ai-crawlers)), with `eq ne lt le gt ge contains
 matches wildcard in {…} and or not`. `ip.src in $name` asks an IP list (see [IP lists](#ip-lists)).
+A rule holds at most 32 regexes (`matches`), and those in all rules and snippets of one user's zones take at
+most 8 MiB compiled (a common one takes some 10 to 60 KiB; `{n,m}` repeats and `\w` take more).
 
 `http.request.uri.path`, and the path in `http.request.uri` and `http.request.full_uri`, is the path in its
 normal form, as Cloudflare's rules see it: escapes of letters, digits and `-._~` are decoded, other escapes are in
@@ -791,7 +793,7 @@ Every response says whether it came from the cache: `fcf-cache-status` (Cloudfla
 `MISS`, `EXPIRED`, `STALE`, `UPDATING`, `REVALIDATED`, `BYPASS`, `DYNAMIC`, `NONE` for what the edge
 answered itself) and `x-cache: HIT|MISS from <colo>`. Nothing the edge sends starts with `cf-`; what an origin
 behind Cloudflare sends that does is dropped. Origins receive `fcf-connecting-ip` and `fcf-ipcountry`
-(and, for software written for Cloudflare, `cf-connecting-ip` and `cf-ipcountry`); more, or fewer,
+(and, for software written for Cloudflare, `cf-connecting-ip`, `cf-ipcountry` and `cf-visitor`); more, or fewer,
 with [Managed Transforms](#managed-transforms).
 
 The edge's own error pages carry `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`
@@ -1206,7 +1208,8 @@ DELETE /account/sessions/{id}             sign one session out
 A panel session lasts 30 days, and ends sooner when unused for 7 days. A new password signs out every other session and revokes the user's API tokens and every grant
 given to an agent, since whoever knew the old password may have made some. With
 `"keep_tokens": true` the API tokens stay; the agents' grants go regardless. An administrator's
-reset of someone's password revokes all of that user's tokens too.
+reset of someone's password revokes all of that user's tokens too. The Global API Key goes with the
+API tokens: a new password removes it unless `keep_tokens` is given, a reset always.
 
 ### Users, single sign-on and the audit trail (admins)
 
@@ -1708,7 +1711,7 @@ What the edge answered by itself (a block, a redirect rule) is left out.
 | `cache_reason` | Why |
 | --- | --- |
 | `not_static` | the path is no static file's, no cache rule caches it and the origin did not say `public` or `s-maxage` (nor give caches a lifetime of their own) |
-| `page_as_file` | HTML or JSON on a static file's path (Cache Deception Armor) |
+| `page_as_file` | HTML, JSON or XML (not SVG) on a static file's path (Cache Deception Armor) |
 | `no_store`, `private`, `no_cache` | the origin's `Cache-Control`, or the header for caches alone that stands in for it |
 | `no_lifetime` | the rule caches only what the origin gives a lifetime (`bypass_by_default`), and it gave none; a Worker's answer without one |
 | `expired` | a lifetime of 0, or an `Expires` already past |
@@ -1717,7 +1720,7 @@ What the edge answered by itself (a block, a redirect rule) is left out.
 | `encoding` | a `Content-Encoding` the visitor did not ask for |
 | `range`, `too_large`, `stream` | a part of an object; over 32 MiB; `text/event-stream` |
 | `purged` | a purge took it while it was fetched |
-| `method`, `authorization`, `access` | the request: not GET or HEAD; with an `Authorization`; behind Access |
+| `method`, `authorization`, `access` | the request: not GET or HEAD, or one that brings a body; with an `Authorization`; behind Access |
 | `rule_bypass`, `dev_mode`, `long_key` | a cache rule with `cache: false`; development mode or a paused zone; the rule's key values are too long |
 | `worker`, `not_public` | a Worker answered: its cache is off; its answer is not marked as public |
 | `for_node` | fetched for another node, which keeps it |
@@ -2001,7 +2004,7 @@ No setting and no API of their own: a WebSocket is a request of the zone like an
 
 ```
 GET    /zones/{id}/ssl/certificate_packs
-POST   /zones/{id}/ssl/certificate_packs           {"hosts": [], "validation_method": "auto|dns|tls-alpn|http"}
+POST   /zones/{id}/ssl/certificate_packs           {"hosts": [], "validation_method": "auto|dns|tls-alpn|http"} (a user's: at most 20 an hour, else 429)
 GET    /zones/{id}/ssl/certificate_packs/{id}
 PATCH  /zones/{id}/ssl/certificate_packs/{id}      try again now (at most every 10 minutes: else 429)
 DELETE /zones/{id}/ssl/certificate_packs/{id}
@@ -2292,8 +2295,8 @@ curl -s -X POST $BASE/zones/$ZONE/cache_rules -H "Authorization: Bearer $TOKEN" 
   characters of RFC 6265 (letters, digits and ``!#$%&'*+-.^_`|~``) and keep their case
   (`Sess` and `sess` are two cookies). A name listed twice is refused.
 - A header or cookie the request does not carry counts as an empty value. A header sent more than
-  once counts as its values joined by commas; a cookie named more than once counts by its first
-  value. Control characters in values are dropped.
+  once counts as its values joined by commas; a cookie named more than once counts as its values
+  joined by semicolons. Control characters in values are written `%XX`.
 - A key that grows past 2048 bytes this way is neither looked up nor stored: such a request goes to
   the origin and is answered `fcf-cache-status: BYPASS`, so long header values cannot fill the
   cache. Rules without these fields key exactly as before, with no length limit.
@@ -3429,7 +3432,10 @@ module, or uses them without asking whether they are there.
 
 A module runs in strict mode. An invocation may wait 100 seconds for a request, 15 minutes for a cron run and 60
 seconds otherwise; a streamed answer may go on for an hour, a WebSocket for a day, and `waitUntil` gets 30
-seconds after the answer. It makes at most 500 subrequests.
+seconds after the answer. It makes at most 500 subrequests. What it has written to bodies and TCP
+connections and nobody has read yet is at most 128 MiB, and so is what waits on its WebSockets; a write
+beyond that fails. A redirect that `fetch()` follows to another origin takes no `Authorization`,
+`Proxy-Authorization` or `Cookie` along.
 
 A script may hold 512 MiB of memory (half of what the process may have where that is less, but never less than
 256 MiB); one that holds more ends with `exceeded the memory limit`, as one that spent its CPU time ends with
@@ -3685,7 +3691,10 @@ existed is the administrators'. The rules are those of zones
   another account holds is a `409` ("is taken") for an upload or a workflow, and a `404` for anything else.
   KV titles and D1 names are unique within an account.
 - The built-in auth service's script and storage are the administrators', so nobody else reaches them, and
-  no API token reaches its storage at all.
+  no API token reaches its storage at all. No other Worker, whoever's, is bound to that storage (`403`), and a
+  binding to it from before this rule reaches nothing. After a migration the storage it was copied from holds
+  the same signing key: an API token or agent neither reads that, nor binds a Worker to it, nor changes the
+  Worker that is bound to it (the administrators in the panel do).
 
 **Nothing of one account reaches another's.** A user's Worker is bound only to that user's own KV
 namespaces (`400`, code `10041`), D1 databases (`400`, code `7404`) and workflows, and a user's workflow runs
@@ -4470,8 +4479,8 @@ How it runs, and what that asks of a script:
   instances (their configuration is read-only).
 
 Limits, because instances live in the configuration every node holds: 50
-workflows; 100 instances per workflow and 200 in all (finished ones are
-dropped oldest first to make room, and 7 days after they end anyway); 100
+workflows an account; 100 instances per workflow and 200 for all of an
+account's (finished ones are dropped oldest first to make room, and 7 days after they end anyway); 100
 instances per `createBatch`; 256 steps per instance; 32 KiB of JSON for the
 params, each step's result and the output; 128 KiB for an instance's stored
 state; 50 retries; sleeps of up to 365 days; 16 workflow bindings per script.
@@ -4791,7 +4800,10 @@ CRUD   /zones/{id}/spectrum/apps          {"protocol": "tcp/2222", "dns": {"name
                                            "origin_direct": ["tcp://192.0.2.1:22"], "proxy_protocol": "off|v1"}
 ```
 
-One app per protocol and port across the fleet; `proxy_protocol` is for TCP only.
+One app per protocol and port across the fleet; `proxy_protocol` is for TCP only. On each node an
+app carries at most 10000 TCP connections or 1024 UDP sessions at a time, and one address (an IPv6
+`/64`) at most a quarter of them; addresses that stand for many (loopback, private
+ones, as of a load balancer) are not bounded so.
 
 ### Analytics
 
@@ -4915,6 +4927,9 @@ curl -s "$BASE/zones/$ZONE/web_analytics/summary?since=2026-01-01&until=2026-01-
 GET    /zones/{id}/logs/requests          the newest requests of the zone on the node that answers (fleet=1: on every node)
 CRUD   /zones/{id}/logpush/jobs           {"name", "destination", "enabled", "status_min", "batch_seconds"}
 ```
+
+A job's `destination` is shown with everything after the host masked (`https://logs.example.com/***`),
+since the token is there; sent back as it was shown, it keeps the stored one.
 
 Every node keeps its own newest 5000 requests in memory (all zones together, lost on restart) and
 answers only from those: behind the panel host that is the panel's node. Entries hold the visitor's
@@ -5210,7 +5225,8 @@ POST   /proxy/rules                       {"name", "nodes", "listen_port", "host
 GET    /proxy/rules/{id}  PUT  PATCH  DELETE
 POST   /proxy/rules/caddy_import          {"caddyfile", "nodes", "priority", "apply"}: a Caddyfile as rules; answers
                                            {"rules", "warnings", "problems", "saved"}; with "apply": true saves them all
-                                           (none when one is refused). Administrators
+                                           (none when one is refused). Administrators. At most 1 MiB, blocks 32
+                                           deep, 8 MiB once imports are written out, 5000 rules
 GET    /releases                          the binary each node runs, and the roll-out
 PUT    /releases/{sha256}?signature=      the body is the signed binary: start rolling it out. A node that has
                                           passed the trial of a release signed with a time (signature=2.<secs>.<sig>)
@@ -5242,7 +5258,8 @@ placeholders: `{host}`, `{hostport}`, `{scheme}`, `{method}`, `{uri}`, `{path}`,
 answers that status). `basic_auth.users` holds bcrypt hashes (`fucf hash-password`; Caddy's, also
 in their base64 form; a plain password is hashed when saved). `forward_auth` asks `url` with a GET
 for `uri` (default the original URI) and the visitor's headers plus `X-Forwarded-Method/Uri/Host/
-Proto/For`: a 2xx lets the request on with the `copy_headers` (`Remote-User`, or `From>To`) taken
+Proto/For` (what the visitor sent of `X-Forwarded-*`, `X-Original-*`, `X-Rewrite-URL`, `Forwarded`,
+`X-Real-IP` and the method overrides is taken off first): a 2xx lets the request on with the `copy_headers` (`Remote-User`, or `From>To`) taken
 from its answer, anything else is what the visitor gets. `access_log` names the file under the
 node's `--proxy-log-dir` that gets a JSON line per request (nothing without that flag).
 

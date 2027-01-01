@@ -4303,6 +4303,8 @@ async fn a_leaked_password_reaches_the_rules_and_never_the_logs_or_traces() {
     let captured = Captured::default();
     let writer = captured.clone();
     let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_ansi(false).with_writer(move || writer.clone()).finish();
+    // (with one dispatcher alone, a callsite that another test's thread comes by first is off for good)
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let _traced = tracing::subscriber::set_default(subscriber);
 
     let env = setup().await;
@@ -4596,6 +4598,8 @@ async fn signed_urls_open_their_paths_for_their_time_and_never_reach_the_origin_
     let captured = Captured::default();
     let writer = captured.clone();
     let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_ansi(false).with_writer(move || writer.clone()).finish();
+    // (with one dispatcher alone, a callsite that another test's thread comes by first is off for good)
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let _traced = tracing::subscriber::set_default(subscriber);
     tracing::callsite::rebuild_interest_cache();
 

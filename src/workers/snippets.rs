@@ -65,7 +65,7 @@
 
 use super::{cpu, describe, transform};
 use crate::edge::{header_pairs, worker_header, worker_pairs as pairs, Body, EdgeError};
-use crate::expr::{Expr, ReqInfo};
+use crate::expr::ReqInfo;
 use crate::items::{Item, Meta, PROTECTED_HEADERS};
 use crate::store::{Data, StoreError, Zone, ZoneSnap};
 use crate::sync::SyncMeta;
@@ -198,9 +198,7 @@ impl Item for Snippet {
         if let Some(o) = others().find(|o| o.name == self.name) {
             return Err(StoreError::Conflict(format!("snippet {} already is named {}", o.meta.id, o.name)));
         }
-        Expr::parse(&self.expression)
-            .and_then(|e| crate::lists::check_refs(&e, d))
-            .map_err(|e| StoreError::Invalid(format!("invalid expression: {e}")))?;
+        crate::items::check_expr(&self.expression, zone, &self.meta.id, d)?;
         if self.script.trim().is_empty() {
             return invalid("script: a snippet needs a script".into());
         }

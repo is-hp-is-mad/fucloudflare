@@ -234,8 +234,15 @@ fn join_upstream_path(base: &str, req_pq: &str) -> String {
 fn set_expanded(headers: &mut HeaderMap, values: &std::collections::BTreeMap<String, String>, vars: &Vars) {
     for (name, value) in values {
         let value = vars.expand(value);
-        if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value)) {
-            headers.insert(n, v);
+        let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else { continue };
+        // (what the visitor sent under that name never stands in for a value that cannot be written)
+        match HeaderValue::from_bytes(value.as_bytes()) {
+            Ok(v) => {
+                headers.insert(name, v);
+            }
+            Err(_) => {
+                headers.remove(name);
+            }
         }
     }
 }

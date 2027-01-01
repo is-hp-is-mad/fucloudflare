@@ -213,6 +213,39 @@ impl Fleet {
             .unwrap_or_else(|| "peer".into())
     }
 
+    /// What `node` was heard of as since this node started, in whatever
+    /// case its name was written (`None`: not heard of).
+    fn heard_as(&self, node: &str) -> Option<String> {
+        let peers = self.peers.lock().unwrap();
+        let mut roles = peers.iter().filter(|(n, p)| n.eq_ignore_ascii_case(node) && p.age() != Duration::MAX).map(|(_, p)| p.role.clone()).peekable();
+        roles.peek()?;
+        Some(if roles.any(|r| r == "accelerate") { "accelerate".into() } else { "peer".into() })
+    }
+
+    /// Is `node` an accelerate node, as its record says or as it was heard of?
+    pub fn is_accelerate(&self, node: &crate::items::EdgeNode) -> bool {
+        node.role.eq_ignore_ascii_case("accelerate") || self.heard_as(&node.name).as_deref() == Some("accelerate")
+    }
+
+    /// What a node that holds `token` shows `node` when it speaks to it at
+    /// its own address. The fleet's token goes only to a node that was heard
+    /// of since this node started, which took the token then, and that is no
+    /// accelerate node; an accelerate node (which may not hold the token, and
+    /// whose machine may be somebody else's) is shown the credential of its
+    /// own name, and none once that was revoked. `None`: say nothing to it.
+    /// Roles heard of are lost in a restart, so a node that is only on record
+    /// is not taken for a full one. (A caller that itself holds only a
+    /// credential shows that.)
+    pub fn bearer_for(&self, token: &str, node: &crate::items::EdgeNode, security: &crate::fleetkey::FleetSecurity) -> Option<String> {
+        if token.starts_with(crate::fleetkey::PREFIX) {
+            return Some(token.to_string());
+        }
+        if self.is_accelerate(node) {
+            return crate::fleetkey::issue(token, &node.name).ok().filter(|_| !security.is_revoked(&node.name));
+        }
+        self.heard_as(&node.name).map(|_| token.to_string())
+    }
+
     /// How long since `node` was last heard of, itself or through another
     /// peer (`None`: not heard of since this node started).
     pub fn silence(&self, node: &str) -> Option<Duration> {
@@ -770,6 +803,34 @@ pub fn self_name(store: &Store, edge_ips: &[IpAddr], explicit: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fleet's token opens every node: it goes to no node that is not
+    /// known, since this one started, to hold it already.
+    #[test]
+    fn the_fleets_token_goes_only_to_a_full_node_that_was_heard_of() {
+        let node = |name: &str, role: &str| -> crate::items::EdgeNode { serde_json::from_value(json!({ "id": name, "name": name, "ipv4": "192.0.2.1", "role": role })).unwrap() };
+        let credential = |name: &str| crate::fleetkey::issue("token", name).ok();
+        let mut security = crate::fleetkey::FleetSecurity::default();
+        // just started: nobody was heard of, whatever they are on record
+        let fleet = Fleet::default();
+        assert_eq!(fleet.bearer_for("token", &node("sgp", ""), &security), None);
+        assert_eq!(fleet.bearer_for("token", &node("sgp", "peer"), &security), None);
+        assert_eq!(fleet.bearer_for("token", &node("edge1", "accelerate"), &security), credential("edge1"));
+        // heard of as what they are, in whatever case
+        fleet.seen("sgp", "v", "b");
+        fleet.set_role("Edge1", "accelerate");
+        fleet.seen("Edge1", "v", "b");
+        assert_eq!(fleet.bearer_for("token", &node("SGP", ""), &security), Some("token".into()));
+        assert_eq!(fleet.bearer_for("token", &node("edge1", ""), &security), credential("edge1"), "its record does not say");
+        fleet.seen("edge2", "v", "b");
+        assert_eq!(fleet.bearer_for("token", &node("edge2", "accelerate"), &security), credential("edge2"), "its record does");
+        // one whose credential was revoked is told nothing at all
+        security.revoked_accelerate = vec!["edge1".into()];
+        assert_eq!(fleet.bearer_for("token", &node("edge1", ""), &security), None);
+        // a node that holds only a credential shows that
+        let own = credential("edge2").unwrap();
+        assert_eq!(fleet.bearer_for(&own, &node("sgp", ""), &security), Some(own.clone()));
+    }
 
     #[test]
     fn the_lowest_named_node_online_leads_and_the_next_once_it_is_gone() {

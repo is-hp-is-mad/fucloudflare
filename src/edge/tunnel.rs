@@ -55,6 +55,10 @@ pub const MAX_PER_NODE: usize = 4;
 pub const PRESENCE_EVERY: Duration = Duration::from_secs(5);
 /// What another node said is forgotten after this long without a repeat.
 pub const PRESENCE_TTL: Duration = Duration::from_secs(15);
+/// Most a presence message should hold: what the nodes of earlier versions
+/// take. One that is larger is not taken at all, and then none of the
+/// node's tunnels is known to the others (see [`trim_statuses`]).
+const PRESENCE_MOST: usize = 1 << 20;
 /// After the origin failed, a fallback record's requests go to the tunnel for this long.
 pub const BREAKER: Duration = Duration::from_secs(30);
 /// A fallback record's request body up to this size is read before it goes
@@ -1314,7 +1318,7 @@ impl Edge {
             return None;
         }
         let body = std::mem::replace(req.body_mut(), full(Bytes::new()));
-        let bytes = super::collect_limited(body, 1 << 20).await.ok()?;
+        let bytes = super::collect_limited(body, 4 * PRESENCE_MOST).await.ok()?;
         let text = std::str::from_utf8(&bytes).ok()?;
         if !verify(key, &[if edge { "presence2" } else { "presence" }, &at, text], &signature) {
             tracing::warn!(client = %ip, "a tunnel presence message that does not verify: ignored");
@@ -1375,7 +1379,8 @@ impl Edge {
         self.panel.get().map(|(host, _)| host.clone()).unwrap_or_else(|| "fucf.invalid".into())
     }
 
-    async fn tell_presence(self: &Arc<Self>, held: HashMap<String, Vec<ConnInfo>>, attempts: HashMap<String, NodeAttempts>) {
+    async fn tell_presence(self: &Arc<Self>, mut held: HashMap<String, Vec<ConnInfo>>, attempts: HashMap<String, NodeAttempts>) {
+        trim_statuses(&mut held, PRESENCE_MOST / 2);
         let Some((key2, key, tls)) = self.relay_keys() else { return };
         let me = self.me();
         let Ok(body) = serde_json::to_string(&PresenceMsg { node: me.clone(), tunnels: held, attempts }) else { return };
@@ -1553,6 +1558,33 @@ pub fn offline(tunnel: &str) -> EdgeError {
 /// follows the fleet's releases (clients before that know only the rules).
 fn config_json(tunnel: &Tunnel) -> String {
     serde_json::json!({ "ingress": tunnel.ingress, "auto_update": tunnel.auto_update }).to_string()
+}
+
+/// Leave out what clients say of themselves where it is long, so that what
+/// they say takes at most `most` bytes together: it is the clients' own word,
+/// of any size up to what [`ask_status`] takes, and must not crowd out which
+/// tunnels are held.
+fn trim_statuses(held: &mut HashMap<String, Vec<ConnInfo>>, most: usize) {
+    let mut sizes: Vec<usize> = held.values().flatten().filter_map(|c| c.client_status.as_ref()).map(|s| s.to_string().len()).collect();
+    if sizes.iter().sum::<usize>() <= most {
+        return;
+    }
+    // the largest size up to which all of them fit
+    sizes.sort_unstable();
+    let mut total = 0;
+    let fits = sizes.iter().take_while(|n| {
+        total += **n;
+        total <= most
+    });
+    let longest = fits.last().copied().unwrap_or(0);
+    // (several of that size may not all fit: then none of them stays)
+    let all: usize = sizes.iter().filter(|n| **n <= longest).sum();
+    let keep = |n: usize| if all <= most { n <= longest } else { n < longest };
+    for c in held.values_mut().flatten() {
+        if c.client_status.as_ref().is_some_and(|s| !keep(s.to_string().len())) {
+            c.client_status = None;
+        }
+    }
 }
 
 /// How often a client that tells how it is (see [`Client::asks_status`]) is asked.
@@ -1852,6 +1884,27 @@ fn presence_step(failing: &mut HashMap<String, PresenceFailing>, node: &str, fai
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_client_says_of_itself_crowds_out_no_other_tunnel() {
+        let conn = |id: usize, says: usize| ConnInfo {
+            id: format!("c{id}"),
+            node: "au".into(),
+            opened_at: String::new(),
+            client_version: "1".into(),
+            origin_ip: "192.0.2.1".into(),
+            client_exe: String::new(),
+            client_status: Some(serde_json::json!({ "x": "y".repeat(says) })),
+        };
+        let mut held: HashMap<String, Vec<ConnInfo>> = (0..200).map(|k| (format!("t{k}"), vec![conn(k, if k < 100 { 16_000 } else { 400 })])).collect();
+        trim_statuses(&mut held, PRESENCE_MOST / 2);
+        assert_eq!(held.len(), 200, "every tunnel is still told of");
+        assert!((100..200).all(|k| held[&format!("t{k}")][0].client_status.is_some()), "and the short ones whole");
+        assert!(serde_json::to_string(&held).unwrap().len() < PRESENCE_MOST);
+        let before = held.clone();
+        trim_statuses(&mut held, PRESENCE_MOST / 2);
+        assert_eq!(held, before, "what fits stays");
+    }
 
     #[test]
     fn other_nodes_are_reached_on_the_public_port_when_this_one_sits_behind_a_front() {

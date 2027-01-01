@@ -1,6 +1,7 @@
 //! UDP and TCP listeners for the authoritative DNS server.
 
 use super::resolver::Resolver;
+use crate::perpeer::PerPeer;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,8 @@ use tokio::sync::Semaphore;
 
 const TCP_IDLE: Duration = Duration::from_secs(10);
 const MAX_TCP_CONNS: usize = 1024;
+/// Of those, from one address (crate::perpeer).
+const MAX_TCP_PER_PEER: u32 = 64;
 
 /// Bind both transports; fails fast if the address is unavailable.
 pub async fn bind(addr: SocketAddr) -> anyhow::Result<(UdpSocket, TcpListener)> {
@@ -75,12 +78,15 @@ pub async fn serve_udp(sock: UdpSocket, resolver: Arc<Resolver>) {
 
 pub async fn serve_tcp(listener: TcpListener, resolver: Arc<Resolver>) {
     let limit = Arc::new(Semaphore::new(MAX_TCP_CONNS));
+    let per_peer = PerPeer::default();
     loop {
         let Ok(permit) = limit.clone().acquire_owned().await else { return };
         match listener.accept().await {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
+                let Some(counted) = per_peer.one(peer.ip(), MAX_TCP_PER_PEER) else { continue };
                 let resolver = resolver.clone();
                 tokio::spawn(async move {
+                    let _counted = counted;
                     let _ = tcp_conn(stream, resolver).await;
                     drop(permit);
                 });
