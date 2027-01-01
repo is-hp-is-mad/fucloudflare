@@ -34,6 +34,9 @@ const MAX_FIELD_SECTION: u64 = 64 << 10;
 /// QUIC connections a listener holds at once (each keeps more state than a
 /// TCP one: its streams, windows and congestion control).
 const MAX_CONNECTIONS: usize = 4096;
+/// A connection without a request under way is closed after this long: the
+/// server's own PINGs would keep it for ever.
+const IDLE: Duration = Duration::from_secs(180);
 /// How long a request stream has to send its header section.
 const HEADERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -73,7 +76,13 @@ pub async fn serve(endpoint: quinn::Endpoint, edge: Arc<Edge>) {
 pub async fn serve_with_proxy(endpoint: quinn::Endpoint, edge: Arc<Edge>, is_proxy: bool) {
     let port = endpoint.local_addr().map(|a| a.port()).unwrap_or(443);
     let limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let open = Arc::new(super::ddos::Open::default());
     while let Some(incoming) = endpoint.accept().await {
+        // nor may one source hold most of the places
+        let Ok(held) = super::ddos::hold(&open, incoming.remote_address().ip(), limit.available_permits() < MAX_CONNECTIONS / 2, 4) else {
+            incoming.refuse();
+            continue;
+        };
         // past the limit a new connection is refused at once, not queued
         let Ok(permit) = limit.clone().try_acquire_owned() else {
             incoming.refuse();
@@ -81,7 +90,7 @@ pub async fn serve_with_proxy(endpoint: quinn::Endpoint, edge: Arc<Edge>, is_pro
         };
         let edge = edge.clone();
         tokio::spawn(async move {
-            let _permit = permit;
+            let _places = (permit, held);
             let Ok(mut connecting) = incoming.accept() else { return };
             // (its ClientHello is in: the handshake goes on meanwhile)
             if let Some(name) = connecting.handshake_data().await.ok().and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok()).and_then(|d| d.server_name) {
@@ -114,9 +123,23 @@ pub async fn serve_with_proxy(endpoint: quinn::Endpoint, edge: Arc<Edge>, is_pro
             else {
                 return;
             };
-            while let Ok(Some(resolver)) = h3.accept().await {
+            // (each request under way holds a clone)
+            let under_way = Arc::new(());
+            loop {
+                let resolver = {
+                    let mut next = std::pin::pin!(h3.accept());
+                    loop {
+                        tokio::select! {
+                            next = &mut next => break next,
+                            _ = tokio::time::sleep(IDLE) => if Arc::strong_count(&under_way) == 1 { return },
+                        }
+                    }
+                };
+                let Ok(Some(resolver)) = resolver else { break };
                 let (edge, hello, server_name) = (edge.clone(), hello.clone(), server_name.clone());
+                let counted = under_way.clone();
                 tokio::spawn(async move {
+                    let _counted = counted;
                     // the header section has to arrive whole and soon: a stream
                     // that never finishes it holds nothing for long
                     if let Ok(Ok((req, stream))) = tokio::time::timeout(HEADERS_WITHIN, resolver.resolve_request()).await {

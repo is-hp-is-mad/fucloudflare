@@ -14,6 +14,12 @@
 //! is an asterisk and `\\` a backslash. [`Expr::literal_stars`] finds the
 //! rules that say `eq "/api/*"` and mean the other.
 //!
+//! `http.request.uri.path` (and the path in `http.request.uri` and
+//! `http.request.full_uri`) is the path in its one normal form, see
+//! [`normal_path`], as Cloudflare's rules see it: `/%61dmin` and `//admin`
+//! are `/admin`. `raw.http.request.uri.path`, `raw.http.request.uri` and
+//! `raw.http.request.full_uri` are what the visitor sent.
+//!
 //! `$office` names an IP list (crate::lists). The name is looked up when the
 //! expression is compiled for a snapshot ([`Expr::parse_with`]), so a rule
 //! follows its list as the list changes; a name with no list behind it
@@ -93,8 +99,42 @@ impl ReqInfo {
         self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str()).unwrap_or("")
     }
     pub fn uri(&self) -> String {
-        if self.query.is_empty() { self.path.clone() } else { format!("{}?{}", self.path, self.query) }
+        with_query(&self.path, &self.query)
     }
+    /// The path as rules, rate limits and Worker routes compare it, see [`normal_path`].
+    pub fn rule_path(&self) -> Cow<'_, str> {
+        normal_path(&self.path)
+    }
+}
+
+fn with_query(path: &str, query: &str) -> String {
+    if query.is_empty() { path.to_string() } else { format!("{path}?{query}") }
+}
+
+/// The one form in which a request's path is held against rules, rate limits
+/// and Worker routes: escapes of letters, digits and `-._~` decoded, other
+/// escapes in capitals, `\\` as `/`, `//` merged, dot segments resolved. An
+/// origin or a Worker reads all of these spellings as the same page, so a
+/// rule has to as well. What is passed on stays as the visitor wrote it.
+pub fn normal_path(path: &str) -> Cow<'_, str> {
+    let plain = (path.starts_with('/') || path.is_empty()) && !path.contains(['%', '\\']) && !path.contains("//") && !path.contains("/.");
+    if plain {
+        return Cow::Borrowed(path);
+    }
+    Cow::Owned(crate::edge::access::app::normalize(&path.replace('\\', "/")))
+}
+
+/// The escapes in a text a rule compares a path with, in capitals, as
+/// [`normal_path`] writes them (`%e4%bd%a0` is `%E4%BD%A0`).
+fn capital_escapes(s: &str) -> String {
+    let mut out = s.as_bytes().to_vec();
+    for i in 0..out.len().saturating_sub(2) {
+        if out[i] == b'%' && out[i + 1].is_ascii_hexdigit() && out[i + 2].is_ascii_hexdigit() {
+            out[i + 1..i + 3].make_ascii_uppercase();
+        }
+    }
+    // (only ASCII letters changed)
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -111,6 +151,9 @@ enum Val {
     Uri,
     FullUri,
     Path,
+    RawUri,
+    RawFullUri,
+    RawPath,
     Query,
     Method,
     Header(String),
@@ -144,6 +187,15 @@ enum Lit {
     Str(String),
     Int(i64),
     Net(IpAddr, u8),
+}
+
+impl Lit {
+    fn text(self, f: impl Fn(String) -> String) -> Lit {
+        match self {
+            Lit::Str(s) => Lit::Str(f(s)),
+            other => other,
+        }
+    }
 }
 
 /// A `wildcard` pattern: the pieces between its asterisks.
@@ -445,6 +497,8 @@ impl Parser<'_> {
         }
         let val = self.value()?;
         let ty = val.ty();
+        // (what a path is compared with has its escapes in capitals, as the path has)
+        let text = |s: String| if matches!(val, Val::Path) { capital_escapes(&s) } else { s };
         let op = match self.peek() {
             Some(Tok::Word(w)) => match w.as_str() {
                 "eq" | "ne" | "contains" | "matches" | "wildcard" | "in" | "lt" | "le" | "gt" | "ge" => w.clone(),
@@ -462,16 +516,16 @@ impl Parser<'_> {
         }
         self.pos += 1;
         let op = match op.as_str() {
-            "eq" | "==" => Op::Eq(self.literal(ty)?),
-            "ne" | "!=" => Op::Ne(self.literal(ty)?),
-            "contains" if ty == Ty::Str => Op::Contains(self.string()?),
+            "eq" | "==" => Op::Eq(self.literal(ty)?.text(text)),
+            "ne" | "!=" => Op::Ne(self.literal(ty)?.text(text)),
+            "contains" if ty == Ty::Str => Op::Contains(text(self.string()?)),
             "matches" | "~" if ty == Ty::Str => {
                 let pattern = self.string()?;
                 // (the smaller cache changes nothing it matches, only what it may hold in memory while it does)
                 let re = regex::RegexBuilder::new(&pattern).size_limit(MAX_REGEX).dfa_size_limit(1 << 18).build();
                 Op::Matches(re.map_err(|e| format!("invalid regex: {e}"))?)
             }
-            "wildcard" | "strict wildcard" if ty == Ty::Str => Op::Wildcard(Wild::parse(&self.string()?, op != "wildcard")?),
+            "wildcard" | "strict wildcard" if ty == Ty::Str => Op::Wildcard(Wild::parse(&text(self.string()?), op != "wildcard")?),
             "in" if matches!(self.peek(), Some(Tok::List(_))) => {
                 let Some(Tok::List(name)) = self.next() else { unreachable!() };
                 if ty != Ty::Ip {
@@ -484,7 +538,7 @@ impl Parser<'_> {
                 self.expect("{")?;
                 let mut items = Vec::new();
                 while !self.eat_sym("}") {
-                    items.push(self.literal(ty)?);
+                    items.push(self.literal(ty)?.text(text));
                     self.eat_sym(",");
                 }
                 Op::In(items)
@@ -531,6 +585,7 @@ impl Parser<'_> {
                 "starts_with" | "ends_with" => {
                     self.expect(",")?;
                     let s = self.string()?;
+                    let s = if matches!(*arg, Val::Path) { capital_escapes(&s) } else { s };
                     if word == "starts_with" { Val::StartsWith(arg, s) } else { Val::EndsWith(arg, s) }
                 }
                 _ => return Err(format!("unknown function '{word}'")),
@@ -543,6 +598,9 @@ impl Parser<'_> {
             "http.request.uri" => Val::Uri,
             "http.request.full_uri" => Val::FullUri,
             "http.request.uri.path" => Val::Path,
+            "raw.http.request.uri" => Val::RawUri,
+            "raw.http.request.full_uri" => Val::RawFullUri,
+            "raw.http.request.uri.path" => Val::RawPath,
             "http.request.uri.query" => Val::Query,
             "http.request.method" => Val::Method,
             "http.user_agent" => Val::Header("user-agent".into()),
@@ -627,12 +685,16 @@ impl Val {
         };
         match self {
             Val::Host => V::S(Cow::Borrowed(&r.host)),
-            Val::Path => V::S(Cow::Borrowed(&r.path)),
+            Val::Path => V::S(r.rule_path()),
+            Val::RawPath => V::S(Cow::Borrowed(&r.path)),
             Val::Query => V::S(Cow::Borrowed(&r.query)),
             Val::Method => V::S(Cow::Borrowed(&r.method)),
-            Val::Uri => V::S(Cow::Owned(r.uri())),
-            Val::FullUri => {
-                V::S(Cow::Owned(format!("{}://{}{}", if r.ssl { "https" } else { "http" }, r.host, r.uri())))
+            Val::Uri => V::S(Cow::Owned(with_query(&r.rule_path(), &r.query))),
+            Val::RawUri => V::S(Cow::Owned(r.uri())),
+            Val::FullUri | Val::RawFullUri => {
+                let scheme = if r.ssl { "https" } else { "http" };
+                let uri = if matches!(self, Val::FullUri) { with_query(&r.rule_path(), &r.query) } else { r.uri() };
+                V::S(Cow::Owned(format!("{scheme}://{}{uri}", r.host)))
             }
             Val::Header(name) => {
                 let mut it = r.headers.iter().filter(|(n, _)| n == name).map(|(_, v)| v.as_str());
@@ -848,7 +910,7 @@ mod tests {
             (r"/a\\\\*", r"/a\x", true),
             ("/搜*/页", "/搜索/页", true),
         ] {
-            assert_eq!(at(&format!("http.request.uri.path wildcard \"{pattern}\""), path), hit, "{pattern} on {path}");
+            assert_eq!(at(&format!("raw.http.request.uri.path wildcard \"{pattern}\""), path), hit, "{pattern} on {path}");
         }
         assert!(at(r#"not http.request.uri.path wildcard "/a/*" and http.request.uri.path strict wildcard "/b/*""#, "/b/c"));
         for bad in [
@@ -934,6 +996,32 @@ mod tests {
         assert!(!m(r#"ip.geoip.continent ne "AS" or ip.geoip.asnum in {9808 4837}"#));
         // precedence: and binds tighter than or
         assert!(m(r#"http.host eq "nope" and ssl or http.request.method eq "POST""#));
+    }
+
+    #[test]
+    fn a_path_is_compared_in_its_normal_form() {
+        let at = |src: &str, path: &str| Expr::parse(src).unwrap_or_else(|e| panic!("{src}: {e}")).matches(&ReqInfo { path: path.into(), host: "a.test".into(), query: "q=1".into(), ..Default::default() });
+        for path in ["/admin/x", "/%61dmin/x", "/%61%64min/%78", "//admin/x", "/admin//x", "/\\admin\\x", "///%61dmin/x"] {
+            assert!(at(r#"starts_with(http.request.uri.path, "/admin/")"#, path), "{path}");
+            assert!(at(r#"http.request.uri.path eq "/admin/x""#, path), "{path}");
+            assert!(at(r#"http.request.uri.path in {"/admin/x"}"#, path), "{path}");
+            assert!(at(r#"http.request.uri.path wildcard "/admin/*""#, path), "{path}");
+            assert!(at(r#"http.request.uri.path matches "^/admin/x$""#, path), "{path}");
+            assert!(at(r#"http.request.uri eq "/admin/x?q=1""#, path), "{path}");
+            assert!(at(r#"http.request.full_uri eq "http://a.test/admin/x?q=1""#, path), "{path}");
+            assert!(!at(r#"not http.request.uri.path eq "/admin/x""#, path), "{path}");
+        }
+        // a slash or a percent sign that stands in a name is no other spelling of a path
+        assert!(!at(r#"http.request.uri.path eq "/a/b""#, "/a%2Fb"));
+        assert!(at(r#"http.request.uri.path contains "%""#, "/a%2fb"));
+        assert!(!at(r#"http.request.uri.path eq "/admin""#, "/Admin"), "case is kept");
+        // escapes are the same in either case, in the rule and in the request
+        for path in ["/%e4%bd%a0", "/%E4%BD%A0"] {
+            assert!(at(r#"http.request.uri.path eq "/%e4%bd%a0""#, path) && at(r#"starts_with(http.request.uri.path, "/%E4%bd")"#, path));
+        }
+        // what the visitor sent is there too
+        assert!(at(r#"raw.http.request.uri.path contains "//""#, "//admin") && !at(r#"http.request.uri.path contains "//""#, "//admin"));
+        assert!(at(r#"raw.http.request.uri eq "/%61?q=1" and raw.http.request.full_uri eq "http://a.test/%61?q=1""#, "/%61"));
     }
 
     #[test]

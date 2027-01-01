@@ -99,6 +99,16 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = BoxBody<Bytes, BoxError>;
 
 const MAX_CONNECTIONS: usize = 20_000;
+/// Of these, kept for the other nodes of the fleet (and addresses the L3/4
+/// protection spares): a listener full of visitors still takes their relays.
+const FLEET_PLACES: usize = 500;
+/// An HTTP/2 connection that asks for nothing for this long is told to go
+/// (its client opens another when it has something to ask); what is under way
+/// on it is finished first.
+const HTTP2_IDLE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 180 });
+/// How long a visitor may leave what it is sent unread before its connection
+/// is given up.
+const UNREAD_FOR: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 /// Request bodies up to this size are buffered so the WAF can inspect them.
 const INSPECT_LIMIT: u64 = 1024 * 1024;
 /// How long the part of a request body held for inspection may take to arrive.
@@ -1342,6 +1352,42 @@ where
             hint.set_upper(upper + head);
         }
         hint
+    }
+}
+
+/// The body of a gRPC call: messages that each start with a byte saying
+/// whether it is compressed (0 or 1) and its length. They are passed on
+/// without a look at them, so what is no such message (a form that only says
+/// it is gRPC) ends the call.
+struct GrpcMessages<B> {
+    inner: B,
+    begun: bool,
+}
+
+impl<B> hyper::body::Body for GrpcMessages<B>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        if let std::task::Poll::Ready(Some(Ok(frame))) = &polled {
+            if let Some(first) = frame.data_ref().and_then(|d| d.first()).filter(|_| !self.begun) {
+                if *first > 1 {
+                    return std::task::Poll::Ready(Some(Err("the body is no gRPC message".into())));
+                }
+                self.begun = true;
+            }
+        }
+        polled.map_err(Into::into)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -3842,6 +3888,13 @@ impl Edge {
             notice: if zone.zone.paused || internal { None } else { pentestguard::Notice::of(settings, &info.host, req.method(), req.headers()) },
         });
         info.sign_in = signin::at_the_site(&snap, zone, &info);
+        if let Some(wait) = info.ip.filter(|_| signin::begins(zone, &info)).and_then(|ip| self.waf.sign_in_begun(ip)) {
+            let lang = Lang::from_headers(req.headers());
+            let ctx = PageCtx { hop: Hop::Edge, host: info.host.clone(), here: self.here(), reason: None, lang };
+            let mut resp = errpages::mark(page(429, "Too many requests", "You are being rate limited.", ray, &ctx), errpages::Kind::RateLimit);
+            resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
+            return Ok(resp);
+        }
         // the query as the visitor sent it: where an Access sign-in returns to
         let asked_query = info.query.clone();
         // a signed URL (crate::edge::signedurl), checked on the URL as the visitor
@@ -3872,10 +3925,12 @@ impl Edge {
         let (parts, incoming) = req.into_parts();
         let page_lang = Lang::from_headers(&parts.headers);
         let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-        let has_body_method = matches!(parts.method, Method::POST | Method::PUT | Method::PATCH);
         let (body, inspect_prefix) = match declared {
-            // messages of a gRPC call are passed on as they come, in both directions
-            _ if grpc || is_upgrade => (ReqBody::Stream(incoming), None),
+            _ if is_upgrade => (ReqBody::Stream(incoming), None),
+            // messages of a gRPC call are passed on as they come, in both directions (and nothing
+            // but such messages: see `GrpcMessages`)
+            _ if grpc => (ReqBody::Stream(GrpcMessages { inner: incoming, begun: false }.boxed()), None),
+            _ if hyper::body::Body::is_end_stream(&incoming) => (ReqBody::Buffered(Bytes::new()), None),
             Some(0) => (ReqBody::Buffered(Bytes::new()), None),
             // what is held for inspection has to arrive soon: a body sent a
             // byte at a time would otherwise hold its memory and its
@@ -3891,8 +3946,9 @@ impl Edge {
             }
             // Chunked / unknown-length bodies, and declared ones over the limit, still get
             // WAF inspection of their first INSPECT_LIMIT bytes; the rest streams on
-            // (a declared length stays the framing to the origin: `Prefixed` passes it on)
-            _ if has_body_method && !zone.zone.paused => {
+            // (a declared length stays the framing to the origin: `Prefixed` passes it on).
+            // Whatever the method: an origin reads the body of a DELETE as it does a POST's
+            _ if !zone.zone.paused => {
                 let within = if declared.is_some() { INSPECT_DECLARED_WITHIN } else { INSPECT_WITHIN };
                 match tokio::time::timeout(within, read_up_to(incoming, INSPECT_LIMIT as usize)).await.map_err(|_| slow_body())? {
                     // (a declared length over the limit cannot have ended within it)
@@ -3972,6 +4028,11 @@ impl Edge {
                 (_, Some(p)) if !p.is_empty() => Some(p.clone()),
                 _ => None,
             };
+            // (compressed, or in UTF-16: as the origin reads it)
+            let inspect = inspect.map(|b| match wafscore::readable(info.header("content-type"), info.header("content-encoding"), &b, INSPECT_LIMIT as usize) {
+                Some(read) => Bytes::from(read),
+                None => b,
+            });
             let verdict = if prefetching {
                 Verdict::Skipped
             } else {
@@ -4948,9 +5009,13 @@ impl hyper::body::Body for HangUp {
 const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// Bounds initial `ReadVersion` / HTTP/2 preface reads so slowloris TCP or TLS
-/// clients cannot hold connection semaphore permits indefinitely.
+/// clients cannot hold connection semaphore permits indefinitely; and gives a
+/// connection up whose other end takes nothing of what it is sent for
+/// [`UNREAD_FOR`].
 struct InitialTimeoutIo<IO> {
     inner: IO,
+    /// Running while the other end takes nothing.
+    unread: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
     armed: bool,
     pos: usize,
@@ -4960,10 +5025,25 @@ impl<IO> InitialTimeoutIo<IO> {
     fn new(inner: IO, timeout: Duration) -> Self {
         InitialTimeoutIo {
             inner,
+            unread: None,
             sleep: Box::pin(tokio::time::sleep(timeout)),
             armed: true,
             pos: 0,
         }
+    }
+
+    /// `polled`, or an error once writing has waited for too long.
+    fn unless_unread<T>(&mut self, cx: &mut std::task::Context<'_>, polled: std::task::Poll<std::io::Result<T>>) -> std::task::Poll<std::io::Result<T>> {
+        use std::future::Future;
+        if polled.is_ready() {
+            self.unread = None;
+            return polled;
+        }
+        let waiting = self.unread.get_or_insert_with(|| Box::pin(tokio::time::sleep(UNREAD_FOR)));
+        if waiting.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the other end reads nothing")));
+        }
+        std::task::Poll::Pending
     }
 }
 
@@ -5016,11 +5096,13 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for InitialTimeoutIo<IO> {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.unless_unread(cx, polled)
     }
 
     fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        let polled = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        self.unless_unread(cx, polled)
     }
 
     fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
@@ -5091,14 +5173,32 @@ async fn serve_conn_with_timeout<IO>(
     let builder = if alpn_h2 { builder.http2_only() } else { builder };
     // a connection that says nothing until it is given up on counts as half-open (crate::edge::ddos)
     let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = asked.clone();
-    let service = hyper::service::service_fn(move |req| {
+    // when the last HTTP/2 request came, in milliseconds since the start; `None`: HTTP/1.1,
+    // whose quiet connections `header_read_timeout` ends
+    let started = std::time::Instant::now();
+    let last = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (seen, latest) = (asked.clone(), last.clone());
+    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
         seen.store(true, std::sync::atomic::Ordering::Relaxed);
+        let at = if req.version() == hyper::Version::HTTP_2 { started.elapsed().as_millis() as u64 } else { u64::MAX };
+        latest.store(at, std::sync::atomic::Ordering::Relaxed);
         handle(edge.clone(), peer, tls.clone(), listener_info.clone(), req)
     });
     let io = InitialTimeoutIo::new(crate::limits::FleetIo::new(io, counted), initial_timeout);
-    let started = std::time::Instant::now();
-    let _ = builder.serve_connection_with_upgrades(TokioIo::new(io), service).await;
+    let mut conn = std::pin::pin!(builder.serve_connection_with_upgrades(TokioIo::new(io), service));
+    let mut going = fleet_peer;
+    loop {
+        tokio::select! {
+            _ = conn.as_mut() => break,
+            _ = tokio::time::sleep(HTTP2_IDLE / 2), if !going => {
+                let at = last.load(std::sync::atomic::Ordering::Relaxed);
+                if at != u64::MAX && started.elapsed() >= Duration::from_millis(at) + HTTP2_IDLE {
+                    going = true;
+                    conn.as_mut().graceful_shutdown();
+                }
+            }
+        }
+    }
     if !asked.load(std::sync::atomic::Ordering::Relaxed) && started.elapsed() >= initial_timeout {
         ddos::half_open(peer.ip());
     }
@@ -5177,6 +5277,17 @@ async fn serve_with_options(
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let listener_info = Some(proxy::ListenerInfo { port, is_proxy, is_front: false });
     let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let open = Arc::new(ddos::Open::default());
+    // one more connection of this source: not where it holds its share already, nor
+    // on a place kept for the fleet
+    let place = {
+        let (limit, open) = (limit.clone(), open.clone());
+        move |ip: IpAddr| match ddos::hold(&open, ip, limit.available_permits() < MAX_CONNECTIONS / 2, 1) {
+            Ok(None) => Some(None),
+            Ok(held) => (limit.available_permits() >= FLEET_PLACES).then_some(held),
+            Err(()) => None,
+        }
+    };
     // Two TLS configurations: zones may switch HTTP/2 off, which is decided
     // per connection from the SNI before the handshake completes.
     // A third one answers CAs that validate ACME TLS-ALPN-01 challenges.
@@ -5210,11 +5321,17 @@ async fn serve_with_options(
         if !proxy_protocol && !ddos::admit_tcp(peer.ip()) {
             continue;
         }
+        let held = match (!proxy_protocol).then(|| place(peer.ip())) {
+            Some(None) => continue,
+            Some(Some(held)) => held,
+            None => None,
+        };
+        let place = place.clone();
         let _ = stream.set_nodelay(true);
         websocket::tcp_keepalive(&stream);
         let (edge, acceptor, linfo) = (edge.clone(), acceptor.clone(), listener_info.clone());
         tokio::spawn(async move {
-            let _permit = permit;
+            let (_permit, mut _held) = (permit, held);
             // the address the visitor connected to (what a PROXY header says it was)
             let mut local = stream.local_addr().ok();
             if proxy_protocol {
@@ -5227,6 +5344,10 @@ async fn serve_with_options(
                 }
                 if !ddos::admit_tcp(peer.ip()) {
                     return;
+                }
+                match place(peer.ip()) {
+                    Some(held) => _held = held,
+                    None => return,
                 }
             }
             match acceptor {

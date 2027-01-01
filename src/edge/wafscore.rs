@@ -243,21 +243,31 @@ enum BodyKind {
     Skip,
 }
 
+/// Does it start like something that is no UTF-8 text?
+fn is_binary(body: &[u8]) -> bool {
+    let head = &body[..body.len().min(4096)];
+    head.contains(&0) || std::str::from_utf8(head).is_err_and(|e| e.error_len().is_some())
+}
+
 /// How to read a body. What it claims to be is believed only where the
 /// content agrees: a "binary" body that is text, or a "JSON" body that is
 /// not, is read as what it looks like, since an origin may ignore the type.
+/// A form, a multipart form or JSON with bytes in it that are no text (an
+/// upload among the fields, one odd byte) is still read: the origin reads the
+/// rest of it too.
 fn body_kind(content_type: &str, body: &[u8]) -> BodyKind {
     let ct = content_type.to_ascii_lowercase();
     let media = ct.split(';').next().unwrap_or("").trim();
     let head = &body[..body.len().min(4096)];
-    let binary = head.contains(&0) || std::str::from_utf8(head).is_err_and(|e| e.error_len().is_some());
-    if binary {
-        return BodyKind::Skip;
-    }
+    let binary = is_binary(body);
     let start = body.iter().find(|b| !b.is_ascii_whitespace());
     match media {
         "application/x-www-form-urlencoded" => return BodyKind::Form,
         "multipart/form-data" => return BodyKind::Multipart,
+        m if binary && m.contains("json") && matches!(start, Some(b'{' | b'[' | b'"')) => return BodyKind::Json,
+        // (named as text, with a byte in it that is none)
+        m if binary && m.starts_with("text/") && !head.contains(&0) => return BodyKind::Text,
+        _ if binary => return BodyKind::Skip,
         m if m.contains("json") && matches!(start, Some(b'{' | b'[' | b'"')) => return BodyKind::Json,
         _ => {}
     }
@@ -269,6 +279,16 @@ fn body_kind(content_type: &str, body: &[u8]) -> BodyKind {
         return BodyKind::Form;
     }
     BodyKind::Text
+}
+
+/// What can be read of a value with bytes in it that are no text: its runs of
+/// at least eight ordinary characters.
+fn legible(v: &str) -> String {
+    let odd = |c: char| !(c.is_ascii_graphic() || matches!(c, ' ' | '\n' | '\r' | '\t'));
+    if !v.contains(odd) {
+        return v.to_string();
+    }
+    v.split(odd).filter(|run| run.len() >= 8).collect::<Vec<_>>().join(" ")
 }
 
 fn pairs(s: &str) -> impl Iterator<Item = (String, String)> + '_ {
@@ -345,7 +365,13 @@ fn json_strings(text: &str) -> Vec<JsonString> {
                         None => {}
                     }
                 }
-                other => s.push(other as char),
+                _ if esc.is_ascii() => s.push(esc as char),
+                // (a letter of several bytes: no escape there is, but a whole letter)
+                _ => {
+                    let c = text[i - 1..].chars().next().unwrap_or('\u{fffd}');
+                    s.push(c);
+                    i += c.len_utf8() - 1;
+                }
             }
             run = i;
         }
@@ -366,6 +392,53 @@ fn json_strings(text: &str) -> Vec<JsonString> {
         }
     }
     out
+}
+
+/// A request body as the origin reads it, for the rules: what
+/// `Content-Encoding` says is undone (only so much of it as is looked at),
+/// and UTF-16 or UTF-32 becomes UTF-8. `None`: read it as it is.
+pub fn readable(content_type: &str, encoding: &str, body: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut read: Option<Vec<u8>> = None;
+    // (what is text as it came is no compressed body, whatever is said of it: many origins ignore the header)
+    let encoding = if is_binary(body) { encoding } else { "" };
+    // (the last coding named is the outermost; nobody sends more than one)
+    for coding in encoding.rsplit(',').map(str::trim).filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("identity")).take(3) {
+        read = Some(super::compress::decode_start(coding, read.as_deref().unwrap_or(body), limit)?);
+    }
+    let bytes = read.as_deref().unwrap_or(body);
+    let media = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if media.contains("json") || media.starts_with("text/") || media.ends_with("xml") || media == "application/x-www-form-urlencoded" {
+        if let Some(text) = wide_text(bytes) {
+            return Some(text.into_bytes());
+        }
+    }
+    read
+}
+
+/// A text of two or four bytes a character: by its byte order mark, or by
+/// where the zero bytes of its first characters stand (RFC 4627, section 3).
+fn wide_text(b: &[u8]) -> Option<String> {
+    let (width, big, skip) = match b {
+        [0xff, 0xfe, 0, 0, ..] => (4, false, 4),
+        [0, 0, 0xfe, 0xff, ..] => (4, true, 4),
+        [0xff, 0xfe, ..] => (2, false, 2),
+        [0xfe, 0xff, ..] => (2, true, 2),
+        [0, 0, 0, x, ..] if *x != 0 => (4, true, 0),
+        [x, 0, 0, 0, ..] if *x != 0 => (4, false, 0),
+        [0, x, 0, y, ..] if *x != 0 && *y != 0 => (2, true, 0),
+        [x, 0, y, 0, ..] if *x != 0 && *y != 0 => (2, false, 0),
+        _ => return None,
+    };
+    let b = &b[skip..];
+    if width == 2 {
+        let units = b.chunks_exact(2).map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
+        return Some(char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')).collect());
+    }
+    let units = b.chunks_exact(4).map(|c| {
+        let c = [c[0], c[1], c[2], c[3]];
+        if big { u32::from_be_bytes(c) } else { u32::from_le_bytes(c) }
+    });
+    Some(units.map(|c| char::from_u32(c).unwrap_or('\u{fffd}')).collect())
 }
 
 /// The top-level keys whose strings are an AI conversation, when the body is
@@ -413,13 +486,18 @@ fn fields<'a>(info: &'a ReqInfo, body: Option<&'a [u8]>, relax: bool) -> (Vec<Fi
         return (out, talk);
     }
     let text = String::from_utf8_lossy(body);
+    let noise = is_binary(body);
     // the JSON or text body of a call with credentials that look real counts a quarter again
     let api = relax && matches!(kind, BodyKind::Json | BodyKind::Text) && credentials(info);
     let keyed = |f: Field<'a>| if api { let w = f.weight / 4; f.weigh(w, "API credentials: a quarter of that") } else { f };
     let prosy = |f: Field<'a>, w: u32, why: &'static str| if f.short { f } else { f.weigh(w, why) };
     match kind {
         BodyKind::Form => {
-            for (k, v) in pairs(&text).take(MAX_FIELDS) {
+            // (a file sent as a form, as curl does unless told otherwise: what stands where a
+            // field's name would is no name an application asks for)
+            let named = |k: &str| !noise || k.bytes().all(|b| b.is_ascii_graphic());
+            for (k, v) in pairs(&text).filter(|(k, _)| named(k)).take(MAX_FIELDS) {
+                let v = if noise { legible(&v) } else { v };
                 if !k.is_empty() {
                     out.push(Field::new(Part::Form, Cow::Owned(k.clone()), Cow::Owned(k.clone()), true));
                 }
@@ -438,6 +516,10 @@ fn fields<'a>(info: &'a ReqInfo, body: Option<&'a [u8]>, relax: bool) -> (Vec<Fi
             for (name, file, content) in parts {
                 if !file.is_empty() {
                     out.push(Field::new(Part::Form, Cow::Owned(name.clone()), Cow::Owned(file), false));
+                    // (a picture, an archive: nothing in it to read)
+                    if content.chars().take(4096).any(|c| c == '\0' || c == '\u{fffd}') {
+                        continue;
+                    }
                     out.push(Field::new(Part::Text, Cow::Owned(name), Cow::Owned(content.to_string()), false).weigh(25, "an uploaded file: a quarter"));
                 } else {
                     let multi = content.contains('\n');
@@ -450,7 +532,10 @@ fn fields<'a>(info: &'a ReqInfo, body: Option<&'a [u8]>, relax: bool) -> (Vec<Fi
             let strings = json_strings(&text);
             let tops = conversation(&strings, &info.path);
             talk = tops.is_some();
-            for s in strings {
+            for mut s in strings {
+                if noise {
+                    s.value = legible(&s.value);
+                }
                 let in_talk = !s.key.is_empty() && tops.is_some_and(|t| t.contains(&s.top.as_str()));
                 let decode = s.value.contains('%');
                 let mut f = Field::new(Part::Json, Cow::Owned(s.key), Cow::Owned(s.value), decode);
@@ -463,7 +548,7 @@ fn fields<'a>(info: &'a ReqInfo, body: Option<&'a [u8]>, relax: bool) -> (Vec<Fi
         }
         BodyKind::Text => {
             let decode = !body.contains(&b'\n');
-            let f = Field::new(Part::Text, Cow::Borrowed(""), Cow::Owned(text.into_owned()), decode);
+            let f = Field::new(Part::Text, Cow::Borrowed(""), Cow::Owned(if noise { legible(&text) } else { text.into_owned() }), decode);
             out.push(keyed(prosy(f, 25, "prose or code: a quarter")));
         }
         BodyKind::Skip => {}

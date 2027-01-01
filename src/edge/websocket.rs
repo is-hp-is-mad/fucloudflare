@@ -181,10 +181,18 @@ pub fn from_extended_connect<B>(req: &mut Request<B>) -> bool {
 /// Is this request (HTTP/1.1, or an extended CONNECT made into one) a
 /// WebSocket upgrade? Only WebSocket is switched to: any other `Upgrade`
 /// (`h2c` above all) would have the origin speak a protocol of its choosing
-/// on a connection the edge only copies (see `super::wants_websocket`).
+/// on a connection the edge only copies (see `super::wants_websocket`). And
+/// only a handshake counts (RFC 6455, 4.1: a `GET`, `Connection: Upgrade`,
+/// no body; the key is the origin's to ask for): what merely names the protocol is an ordinary
+/// request, whose body is looked at as any other's.
 pub fn is_upgrade<B>(req: &Request<B>) -> bool {
-    req.extensions().get::<ExtendedConnect>().is_some()
-        || (req.version() == hyper::Version::HTTP_11 && super::wants_websocket(req.headers()))
+    if req.extensions().get::<ExtendedConnect>().is_some() {
+        return true;
+    }
+    let h = req.headers();
+    let asks = || h.get_all(header::CONNECTION).iter().any(|v| v.as_bytes().split(|b| *b == b',').any(|t| t.trim_ascii().eq_ignore_ascii_case(b"upgrade")));
+    let no_body = || !h.contains_key(header::TRANSFER_ENCODING) && h.get(header::CONTENT_LENGTH).is_none_or(|v| v.as_bytes().trim_ascii() == b"0");
+    req.version() == hyper::Version::HTTP_11 && req.method() == hyper::Method::GET && super::wants_websocket(h) && asks() && no_body()
 }
 
 /// Is it a WebSocket upgrade (and not another protocol)?

@@ -441,7 +441,7 @@ async function ensureSchema(env) {
   // secret's hash, is what the account page lists and revoking deletes.)
   // A database made by an older version lacks the newer tables: every
   // statement below is idempotent, so run them whenever one is missing.
-  const wanted = ["users", "oauth_clients", "passkeys", "federated_identities", "consents", "tokens", "oauth_providers", "spent_tokens", "settings", "consent_skips", "qr_codes", "qr_logins", "qr_uses", "qr_ended"];
+  const wanted = ["users", "oauth_clients", "passkeys", "federated_identities", "consents", "tokens", "oauth_providers", "spent_tokens", "settings", "consent_skips", "qr_codes", "qr_logins", "qr_uses", "qr_ended", "attempts"];
   const present = await db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
   const names = new Set(((present && present.results) || []).map((r) => r.name));
   if (wanted.every((t) => names.has(t))) {
@@ -452,7 +452,7 @@ async function ensureSchema(env) {
   }
   // the tables of sign-in by QR code came last: while their making cannot
   // reach the database's primary, everything else goes on without them
-  const all = wanted.every((t) => names.has(t) || t.startsWith("qr_"));
+  const all = wanted.every((t) => names.has(t) || t.startsWith("qr_") || t === "attempts");
   const made = db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -612,6 +612,11 @@ async function ensureSchema(env) {
       ended_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS qr_ended_user ON qr_ended (user_id);
+    CREATE TABLE IF NOT EXISTS attempts (
+      key TEXT PRIMARY KEY,
+      n INTEGER NOT NULL,
+      until INTEGER NOT NULL
+    );
   `);
   try {
     await made;
@@ -870,13 +875,45 @@ function verifySameOrigin(request, url) {
 async function consumeSingleUseToken(env, jti, ttlSeconds) {
   const now = Math.floor(Date.now() / 1000);
   try {
-    await env.AUTH_DB.prepare(
-      "INSERT INTO spent_tokens (jti, expires_at) VALUES (?, ?)"
-    ).bind(jti, now + ttlSeconds).run();
+    // (with what ran out long ago: nothing asks for it any more)
+    await env.AUTH_DB.batch([
+      env.AUTH_DB.prepare("INSERT INTO spent_tokens (jti, expires_at) VALUES (?, ?)").bind(jti, now + ttlSeconds),
+      env.AUTH_DB.prepare("DELETE FROM spent_tokens WHERE expires_at < ?").bind(now - 3600),
+    ]);
     return true;
   } catch (_) {
     return false;
   }
+}
+
+// Tries at something that can be guessed (a password, a code), each counted
+// before it is looked at: one statement at the database's primary, so that
+// tries sent side by side are all counted. `limits`: [key, most] each, in
+// `seconds`. True: this one may be made. What came right is taken back with
+// `triedRight`.
+async function mayTry(env, limits, seconds) {
+  const now = Math.floor(Date.now() / 1000);
+  const db = env.AUTH_DB;
+  const steps = limits.map(([key]) => db.prepare(
+    `INSERT INTO attempts (key, n, until) VALUES (?1, 1, ?3)
+     ON CONFLICT (key) DO UPDATE SET n = CASE WHEN until <= ?2 THEN 1 ELSE n + 1 END, until = CASE WHEN until <= ?2 THEN ?3 ELSE until END`
+  ).bind(key, now, now + seconds));
+  for (const [key] of limits) steps.push(db.prepare("SELECT n FROM attempts WHERE key = ?").bind(key));
+  steps.push(db.prepare("DELETE FROM attempts WHERE until < ?").bind(now - 60));
+  let out;
+  try {
+    out = await db.batch(steps);
+  } catch (e) {
+    if (/no such table/i.test(String((e && e.message) || e))) return true; // see ensureSchema
+    throw e;
+  }
+  return limits.every(([, most], i) => Number(out[limits.length + i].results[0].n) <= most);
+}
+
+async function triedRight(env, limits, all = false) {
+  const db = env.AUTH_DB;
+  const sql = all ? "DELETE FROM attempts WHERE key = ?" : "UPDATE attempts SET n = max(n - 1, 0) WHERE key = ?";
+  try { await db.batch(limits.map(([key]) => db.prepare(sql).bind(key))); } catch (_) {}
 }
 
 async function parseRequestParams(request) {
@@ -1435,6 +1472,7 @@ const ERROR_TEXT = {
   redirect_uri_in_use: ["这是 fucf 自己的应用，登录要用到现有的回调地址：可以添加，不能去掉。", "This is one of fucf's own apps, and signing in uses the redirect URIs it has: more can be added, none taken away."],
   last_admin: ["至少要保留一位管理员。", "At least one administrator must remain."],
   invalid_code: ["验证码不对，或已经用过。", "That code is wrong or was already used."],
+  password_tries: ["密码错误次数太多，请 15 分钟后再试，或者用别的方式登录。", "Too many wrong passwords. Try again in 15 minutes, or sign in another way."],
   mfa_locked: ["错误次数太多，请 15 分钟后再试。", "Too many wrong tries. Try again in 15 minutes."],
   method_not_allowed: ["这个应用不接受这种验证方式。", "This app does not take that way of confirming."],
   login_method_not_allowed: ["这个应用要求用下面的方式登录。", "This app asks you to sign in one of the ways below."],
@@ -2349,7 +2387,7 @@ async function handleAdminApi(request, env, url) {
     }
     case "user-reset-mfa": {
       await db.prepare("UPDATE users SET totp_secret = NULL, totp_enabled = 0, backup_codes = '[]', mfa_always = 0, updated_at = ? WHERE id = ?").bind(now, id).run();
-      await env.AUTH_KV.delete("mfa_fail:" + id);
+      await triedRight(env, mfaTries(id), true);
       return jsonResponse({ ok: true });
     }
     // a user's addresses: an administrator marks one verified or not, adds
@@ -3183,16 +3221,7 @@ async function hashBackupCodes(codes) {
   return out;
 }
 
-async function mfaLocked(env, userId) {
-  const f = await env.AUTH_KV.get("mfa_fail:" + userId, { type: "json" });
-  return !!(f && f.n >= MFA_FREE_TRIES);
-}
-
-async function mfaFailed(env, userId) {
-  const f = (await env.AUTH_KV.get("mfa_fail:" + userId, { type: "json" })) || { n: 0 };
-  f.n += 1;
-  await env.AUTH_KV.put("mfa_fail:" + userId, JSON.stringify(f), { expirationTtl: MFA_LOCK_TTL });
-}
+const mfaTries = (userId) => [["mfa:" + userId, MFA_FREE_TRIES]];
 
 // A code from the user's authenticator app (each time step only once) or
 // one of their backup codes (each only once). True when it fits.
@@ -3203,6 +3232,8 @@ async function checkCode(env, user, method, code) {
     if (step < 0) return false;
     const last = Number((await env.AUTH_KV.get("totp_last:" + user.id)) || -1);
     if (step <= last) return false;
+    // (once, also for the same code sent twice at the same moment)
+    if (!(await consumeSingleUseToken(env, `totp:${user.id}:${step}`, 120))) return false;
     await env.AUTH_KV.put("totp_last:" + user.id, String(step), { expirationTtl: 120 });
     return true;
   }
@@ -3212,9 +3243,9 @@ async function checkCode(env, user, method, code) {
     const i = codes.findIndex((x) => timingSafeEqual(x, h));
     if (i < 0 || !normalizeBackup(code)) return false;
     codes.splice(i, 1);
-    await env.AUTH_DB.prepare("UPDATE users SET backup_codes = ?, updated_at = ? WHERE id = ?")
-      .bind(JSON.stringify(codes), Math.floor(Date.now() / 1000), user.id).run();
-    return true;
+    const r = await env.AUTH_DB.prepare("UPDATE users SET backup_codes = ?, updated_at = ? WHERE id = ? AND backup_codes = ?")
+      .bind(JSON.stringify(codes), Math.floor(Date.now() / 1000), user.id, user.backup_codes).run();
+    return !!(r && r.meta && r.meta.changes);
   }
   if (method === "password") {
     return !!user.password_hash && (await verifyPassword(String(code || ""), user.password_hash));
@@ -3225,14 +3256,11 @@ async function checkCode(env, user, method, code) {
 // Either the user's authenticator code or a backup code: what /account asks
 // before turning the second step off or making new backup codes.
 async function checkAnyCode(env, user, code) {
-  if (await mfaLocked(env, user.id)) return "mfa_locked";
+  if (!(await mayTry(env, mfaTries(user.id), MFA_LOCK_TTL))) return "mfa_locked";
   const c = String(code || "").trim();
   const ok = /^\d{6}$/.test(c.replace(/\s/g, "")) ? await checkCode(env, user, "totp", c) : await checkCode(env, user, "backup", c);
-  if (!ok) {
-    await mfaFailed(env, user.id);
-    return "invalid_code";
-  }
-  await env.AUTH_KV.delete("mfa_fail:" + user.id);
+  if (!ok) return "invalid_code";
+  await triedRight(env, mfaTries(user.id), true);
   return null;
 }
 
@@ -3310,13 +3338,12 @@ async function handleMfaVerify(request, env, url) {
   if (!["totp", "backup", "password"].includes(method) || !p.taken.includes(method)) {
     return jsonResponse({ error: "method_not_allowed" }, 400);
   }
-  if (await mfaLocked(env, user.id)) return jsonResponse({ error: "mfa_locked" }, 429);
+  if (!(await mayTry(env, mfaTries(user.id), MFA_LOCK_TTL))) return jsonResponse({ error: "mfa_locked" }, 429);
   const ok = await checkCode(env, user, method, method === "password" ? body.password : body.code);
   if (!ok) {
-    await mfaFailed(env, user.id);
     return jsonResponse({ error: method === "password" ? "Invalid credentials" : "invalid_code" }, 401);
   }
-  await env.AUTH_KV.delete("mfa_fail:" + user.id);
+  await triedRight(env, mfaTries(user.id), true);
   await markMfa(env, session, method, request);
   return jsonResponse({ ok: true, redirect: "/authorize?pending=" + encodeURIComponent(String(body.pending_id)) });
 }
@@ -3393,17 +3420,14 @@ async function handleTotpConfirm(request, env, url) {
   if (Number(user.totp_enabled) === 1) return jsonResponse({ error: "totp_already_enabled" }, 409);
   const setup = await env.AUTH_KV.get("totp_setup:" + user.id, { type: "json" });
   if (!setup) return jsonResponse({ error: "invalid_challenge" }, 400);
-  if (await mfaLocked(env, user.id)) return jsonResponse({ error: "mfa_locked" }, 429);
+  if (!(await mayTry(env, mfaTries(user.id), MFA_LOCK_TTL))) return jsonResponse({ error: "mfa_locked" }, 429);
   const step = await totpStep(setup.secret, body.code, Math.floor(Date.now() / 1000));
-  if (step < 0) {
-    await mfaFailed(env, user.id);
-    return jsonResponse({ error: "invalid_code" }, 401);
-  }
+  if (step < 0) return jsonResponse({ error: "invalid_code" }, 401);
   const codes = newBackupCodes();
   await env.AUTH_DB.prepare("UPDATE users SET totp_secret = ?, totp_enabled = 1, backup_codes = ?, updated_at = ? WHERE id = ?")
     .bind(setup.secret, JSON.stringify(await hashBackupCodes(codes)), Math.floor(Date.now() / 1000), user.id).run();
   await env.AUTH_KV.delete("totp_setup:" + user.id);
-  await env.AUTH_KV.delete("mfa_fail:" + user.id);
+  await triedRight(env, mfaTries(user.id), true);
   await env.AUTH_KV.put("totp_last:" + user.id, String(step), { expirationTtl: 120 });
   await markMfa(env, session, "totp", request);
   const pendingId = String(body.pending_id || "");
@@ -3775,6 +3799,8 @@ async function issueAuthCodeAndRedirect(request, env, pending, session) {
   return Response.redirect(redir.toString(), 302);
 }
 
+const PARAM_MAX = 4096;
+
 async function handleAuthorize(request, env, url) {
   const sp = url.searchParams;
   let pendingId = sp.get("pending");
@@ -3804,6 +3830,10 @@ async function handleAuthorize(request, env, url) {
 
     if (!clientId || !redirectUri) {
       return jsonResponse({ error: "invalid_request", error_description: "client_id and redirect_uri are required" }, 400);
+    }
+    // (what is kept while the visitor signs in has to stay small)
+    if ([state, nonce, scope, codeChallenge, prompt, codeChallengeMethod].some((v) => v.length > PARAM_MAX)) {
+      return jsonResponse({ error: "invalid_request", error_description: `a parameter is longer than ${PARAM_MAX} characters` }, 400);
     }
     const client = await env.AUTH_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").bind(clientId).first();
     if (!client) {
@@ -4538,6 +4568,7 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
     if (url.searchParams.get("link") === "1") return ownPageStopped(request, env, url, session, ruled, "/account", true);
     links = false;
   }
+  if (returnTo.length > PARAM_MAX) return jsonResponse({ error: "invalid_request" }, 400);
   await env.AUTH_KV.put(
     "oauth_state:" + state,
     JSON.stringify({
@@ -4763,6 +4794,15 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
 
 // ---- Local Password, Register, Account, Logout ----
 
+// wrong passwords in a quarter of an hour: from one address (an IPv6 /64), and for one account
+const PW_TRIES_ADDRESS = 20, PW_TRIES_ACCOUNT = 100, PW_TRIES_SECONDS = 900;
+
+let nobodys = null;
+function nobodysHash() {
+  nobodys = nobodys || hashPassword(randomToken(18));
+  return nobodys;
+}
+
 async function handlePasswordLogin(request, env, url) {
   const body = await parseRequestParams(request);
   const identifier = String(body.identifier || "").trim().toLowerCase();
@@ -4771,12 +4811,15 @@ async function handlePasswordLogin(request, env, url) {
   const { once, error } = await onceFor(env, body.once, body.return_to);
   if (error) return error;
 
+  const limits = [["pw@" + addressKey(requestIp(request)), PW_TRIES_ADDRESS], ["pw:" + (await sha256Hex(identifier)), PW_TRIES_ACCOUNT]];
+  if (!(await mayTry(env, limits, PW_TRIES_SECONDS))) return jsonResponse({ error: "password_tries" }, 429);
   const user = await env.AUTH_DB.prepare(
     "SELECT * FROM users WHERE lower(email) = ? OR lower(username) = ?"
   ).bind(identifier, identifier).first();
-  if (!user || !(await verifyPassword(password, user.password_hash))) {
-    return jsonResponse({ error: "Invalid credentials" }, 401);
-  }
+  // (an account that is not there, or has no password, takes as long to answer)
+  const right = await verifyPassword(password, (user && user.password_hash) || (await nobodysHash()));
+  if (!user || !user.password_hash || !right) return jsonResponse({ error: "Invalid credentials" }, 401);
+  await triedRight(env, limits);
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(body.return_to, "/account") },
     200,

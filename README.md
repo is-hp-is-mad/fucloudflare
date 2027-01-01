@@ -325,6 +325,9 @@ zones 与 dns_records 的路径和字段与 Cloudflare 兼容；其余资源是�
   `cf.waf.credential_check.password_leaked`（登录请求的密码在泄露密码表里，见"泄露凭据检测"）
   `fcf.signed_url.valid` `fcf.signed_url.expired`（链接带的签名有效 / 已过期，见"签名 URL"）
   `fcf.bot.ai_crawler` `fcf.bot.ai_crawler.purpose`（是不是名单里的 AI 爬虫、它的用途，见"AI 爬虫控制"）
+- `http.request.uri.path`（以及 `http.request.uri`、`http.request.full_uri` 里的路径）是规范化之后的路径，和 Cloudflare 一样：字母、数字和 `-._~` 的转义解开，其他转义统一成大写，
+  `\` 当 `/`，连着的 `//` 合成一个。所以写 `/admin` 的规则对 `/%61dmin`、`//admin` 同样有效。限速的 `path` 和 Worker 路由也按这个比较。
+  访客原样发来的用 `raw.http.request.uri.path`、`raw.http.request.uri`、`raw.http.request.full_uri`，源站和 Worker 收到的也是原样的。
 - 运算符：`eq ne contains matches wildcard in lt le gt ge`（及 `== != ~ < <= > >=`），`and or not`（及 `&& || !`）
 - 通配符只在 `wildcard`（不分大小写）和 `strict wildcard`（分大小写）里有效，和 Cloudflare 一样：`*` 代表任意文字（包括 `/`），要匹配整个值，
   如 `http.request.uri.path wildcard "/api/rpc2/*"`；不能连写两个 `*`，星号本身写 `\*`。`eq`、`in`、`contains`、`starts_with` 里的 `*` 就是一个星号，
@@ -536,6 +539,7 @@ User-Agent 谁都能写，所以这不是防爬手段：大量抓页面的交给
 
 fucf 自己的登录不用写规则，每次都要先点一下人机验证（源码 `src/edge/signin.rs`）：面板的密码登录，内置认证服务的密码登录、注册、扫码登录和授权码登录。通行密钥、单点登录、API 令牌、登录的第二步和 App 用的 OAuth 接口不问。
 自己写的 `managed_challenge` 规则命中同一个请求时只按那条规则问，`js_challenge` 规则则由这次验证一并算过，不会问两次；认证服务的主机上，`skip` 规则可以放行。直接连管理接口端口（不经过边缘）的没有验证。
+登录服务自己还会数次数：同一地址（IPv6 按 /64）15 分钟内输错 20 次密码、同一账号 100 次，第二步的码错 5 次，就要等；同一地址每分钟最多开始 120 次登录。
 关闭：系统设置的“登录验证”，或 `PATCH /client/v4/system/settings {"sign_in_check": "off"}`。
 
 ### DNS 响应限速与内核层封禁
@@ -566,6 +570,8 @@ fucf 自己的登录不用写规则，每次都要先点一下人机验证（源
 
 - 网段的阈值是来源的 `--ddos-prefix-factor` 倍（默认 10）。阈值写 0 关掉那一项，倍数写 0 不按网段数，`--ddos false` 整个关掉。
   默认值按"大型 NAT 出口、整栋办公楼共用一个地址也碰不到"来定：浏览器对一个网站只开几条连接，每秒 5 万个包相当于一个地址用 HTTP/3 上传约 500 Mbit/s。
+- 同一来源在一个监听端口上最多同时开着 2048 条连接，端口的 20000 个位置占了一半以后是 256 条（HTTP/3 是这些数的四分之一，共 4096 个位置），网段是来源的 4 倍；
+  超出的新连接直接关掉，不算封禁。另外留 500 个位置给机群节点和 `--ddos-allow` 里的地址。HTTP/2、HTTP/3 连接 3 分钟没有请求就结束，访客 5 分钟不读收到的内容也结束。
 - 一个窗口内达到阈值就封禁 `--ddos-ban` 秒（默认 600），同一来源再犯每次翻倍，最长 `--ddos-ban-max` 秒（默认 86400）；最后一次封禁结束这么久之后就忘掉它，重新从 600 秒算。
   被封的来源新连接直接关掉、UDP 包直接丢掉，已有的连接不动。封禁只在本节点、只在内存里，进程重启就没了。
 - UDP 的来源地址能伪造，所以由两项 UDP 指标触发的封禁只挡 UDP（浏览器会从 HTTP/3 退回 TCP），由 TCP 指标触发的才两样都挡。
@@ -1283,7 +1289,8 @@ Cursor（`~/.cursor/mcp.json` 或项目里的 `.cursor/mcp.json`）可以直接�
 
 - 拆字段：路径、每个查询参数（名和值）、请求头，正文按 `Content-Type` 拆：urlencoded 和 multipart 表单的每个字段
   （上传文件的文件名算字段，内容算文本）、JSON 里的每个字符串（键也算；超过 1 MiB 只读到的前面部分也照样拆）、其他当一整段文本。
-  二进制正文（前 4 KiB 里有 NUL 字节或不是 UTF-8：图片、压缩包、protobuf 等）不看。`Content-Type` 和内容对得上才照它的说法读；
+  二进制正文（前 4 KiB 里有 NUL 字节或不是 UTF-8：图片、压缩包、protobuf 等）不看，但声明是表单或 JSON 的照样看里面能读的部分；
+  `Content-Encoding` 压缩过的（gzip、deflate、br、zstd）先解开再看，UTF-16 的先转码。不论什么请求方法，有正文就看。`Content-Type` 和内容对得上才照它的说法读；
   没有类型，或者内容和类型对不上（声称 JSON 却不像 JSON、声称图片却是文本），就以 `{` 或 `[` 开头当 JSON，像 `a=b&c=d` 当表单，其余当文本，
   因为源站可能不管类型照样这么读。
 - 识别：大多数规则不是关键词表，而是按值会被塞进去的地方去读，看攻击需要的结构在不在。

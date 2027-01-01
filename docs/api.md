@@ -574,6 +574,13 @@ matches wildcard in {…} and or not`. `ip.src in $name` asks an IP list (see [I
 A rule holds at most 32 regexes (`matches`), and those in all rules and snippets of one user's zones take at
 most 8 MiB compiled (a common one takes some 10 to 60 KiB; `{n,m}` repeats and `\w` take more).
 
+`http.request.uri.path`, and the path in `http.request.uri` and `http.request.full_uri`, is the path in its
+normal form, as Cloudflare's rules see it: escapes of letters, digits and `-._~` are decoded, other escapes are in
+capitals, `\` is `/`, and `//` is one `/`. So a rule on `/admin` holds for `/%61dmin` and `//admin` too. Rate
+limits by `path` and Worker routes compare the same form. `raw.http.request.uri.path`,
+`raw.http.request.uri` and `raw.http.request.full_uri` are what the visitor sent, which is also what the origin
+and a Worker get.
+
 The panel's own host name is not under the zone's rules, so that no rule can lock its owner out. One endpoint
 is the exception: a rule that challenges (`js_challenge`, `managed_challenge`) and matches the panel's host and
 `/client/v4/auth/login` asks for the human check before a sign-in with a password. Every other action is
@@ -757,6 +764,13 @@ without the edge, has no check, nor does a `fetch()` of a Worker of this fleet t
 firewall rule sees those either).
 
 It is on until `PATCH /system/settings` `{"sign_in_check": "off"}`; `GET /auth/status` says whether it is.
+
+Apart from the check, and whether it is on or not, tries are counted at the auth service. Passwords: 20 wrong ones
+in 15 minutes from one address (an IPv6 /64), 100 for one account (`password_tries`, 429). Codes of the second
+step: 5 for one account (`mfa_locked`). Sign-ins begun (`GET /authorize`, `GET /login/oauth/{provider}`,
+`POST /login/passkey/begin`), for each of which the service keeps something for a while: 120 a minute from one
+address at one node, then 429 with `Retry-After`. `state`, `nonce` and the other parameters of `/authorize` have
+at most 4096 characters.
 
 A challenged request that is not a page load (`Sec-Fetch-Mode` other than `navigate`, or an `Accept`
 without `text/html`) gets JSON rather than a page:
@@ -1014,6 +1028,12 @@ that measure off, a factor of 0 the prefixes; `--ddos false` (`FUCF_DDOS`) switc
 off. The defaults are meant never to hit a carrier-grade NAT address or a big office: browsers open
 a handful of connections per site, and 50000 datagrams a second is an HTTP/3 upload of about
 500 Mbit/s.
+
+One source may also hold at most 2048 connections open at a time at a listener, 256 once half of the
+listener's 20000 places are taken (HTTP/3: a quarter of that, of 4096 places), and a prefix four times as many. One
+more is closed; nobody is banned for it. 500 places are kept for the nodes of the fleet and what `--ddos-allow`
+lists. An HTTP/2 or HTTP/3 connection without a request for 3 minutes is ended, and so is one whose visitor reads
+nothing of its answer for 5 minutes.
 
 A source or prefix that reaches a threshold within one window is banned for `--ddos-ban` seconds
 (600); each further ban of it lasts twice as long, up to `--ddos-ban-max` (86400), and a source is
@@ -2208,6 +2228,7 @@ A rate limit's clients:
   with their case. Several make one key: `["ip", "path"]` counts each address on each path apart.
   A request without the header or cookie counts under an empty value, so all such requests share
   one count; add `ip` to keep them apart. `asn` and `country` need the GeoIP databases.
+  `ip` is the IPv4 address or the IPv6 /64 (one visitor has a whole /64 to choose from).
 - `status_codes` (at most 20, 100 to 599, as numbers or strings): only requests answered with one of
   these count (`[401, 403]` against password guessing). They are counted once the answer is there,
   so the client that goes over is stopped from its next request on. Empty: every matching request.
