@@ -20,6 +20,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::DuplexStream;
+use super::room::{Place, Places};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
@@ -45,7 +46,7 @@ const MAX_SOCKETS: usize = 64;
 
 /// Invocations that keep WebSockets of their own open: half of those there
 /// may be at a time, so that a node still answers requests.
-static TAKEN: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new((super::max_concurrent_workers() / 2).max(8))));
+static TAKEN: LazyLock<Places> = LazyLock::new(|| Places::new((super::max_concurrent_workers() / 2).max(8)));
 
 pub(super) fn pipe() -> (DuplexStream, DuplexStream) {
     tokio::io::duplex(PIPE)
@@ -85,7 +86,7 @@ impl Drop for Task {
 /// What an invocation has of them.
 pub(super) struct Sockets {
     all: Vec<Socket>,
-    slot: Option<OwnedSemaphorePermit>,
+    slot: Option<Place>,
     /// Room for what waits for the script (see [`INBOXES_KIB`]).
     room: Arc<Semaphore>,
 }
@@ -219,7 +220,7 @@ pub(super) fn host_socket_open(_: &JsValue, args: &[JsValue], ctx: &mut Context)
     STATE.with_borrow_mut(|s| {
         let s = s.as_mut().ok_or_else(|| throw("no worker state"))?;
         if s.ops.sockets.slot.is_none() {
-            s.ops.sockets.slot = Some(TAKEN.clone().try_acquire_owned().map_err(|_| throw("too many WebSockets are open in Workers of this node"))?);
+            s.ops.sockets.slot = Some(TAKEN.take_now(&s.whose(), &s.name).ok_or_else(|| throw("too many WebSockets are open in Workers of this node"))?);
         }
         let (events, room) = (s.ops.events(), s.ops.sockets.room.clone());
         let slot = s.ops.sockets.all.get_mut(id).ok_or_else(|| throw("unknown WebSocket"))?;

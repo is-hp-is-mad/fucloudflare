@@ -72,6 +72,7 @@ pub mod webanalytics;
 pub mod widget;
 pub mod workercache;
 
+use crate::workers::room::{Reading, Whose, NO_ROOM};
 use crate::expr::ReqInfo;
 use crate::store::{Snapshot, Store, ZoneSnap};
 use bytes::Bytes;
@@ -217,13 +218,14 @@ fn fill_permit(bytes: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
     budget.clone().try_acquire_many_owned(kib).ok()
 }
 
-/// A body that holds a share of the fill budget until it is dropped.
-struct Holding {
+/// A body that holds a share of a budget (that of the fills, of the images)
+/// until it is dropped.
+struct Holding<P = tokio::sync::OwnedSemaphorePermit> {
     inner: Body,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: P,
 }
 
-impl hyper::body::Body for Holding {
+impl<P: Unpin> hyper::body::Body for Holding<P> {
     type Data = Bytes;
     type Error = BoxError;
 
@@ -601,7 +603,8 @@ fn zh(en: &str) -> Option<&'static str> {
         "the worker script for this route failed" => "这条路由的 Worker 脚本运行出错。",
         "the Worker answered with a WebSocket, and none was asked for" => "这个 Worker 回的是 WebSocket 连接，而这次访问没有要求建立 WebSocket。",
         "too many concurrent worker executions" => "同时运行的 Worker 太多。",
-        "worker runtime shutting down" => "Worker 运行时正在关闭。",
+        "too many Workers calling one another" => "Worker 之间互相调用的层数太多。",
+        NO_ROOM => "这个节点现在没有内存存放这个请求体，请稍后再试。",
         "maximum internal forwarding hops exceeded" | "this request already passed through this edge" => "请求在边缘节点之间形成了循环。",
         "this edge node has used up its traffic allowance" => "这个边缘节点本期的流量额度已用完。",
         "You are being rate limited." => "你的请求过于频繁，已被限速。",
@@ -1013,7 +1016,13 @@ fn repeatable(method: &Method) -> bool {
 /// cache and most small answers send) is handed back as it is, not copied:
 /// the same allocation, which is what crate::edge::compress knows a cached
 /// copy by.
-async fn collect_limited(mut body: Body, limit: usize) -> Result<Bytes, String> {
+async fn collect_limited(body: Body, limit: usize) -> Result<Bytes, String> {
+    collect_within(body, limit, None).await
+}
+
+/// The same for a Worker, out of the memory there is for those
+/// ([`crate::workers::room`]).
+async fn collect_within(mut body: Body, limit: usize, reading: Option<Reading>) -> Result<Bytes, String> {
     let mut first: Option<Bytes> = None;
     let mut buf = bytes::BytesMut::new();
     while let Some(frame) = body.frame().await {
@@ -1021,6 +1030,9 @@ async fn collect_limited(mut body: Body, limit: usize) -> Result<Bytes, String> 
             let held = first.as_ref().map_or(0, Bytes::len) + buf.len();
             if held + data.len() > limit {
                 return Err("body too large".into());
+            }
+            if let Some(reading) = &reading {
+                reading.more(data.len()).await?;
             }
             match first.take() {
                 None if buf.is_empty() => first = Some(data),
@@ -1032,7 +1044,11 @@ async fn collect_limited(mut body: Body, limit: usize) -> Result<Bytes, String> 
             }
         }
     }
-    Ok(first.unwrap_or_else(|| buf.freeze()))
+    let all = first.unwrap_or_else(|| buf.freeze());
+    Ok(match reading {
+        Some(reading) => reading.done(all),
+        None => all,
+    })
 }
 
 /// What is known of the TLS session a request came in on.
@@ -1624,6 +1640,18 @@ impl ReqBody {
             ReqBody::Stream(s) => s,
         }
     }
+    /// What a Worker is given of a visitor's request.
+    async fn collect_for(self, script: &crate::items::WorkerScript) -> Result<Bytes, EdgeError> {
+        let whose = Whose::of(&script.name, script.owner.as_deref());
+        match self {
+            ReqBody::Buffered(b) => Ok(b),
+            ReqBody::Stream(s) => collect_within(s, WORKER_BODY_LIMIT, Some(Reading::new(&whose))).await.map_err(|why| match why.as_str() {
+                NO_ROOM => EdgeError::new(503, "Worker busy", NO_ROOM),
+                _ => EdgeError::new(413, "Payload too large", "request body too large or interrupted"),
+            }),
+        }
+    }
+
     async fn collect(self, limit: usize) -> Result<Bytes, EdgeError> {
         match self {
             ReqBody::Buffered(b) => Ok(b),
@@ -1635,12 +1663,38 @@ impl ReqBody {
 }
 
 /// The Worker making a subrequest (see [`Edge::subrequest_stream`]): its name
-/// (empty for none) and how many Workers ran it through `fetch()`.
+/// (empty for none: the node itself), the account it belongs to (`None`: the
+/// administrators') and how many Workers ran it through `fetch()`.
 #[derive(Debug, Clone, Copy)]
 pub struct Caller<'a> {
     pub script: &'a str,
+    pub owner: Option<&'a str>,
     pub depth: u8,
 }
+
+impl Caller<'_> {
+    /// Is `zone` another account's than this Worker?
+    fn is_a_stranger_to(&self, zone: &ZoneSnap) -> bool {
+        !self.script.is_empty() && self.owner != zone.zone.owner.as_deref()
+    }
+
+    /// The address an account's Workers have at another account's site: one
+    /// of their own, the same each time, so that its limits count them
+    /// together. Not the visitor's: whom a site lets in by address is not for
+    /// somebody else's Worker to borrow.
+    fn address(&self) -> IpAddr {
+        let digest = ring::digest::digest(&ring::digest::SHA256, format!("worker of {}", self.owner.unwrap_or_default()).as_bytes());
+        let mut at = [0u8; 16];
+        at[0] = 0xfd;
+        at[1..8].copy_from_slice(&digest.as_ref()[..7]);
+        at[15] = 1;
+        IpAddr::from(at)
+    }
+}
+
+/// On a request that a Worker makes at the front door ([`Edge::at_the_front_door`]): how many Workers ran before it.
+#[derive(Clone, Copy)]
+struct ByWorker(u8);
 
 /// A request on its way to the cache / origin.
 pub struct Outgoing {
@@ -3127,7 +3181,7 @@ impl Edge {
         headers: Vec<(String, String)>,
         body: Bytes,
     ) -> Result<(u16, Vec<(String, String)>, Bytes), String> {
-        let resp = self.subrequest_stream(snap, parent, Caller { script: "", depth: 0 }, method, url, headers, ReqBody::Buffered(body)).await?;
+        let resp = self.subrequest_stream(snap, parent, Caller { script: "", owner: None, depth: 0 }, method, url, headers, ReqBody::Buffered(body)).await?;
         let (parts, body) = resp.into_parts();
         let data = collect_limited(body, WORKER_BODY_LIMIT).await.map_err(|e| format!("reading response body: {e}"))?;
         Ok((parts.status.as_u16(), worker_pairs(&parts.headers), data))
@@ -3163,7 +3217,7 @@ impl Edge {
     /// is for the one who asks.
     pub(crate) fn guards(&self, snap: &Snapshot, url: &str) -> bool {
         let Ok(uri) = url.parse::<hyper::Uri>() else { return true };
-        let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+        let host = uri.host().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
         snap.edge_zone(&host).is_some_and(|zone| access::guards(zone, &host, uri.path()))
     }
 
@@ -3186,7 +3240,8 @@ impl Edge {
             Some("http") => false,
             _ => return Err(format!("unsupported URL '{url}': only http(s) is allowed")),
         };
-        let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+        // (`example.com.` is `example.com`)
+        let host = uri.host().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
         let mut map = header_map(&headers);
         map.remove(header::CONTENT_LENGTH);
         let info = ReqInfo {
@@ -3218,6 +3273,9 @@ impl Edge {
             }
         }
         let zone = snap.edge_zone(&host);
+        if zone.is_some_and(|zone| caller.is_a_stranger_to(zone)) {
+            return self.at_the_front_door(caller, info, map, body, on_upgrade).await;
+        }
         // Access holds here as at the front door: a Worker of any zone reaches
         // what an application guards only with its own visitor's session, and
         // the identity it would claim to the origin is the one Access found
@@ -3225,10 +3283,11 @@ impl Edge {
         let mut stopped = None;
         if let Some(zone) = zone {
             let parent_headers = header_map(&parent.headers);
-            match access::gate_subrequest(snap, zone, &host, &info.path, &map, &parent_headers, access::From { ip: parent.ip, country: &parent.country }) {
+            match access::gate_subrequest(snap, zone, &host, &info.path, &map, &parent_headers, &parent.access, access::From { ip: parent.ip, country: &parent.country }) {
                 access::Gate::Stop(resp) => stopped = Some(resp),
                 access::Gate::Signed(who) => {
                     access::to_origin(&mut map, Some(&who));
+                    info.access = who.session.clone();
                     on_upgrade = on_upgrade.map(|c| access::hold(self, c, &who));
                 }
                 access::Gate::Open => access::to_origin(&mut map, None),
@@ -3247,7 +3306,7 @@ impl Edge {
                     return Err(format!("{url}: its Worker runs on the fleet's full nodes only"));
                 }
                 info.headers = worker_pairs(&map);
-                let body = body.collect(WORKER_BODY_LIMIT).await.map_err(|e| e.detail.to_string())?;
+                let body = body.collect_for(&script).await.map_err(|e| e.detail.to_string())?;
                 crate::workers::run_at(self.clone(), snap.clone(), script, info, body, caller.depth + 1)
                     .await
                     .map_err(|e| format!("{} {}: {}", e.status, e.title, e.detail))?
@@ -3285,7 +3344,8 @@ impl Edge {
                     h2: false,
                     h2_offer: false,
                     block_private_ips,
-                    block_fleet: false,
+                    // (what runs on the fleet's own machines beside the sites is the administrators')
+                    block_fleet: caller.owner.is_some(),
                     relay: Vec::new(),
                     upper_tier: false,
                 };
@@ -3329,6 +3389,62 @@ impl Edge {
             }
         };
         Ok(resp)
+    }
+
+    /// What a Worker's `fetch()` of another account's site gets: what any
+    /// client on the internet would, through all that the site's owner put
+    /// before it (firewall rules, limits, the human check, client
+    /// certificates, Access), and with no say in what its cache keeps.
+    /// Boxed: that site may be a Worker that fetches in turn.
+    fn at_the_front_door<'a>(
+        self: &Arc<Self>,
+        caller: Caller<'a>,
+        info: ReqInfo,
+        mut headers: HeaderMap,
+        body: ReqBody,
+        on_upgrade: Option<websocket::ClientSide>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Response<Body>, String>> + Send + 'a>> {
+        let edge = self.clone();
+        let (ip, depth) = (caller.address(), caller.depth + 1);
+        Box::pin(async move {
+            let started = Instant::now();
+            for name in crate::workers::CLIENT_CLAIMS {
+                headers.remove(*name);
+            }
+            if on_upgrade.is_none() {
+                strip_hop_by_hop(&mut headers);
+            }
+            headers.insert(header::HOST, HeaderValue::from_str(&info.host).map_err(|e| e.to_string())?);
+            if let ReqBody::Buffered(b) = &body {
+                if !b.is_empty() {
+                    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(b.len()));
+                }
+            }
+            let mut req = Request::new(body.into_body());
+            *req.method_mut() = Method::from_bytes(info.method.as_bytes()).map_err(|_| "invalid method".to_string())?;
+            *req.uri_mut() = info.uri().parse().map_err(|_| "invalid URL path".to_string())?;
+            *req.headers_mut() = headers;
+            req.extensions_mut().insert(ByWorker(depth));
+            if let Some(side) = on_upgrade {
+                websocket::joined_by(&mut req, side)?;
+            }
+            let (lang, ray) = (Lang::from_headers(req.headers()), uuid::Uuid::new_v4().simple().to_string()[..16].to_string());
+            let mut seen = None;
+            let mut resp = match edge.clone().process(ip, info.ssl, req, &ray, &mut seen).await {
+                Ok(resp) => resp,
+                Err(e) if e.status == HANG_UP => return Err("Network connection lost.".into()),
+                Err(e) => {
+                    let ctx = PageCtx { hop: e.hop(), host: info.host.clone(), here: edge.here(), reason: e.origin.map(|f| f.reason), lang };
+                    errpages::mark(page(e.status, e.title, &e.public_detail(), &ray, &ctx), errpages::Kind::of(&e))
+                }
+            };
+            if let Some(seen) = &seen {
+                reqlog::record(&edge, seen, &ray, ip, hyper::Version::HTTP_11, &resp, started.elapsed());
+            }
+            resp.headers_mut().remove("cache-tag");
+            proxy::strip_stamped(&mut resp);
+            Ok(resp)
+        })
     }
 
     /// A TCP connection for a Worker's `connect()` (crate::workers::tcp): not
@@ -3454,7 +3570,7 @@ impl Edge {
             headers: pairs,
             ..Default::default()
         };
-        let script = Self::worker_of_subrequest(&snap, zone, &info, &Caller { script: "", depth: 0 })?;
+        let script = Self::worker_of_subrequest(&snap, zone, &info, &Caller { script: "", owner: None, depth: 0 })?;
         if self.secrets_elsewhere() && crate::withheld::worker_needs_full_node(&script) {
             return None;
         }
@@ -3998,6 +4114,7 @@ impl Edge {
                 access::Gate::Stop(resp) => return Ok(resp),
                 access::Gate::Signed(who) => {
                     access::to_origin(&mut headers, Some(&who));
+                    info.access = who.session.clone();
                     on_upgrade = on_upgrade.map(|c| access::hold(&self, c, &who));
                 }
                 access::Gate::Open => access::to_origin(&mut headers, None),
@@ -4130,6 +4247,7 @@ impl Edge {
                 access::Gate::Stop(resp) => return Ok(resp),
                 access::Gate::Signed(who) => {
                     access::to_origin(&mut headers, Some(&who));
+                    info.access = who.session.clone();
                     on_upgrade = on_upgrade.map(|c| access::hold(&self, c, &who));
                 }
                 access::Gate::Open => access::to_origin(&mut headers, None),
@@ -4247,7 +4365,7 @@ impl Edge {
                 if self.secrets_elsewhere() && crate::withheld::worker_needs_full_node(script) {
                     return Err(EdgeError::new(502, "Worker unavailable here", "this Worker runs on the fleet's full nodes only"));
                 }
-                let body = body.collect(WORKER_BODY_LIMIT).await?;
+                let body = body.collect_for(script).await?;
                 info.headers = worker_pairs(&headers);
                 info.ray = ray.to_string();
                 if workercache::on(script) && !cdn_cgi && robots_head.is_none() && on_upgrade.is_none() {
@@ -4374,6 +4492,7 @@ impl Edge {
             query: req.uri().query().unwrap_or("").to_string(),
             headers: header_pairs(req.headers()),
             ja4: req.extensions().get::<TlsInfo>().map(|t| t.ja4.clone()).unwrap_or_default(),
+            workers_before: req.extensions().get::<ByWorker>().map_or(0, |by| by.0),
             client_cert_verified: mtls::verified(req.extensions()),
             protocol: match req.version() {
                 hyper::Version::HTTP_3 => "HTTP/3",

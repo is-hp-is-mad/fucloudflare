@@ -1185,3 +1185,91 @@ async fn a_cookie_holds_only_what_was_opened_with_the_same_sign_in() {
     assert_eq!((status(&both, "/admin").await, status(&other, "/second").await), (401, 200));
     assert!(claims_of(&both)["aud"].to_string().contains(&admin));
 }
+
+/// The site of an account of its own, behind Access: whoever runs it hears
+/// who somebody is once they said so, and then their address, not who they
+/// are at the provider; nothing of it opens another application.
+#[tokio::test]
+async fn an_accounts_own_site_hears_who_visits_it_only_from_those_who_say_so() {
+    let (env, p, app_id) = setup_access(admin_app()).await;
+    env.store.give_zone(&env.zone, "u-tenant");
+    let begin = async |email: &str, more: &str| {
+        let (authorize, flow) = start(&env, "example.com", "/admin/page").await;
+        let code = format!("code-{}", uuid::Uuid::new_v4().simple());
+        p.issue(&code, json!({ "access_token": "at", "id_token": p.id_token(&p.claims(&query_of(&authorize, "nonce"), email)) }), &query_of(&authorize, "code_challenge"));
+        let path = format!("/cdn-cgi/access/callback?code={code}&state={}", percent_encoding::utf8_percent_encode(&query_of(&authorize, "state"), percent_encoding::NON_ALPHANUMERIC));
+        send(&env, "GET", TEAM, &path, &format!("Cookie: {flow}{more}\r\n"), "").await
+    };
+    let r = begin("alice@example.com", "").await;
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert!(r.body.contains("<b>example.com</b>") && r.body.contains("<b>alice@example.com</b>") && !r.body.contains("authorized?grant="), "{}", r.body);
+    let yes = r.body.split("href=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert!(yes.starts_with("/cdn-cgi/access/consent?request="), "{yes}");
+    assert_eq!(get(&env, "example.com", &yes).await.status, 404, "only on the team host");
+    assert_eq!(get(&env, TEAM, "/cdn-cgi/access/consent?request=made-up").await.status, 400);
+    let r = get(&env, TEAM, &yes).await;
+    assert_eq!(r.status, 302, "{}", r.body);
+    let remembered = set_cookies(&r).into_iter().find(|c| c.starts_with("fucf_access_ok_")).expect("remembered");
+    let remembered = remembered.split(';').next().unwrap().to_string();
+    let (_, back) = split_url(r.header("location").unwrap());
+    let session = cookie_set(&get(&env, "example.com", &back).await, "fucf_access").unwrap();
+
+    // the origin gets the address, and a name that says nothing elsewhere
+    let signed_in = format!("Cookie: fucf_access={session}\r\n");
+    let r = send(&env, "GET", "example.com", "/echo-headers", &signed_in, "").await;
+    assert!(r.body.contains("cf-access-authenticated-user-email: alice@example.com") && !r.body.contains(&session), "{}", r.body);
+    let shown = r.body.lines().find_map(|l| l.strip_prefix("cf-access-jwt-assertion: ")).unwrap().trim().to_string();
+    assert!(env.store.snapshot().access_keys.verify_jws(&shown, crate::edge::access::unix_now()).is_some());
+    let claims = claims_of(&shown);
+    assert_eq!((claims["aud"].clone(), claims["email"].clone(), claims["typ"].clone()), (json!([app_id]), json!("alice@example.com"), json!(SESSION_TYP)));
+    assert!(claims["sub"] != "sub-alice@example.com" && claims["sub"].as_str().is_some_and(|s| s.len() > 20), "{claims}");
+    assert!(claims["fucf"].is_null() && !claims.to_string().contains("Test User") && !claims.to_string().contains("staff"), "{claims}");
+    let r = send(&env, "GET", "example.com", "/cdn-cgi/access/get-identity", &signed_in, "").await;
+    let id: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!((id["sub"].clone(), id["name"].clone(), id["groups"].clone()), (claims["sub"].clone(), Value::Null, json!([])));
+
+    // asked once: not again in this browser, but for another account, and in another browser
+    assert_eq!(begin("alice@example.com", &format!("; {remembered}")).await.status, 302);
+    assert_eq!(begin("bob@example.com", &format!("; {remembered}")).await.status, 200);
+    assert_eq!(begin("alice@example.com", "").await.status, 200);
+
+    // a node that cannot sign hands such a request on, whatever it is
+    let now = env.store.snapshot();
+    let snap = crate::store::Snapshot { access_keys: Arc::new(now.access_keys.public_only()), ..Default::default() };
+    let zone = now.edge_zone("example.com").unwrap();
+    let mut h = axum::http::HeaderMap::new();
+    h.insert("cookie", format!("fucf_access={session}").parse().unwrap());
+    let from = crate::edge::access::From { ip: None, country: "" };
+    assert!(crate::edge::access::sign_in_needed(&snap, zone, "example.com", "/admin", &axum::http::Method::POST, &h, from));
+}
+
+/// One session may open several applications of a host: what stands behind
+/// one of them is given a token for that one only, and its Worker still
+/// reaches the others for the visitor.
+#[tokio::test]
+async fn the_token_an_application_is_given_opens_no_other_of_the_host() {
+    let (env, p, first) = setup_access(json!({ "name": "one", "domain": "example.com", "paths": ["/echo-headers"], "include": { "everyone": true } })).await;
+    let second = env.store.save_item::<AccessApp>(&env.zone, None, json!({ "name": "two", "domain": "example.com", "paths": ["/two"], "include": { "everyone": true } }), true).unwrap().meta.id;
+    let one = sign_in(&env, &p, "/echo-headers", "alice@example.com").await;
+    let (authorize, flow) = start(&env, "example.com", "/two").await;
+    let r = finish(&env, &p, &authorize, &flow, json!({ "access_token": "at", "id_token": p.id_token(&p.claims(&query_of(&authorize, "nonce"), "alice@example.com")) })).await;
+    let (_, back) = split_url(r.header("location").unwrap());
+    let both = cookie_set(&send(&env, "GET", "example.com", &back, &format!("Cookie: fucf_access={one}\r\n"), "").await, "fucf_access").unwrap();
+    assert_eq!(claims_of(&both)["aud"].as_array().unwrap().len(), 2);
+
+    let r = send(&env, "GET", "example.com", "/echo-headers", &format!("Cookie: fucf_access={both}\r\n"), "").await;
+    let shown = r.body.lines().find_map(|l| l.strip_prefix("cf-access-jwt-assertion: ")).unwrap().trim().to_string();
+    let claims = claims_of(&shown);
+    assert_eq!((claims["aud"].clone(), claims["sub"].clone(), claims["name"].clone()), (json!([first]), json!("sub-alice@example.com"), json!("Test User")));
+    assert_eq!(claims["exp"], claims["apps"][&first]);
+    let with = async |token: &str, path: &str| send(&env, "GET", "example.com", path, &format!("Cookie: fucf_access={token}\r\n"), "").await.status;
+    assert_eq!((with(&shown, "/echo-headers").await, with(&shown, "/two").await, with(&both, "/two").await), (200, 401, 200));
+    assert!(claims_of(&both)["aud"].as_array().unwrap().contains(&json!(second)));
+
+    // the Worker of the first, which was only shown that token
+    let snap = env.store.snapshot();
+    let visitor = ReqInfo { host: "example.com".into(), headers: vec![("cf-access-jwt-assertion".into(), shown)], access: both.as_str().into(), ..Default::default() };
+    assert_eq!(env.edge.subrequest(&snap, &visitor, "GET", "http://example.com/two", vec![], Bytes::new()).await.unwrap().0, 200);
+    let alone = ReqInfo { access: "".into(), ..visitor };
+    assert_eq!(env.edge.subrequest(&snap, &alone, "GET", "http://example.com/two", vec![], Bytes::new()).await.unwrap().0, 401);
+}

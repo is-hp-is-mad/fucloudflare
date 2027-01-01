@@ -3092,6 +3092,7 @@ The edge's own endpoints (before Worker routes, so a Worker on the team host nev
 | Path | Host | |
 |------|------|---|
 | `/cdn-cgi/access/login`, `/callback` | the team host only (404 elsewhere) | start a sign-in; the provider's redirect target |
+| `/cdn-cgi/access/consent` | the team host only | on from the page that asks before an account's own site hears who somebody is |
 | `/cdn-cgi/access/authorized` | the application's host | turns a grant into the session cookie |
 | `/cdn-cgi/access/logout` | any | clears this host's cookie; links to the provider's `end_session_endpoint` if it has one |
 | `/cdn-cgi/access/get-identity` | any | `{"sub", "email", "name", "groups", "apps", "iss", "iat", "exp"}` of this host's session, or 401 |
@@ -3101,17 +3102,23 @@ The edge's own endpoints (before Worker routes, so a Worker on the team host nev
 
 - `Cf-Access-*` request headers a visitor sends are always removed, on every proxied request;
   so are the `fucf_access` cookie and the sign-in's flow cookies from `Cookie`.
-- A signed-in request carries `Cf-Access-Authenticated-User-Email` and `Cf-Access-Jwt-Assertion`
-  (the session token). Check it with the keys at `/cdn-cgi/access/certs`: `iss` is
-  `https://<team_host>`, `aud` the list of application ids, plus `host`, `email`, `sub`, `exp`.
+- A signed-in request carries `Cf-Access-Authenticated-User-Email` and `Cf-Access-Jwt-Assertion`,
+  a token for the application of this path alone. Check it with the keys at
+  `/cdn-cgi/access/certs`: `iss` is `https://<team_host>`, `aud` a list with the application's id,
+  plus `host`, `email`, `sub`, `exp`.
+- On a zone with an owner (an account that is not the administrators') both, and `get-identity`,
+  say the address only: no name, no groups, and a `sub` that is the same for one visitor on all of
+  that account's sites and another elsewhere. Before such a site hears who somebody is, they are
+  asked once for each application (remembered in that browser for 180 days). `groups_claim` is
+  `groups` there, whatever the application says.
 - Signed-in requests skip the shared cache (neither read nor stored), so what one person sees is
   never served to another; requests without a session stop at Access and never reach the cache.
   `bypass` paths are cached as usual.
 
 Order: Access runs after the firewall rules, rate limits, managed rules and hotlink protection
 (on a paused zone too), and before redirect rules, the waiting room, transform rules, snippets,
-Workers, the cache and the origin. It does not cover the native reverse proxy rules, Spectrum or
-Worker subrequests. Upgrade every node before creating applications: an older node does not
+Workers, the cache and the origin. It does not cover the native reverse proxy rules or Spectrum.
+A Worker's `fetch()` reaches what an application guards with its own visitor's session only. Upgrade every node before creating applications: an older node does not
 know them and lets everybody through.
 
 ### Snippets
@@ -3437,12 +3444,19 @@ connections and nobody has read yet is at most 128 MiB, and so is what waits on 
 beyond that fails. A redirect that `fetch()` follows to another origin takes no `Authorization`,
 `Proxy-Authorization` or `Cookie` along.
 
-A script may hold 512 MiB of memory (half of what the process may have where that is less, but never less than
-256 MiB); one that holds more ends with `exceeded the memory limit`, as one that spent its CPU time ends with
+A script may hold 512 MiB of memory (a third of what the process may have where that is less, but never less than
+128 MiB); one that holds more ends with `exceeded the memory limit`, as one that spent its CPU time ends with
 `exceeded the CPU time limit`. The engine needs three to four times what V8 needs for the same objects, so this is
 about Cloudflare's 128 MB. One `ArrayBuffer` has at most 128 MiB, one string 2^29 - 24 units, one `BigInt` 2^23 bits;
 PBKDF2 takes at most 4,000,000 iterations, scrypt 160 MiB. `unhandledrejection` (and Node's
 `process.on("unhandledRejection")`) hears of promises nobody handled.
+
+What a node has is shared. It runs 16 to 64 invocations at a time (one for every 16 MiB of its memory limit); one
+account's Workers take at most a quarter of them, one script of the administrators' three quarters, and the
+built-in auth service has some of its own. A request that finds no place within 5 seconds gets 503 `Worker busy`.
+All scripts and the bodies kept for them together hold at most 60 % of what the process may use, one account's half
+of that; past it a script that holds more than 16 MiB ends with `exceeded the memory limit`. A request body is read
+only as far as there is memory for it (503 otherwise; one of up to 64 KiB always is).
 
 Two scripts share nothing. A Worker of the administrators keeps its JavaScript context for the next request, as
 at Cloudflare (module-level state lives on, and nothing is compiled anew; a context that threw or ran over a limit is
@@ -3674,6 +3688,10 @@ As for KV, only the owner (an administrator for the administrators' databases) r
 primary, and only to a full node. Every query, also the writes a node applies from its primary, runs within
 the query time limit.
 
+**Sizes.** One bound parameter is at most 4 MiB, the values of one request 64 MiB, one value or row in the file 16 MiB,
+and an answer 32 MiB: past that the query fails, and a smaller `LIMIT` helps. A node without a disk keeps copies of
+databases of up to 64 MiB, 192 MiB in all; the others it asks their primary for.
+
 ### Workers accounts: owners, CPU time and quotas
 
 Every Worker script (with its vars, bindings, crons, routes and custom domains), workflow (with its
@@ -3758,9 +3776,10 @@ one node, for hardware much faster or slower than usual. The wall-clock limits o
 | `kv_bytes` | 1073741824 bytes of values, all namespaces together | no limit | `10057` |
 | `d1_databases` | 500000 D1 databases | 1,000,000 | `7501` |
 | `d1_bytes` | 5368709120 bytes per database | 10 GB | `7502` |
+| `d1_total_bytes` | 10737418240 bytes, all databases together (every full node keeps a copy) | 1 TB | `7502` |
 
 The defaults are half of Cloudflare's Workers Paid limits as published in November 2026 (where Cloudflare
-has none, a finite value). `multiplier` (default 1, a number above 0 and at most 100) scales `cpu_ms` and
+has none, a finite value), but for `d1_total_bytes`. `multiplier` (default 1, a number above 0 and at most 100) scales `cpu_ms` and
 every quota at once: 2 gives Cloudflare's own values, 0.5 a quarter of them. Each value can also be set on
 its own; what holds is the value times the multiplier, rounded down, within what the platform can do: a
 user's CPU limit of at most 30000 ms and a script of at

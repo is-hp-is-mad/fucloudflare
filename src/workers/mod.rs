@@ -28,6 +28,7 @@ pub mod kv;
 mod mem;
 mod modules;
 mod ops;
+pub mod room;
 pub mod services;
 pub mod snippets;
 pub mod sockets;
@@ -89,14 +90,12 @@ fn max_concurrent_workers() -> usize {
 /// buffer into host memory over and over.
 const BODY_PUT_BUDGET: usize = 4 * WORKER_BODY_LIMIT;
 
-static WORKER_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(max_concurrent_workers()));
+static WORKER_SLOTS: std::sync::LazyLock<room::Places> = std::sync::LazyLock::new(|| room::Places::new(max_concurrent_workers()));
 
 /// Where an invocation goes on whose answer is out (a stream the visitor
 /// reads slowly, `waitUntil`), so that visitors who read slowly do not keep
 /// the next ones waiting: as many again, and then the first kind's.
-static LINGER_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(max_concurrent_workers()));
+static LINGER_SLOTS: std::sync::LazyLock<room::Places> = std::sync::LazyLock::new(|| room::Places::new(max_concurrent_workers()));
 
 /// Per-invocation state reachable from the host functions. A worker runs
 /// start-to-finish on one blocking thread, so a thread-local is enough.
@@ -105,6 +104,8 @@ struct State {
     snap: Arc<Snapshot>,
     info: ReqInfo,
     name: String,
+    /// The account the script is of (`None`: the administrators').
+    owner: Option<String>,
     runtime: tokio::runtime::Handle,
     /// Byte buffers referenced from JS by number: `body_base` plus their
     /// index, the request body first. A kept context (crate::workers::isolate)
@@ -155,7 +156,7 @@ struct State {
     /// given going on after it, or with how the invocation ended.
     deliver: Option<Deliver>,
     /// The place it takes among the invocations of this node.
-    slot: Option<tokio::sync::SemaphorePermit<'static>>,
+    slot: Option<room::Place>,
     /// Until when the invocation may wait for others (`fetch`, a database):
     /// set once the answer is out, see [`AFTER_ANSWER`].
     until: Option<std::time::Instant>,
@@ -167,6 +168,11 @@ struct State {
 
 type Deliver = Box<dyn FnOnce(Result<String, String>) + Send>;
 
+/// Whose script runs on this thread.
+fn running() -> room::Whose {
+    STATE.try_with(|s| s.try_borrow().ok()?.as_ref().map(State::whose)).ok().flatten().unwrap_or(room::Whose::Administrators)
+}
+
 /// Call the invocation's [`State::deliver`], the first time.
 fn deliver(outcome: Result<String, String>) {
     let f = STATE.with_borrow_mut(|s| {
@@ -174,7 +180,7 @@ fn deliver(outcome: Result<String, String>) {
         let f = s.deliver.take();
         if f.is_some() {
             s.go_on();
-            if let Ok(place) = LINGER_SLOTS.try_acquire() {
+            if let Some(place) = LINGER_SLOTS.take_now(&s.whose(), &s.name) {
                 s.slot = Some(place);
             }
         }
@@ -193,6 +199,11 @@ pub fn reach_for_test(edge: &Arc<Edge>, script: &WorkerScript) -> Vec<String> {
 }
 
 impl State {
+    /// Whose share of the node it takes from ([`room`]).
+    fn whose(&self) -> room::Whose {
+        room::Whose::of(&self.name, self.owner.as_deref())
+    }
+
     /// How long the invocation may go on now that its answer is out: for as
     /// long as a WebSocket of its own may live, or a stream (the answer, or the
     /// body of a `fetch()`), or else for what
@@ -266,6 +277,7 @@ impl State {
             snap,
             info,
             name: script.name.clone(),
+            owner: script.owner.clone(),
             runtime: tokio::runtime::Handle::current(),
             bodies,
             body_base: 0,
@@ -476,7 +488,8 @@ fn host_body_put(_: &JsValue, args: &[JsValue], _ctx: &mut Context) -> JsResult<
             return Err(throw("too many body bytes in one invocation"));
         }
         s.put_bytes += bytes.len();
-        Ok(s.push_body(ops::HostBody::Whole(Bytes::from(bytes), None)))
+        let bytes = room::hold(&s.whose(), bytes.into()).ok_or_else(|| throw(room::NO_ROOM))?;
+        Ok(s.push_body(ops::HostBody::Whole(bytes, None)))
     })?;
     Ok(JsValue::from(id as u32))
 }
@@ -1277,8 +1290,6 @@ fn invoke(script: &WorkerScript, handler: Handler, input: String, env: String, c
 enum RunError {
     /// No worker slot came free in time.
     Busy,
-    /// The worker runtime is shutting down.
-    Closed,
     TimedOut,
     Crashed(String),
     Failed(String),
@@ -1288,7 +1299,6 @@ impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RunError::Busy => f.write_str("too many concurrent worker executions"),
-            RunError::Closed => f.write_str("worker runtime shutting down"),
             RunError::TimedOut => f.write_str("exceeded the time limit"),
             RunError::Crashed(why) => write!(f, "crashed: {why}"),
             RunError::Failed(why) => f.write_str(why),
@@ -1302,7 +1312,7 @@ impl RunError {
     fn message(self, kind: &str) -> String {
         match self {
             RunError::Failed(why) => why,
-            RunError::Busy | RunError::Closed => self.to_string(),
+            RunError::Busy => self.to_string(),
             RunError::TimedOut | RunError::Crashed(_) => format!("{kind} worker {self}"),
         }
     }
@@ -1320,10 +1330,7 @@ async fn run_handler<T: Send + 'static>(
     finish: fn(String) -> Result<T, String>,
 ) -> Result<T, RunError> {
     let limit = handler.limit();
-    let slot = tokio::time::timeout(Duration::from_secs(5), WORKER_SLOTS.acquire())
-        .await
-        .map_err(|_| RunError::Busy)?
-        .map_err(|_| RunError::Closed)?;
+    let slot = tokio::time::timeout(Duration::from_secs(5), WORKER_SLOTS.take(&state.whose(), &script.name)).await.map_err(|_| RunError::Busy)?;
     let cpu_ms = state.cpu_ms;
     let env = env_json(&script, &state.hyperdrive_env);
     let key = (state.keeps_isolate && handler.keeps_context() && isolate::cap() > 0).then(|| isolate::Key::new(&script.name, script.owner.as_deref(), cpu_ms, &env, &script.script));
@@ -1381,7 +1388,11 @@ pub async fn run(
     info: ReqInfo,
     body: Bytes,
 ) -> Result<Response<Body>, EdgeError> {
-    run_at(edge, snap, script, info, body, 0).await
+    let depth = info.workers_before;
+    if depth > MAX_WORKER_DEPTH {
+        return Err(EdgeError::new(508, "Loop detected", "too many Workers calling one another"));
+    }
+    run_at(edge, snap, script, info, body, depth).await
 }
 
 /// Headers that say who the visitor is, which only the edge may write: what
@@ -1485,7 +1496,6 @@ pub async fn run_at(
     };
     let (out, body) = match run_handler(state, script, Handler::Fetch, request, finish_fetch).await {
         Err(RunError::Busy) => return Err(EdgeError::new(503, "Worker busy", "too many concurrent worker executions")),
-        Err(RunError::Closed) => return Err(EdgeError::new(503, "Worker unavailable", "worker runtime shutting down")),
         Err(e) => return Err(failed(e.to_string())),
         Ok(x) => x,
     };
@@ -1640,7 +1650,7 @@ pub async fn run_workflow(
     let state = State::new(edge, snap, &script, ReqInfo::default(), Vec::new());
     match run_handler(state, script, Handler::Workflow, input, finish_workflow).await {
         Ok(out) => Ok(out),
-        Err(RunError::Busy | RunError::Closed) => Err(workflows::ExecError::Busy),
+        Err(RunError::Busy) => Err(workflows::ExecError::Busy),
         Err(e) => Err(workflows::ExecError::Failed(e.message("workflow"))),
     }
 }
@@ -3076,7 +3086,6 @@ mod tests {
         let _one = REWRITERS.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, store, edge) = test_edge("w-html-stop");
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        rt.block_on(store.set_worker_limits_async(|l| l.changed(&serde_json::json!({ "cpu_ms": 300 })).map_err(crate::store::StoreError::Invalid))).unwrap();
         let stopped = [
             // in the middle of a handler, by the CPU limit
             ("async element() { await null; for (;;) {} }", "await out.text();", Err(cpu::EXCEEDED.to_string())),
@@ -3088,6 +3097,9 @@ mod tests {
             ("element(e) { e.append('1'); keep.push(new HTMLRewriter().transform(new Response('<b>' + 'x'.repeat(200000)))); }", "await new Promise((r) => setTimeout(r, 20));", Ok(())),
         ];
         for (handler, then, expect) in stopped {
+            // (little for the one that is to run out of it: a busy machine spends much on the others)
+            let cpu_ms = if expect == Err(cpu::EXCEEDED.to_string()) { 300 } else { 10_000 };
+            rt.block_on(store.set_worker_limits_async(move |l| l.changed(&serde_json::json!({ "cpu_ms": cpu_ms })).map_err(crate::store::StoreError::Invalid))).unwrap();
             let src = format!("const keep = []; export default {{ async scheduled() {{ const out = new HTMLRewriter().on('p', {{ {handler} }}).transform(new Response('<p>a</p><p>b</p>')); {then} }} }};");
             assert_eq!(scheduled_as(&rt, &edge, &store, Some("user-1"), &src).0, expect, "{handler}");
             no_rewriter_left();

@@ -98,6 +98,11 @@ const MAX_RETURN: usize = 2048;
 const GROUPS_BUDGET: usize = 1500;
 /// At most so many applications in one host's cookie.
 const MAX_APPS_PER_COOKIE: usize = 16;
+/// The cookie on the team host that remembers which application of an
+/// account's own a visitor lets know who they are is this and a tag of the two.
+const AGREED_COOKIE: &str = "fucf_access_ok_";
+/// For how long.
+const AGREED_SECS: u64 = 180 * 24 * 3600;
 
 /// Seconds since the Unix epoch.
 pub fn unix_now() -> u64 {
@@ -157,6 +162,8 @@ const STATE: &str = "access-state";
 const FLOW: &str = "access-flow";
 /// What a grant is sealed for.
 pub(crate) const GRANT: &str = "access-grant";
+const ASKED: &str = "access-asked";
+const AGREED: &str = "access-agreed";
 
 /// Grants this node took already (by `jti`, with their expiry): a grant
 /// opens one session, not one per click on a link that leaked.
@@ -169,6 +176,90 @@ fn first_use(jti: &str, exp: u64, now: u64) -> bool {
         used.retain(|_, e| *e >= now);
     }
     used.insert(jti.to_string(), exp).is_none()
+}
+
+/// What a visitor is asked before an account's own site hears who they are
+/// (`consent?request=`): the sign-in as it stands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Waiting {
+    grant: Grant,
+    exp: u64,
+}
+
+/// What the cookie says of one that agreed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Agreed {
+    who: String,
+    exp: u64,
+}
+
+impl Agreed {
+    /// What was agreed to: this account at this application and host.
+    fn about(grant: &Grant) -> String {
+        hashed(&[&grant.id.sub, &grant.id.email, &grant.app, &grant.host])
+    }
+
+    fn cookie(about: &str) -> String {
+        format!("{AGREED_COOKIE}{}", tag(about))
+    }
+}
+
+fn hashed(parts: &[&str]) -> String {
+    let mut d = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in parts {
+        d.update(&(part.len() as u64).to_be_bytes());
+        d.update(part.as_bytes());
+    }
+    keys::b64(d.finish().as_ref())
+}
+
+// -------------------------------------------------------- assertions ----
+
+/// Who a visitor is, for the site of an account of its own: the address
+/// they agreed to show, and a name for them that is this account's alone.
+fn for_an_account(owner: &str, id: &Identity) -> Identity {
+    Identity { sub: hashed(&["who", owner, &id.sub]), email: id.email.clone(), name: String::new(), groups: Vec::new() }
+}
+
+/// Whether the origin is given another token than the visitor's session: one
+/// that is for the application alone, where the session opens others of the
+/// host too, or that says less, where the zone is an account's own.
+fn says_more_than_the_origin_may_hear(zone: &ZoneSnap, session: &Session) -> bool {
+    zone.zone.owner.is_some() || session.aud.len() > 1
+}
+
+/// What the origin gets as `Cf-Access-Jwt-Assertion`; empty: nothing, on a
+/// node that cannot sign.
+fn assertion(ring: &Keyring, zone: &ZoneSnap, app: &str, session: &Session, token: &str, now: u64) -> String {
+    /// Made before, by the session and application, with when they end.
+    static MADE: LazyLock<Mutex<HashMap<String, (String, u64)>>> = LazyLock::new(Default::default);
+    if !says_more_than_the_origin_may_hear(zone, session) {
+        return token.to_string();
+    }
+    let owner = zone.zone.owner.as_deref();
+    let key = hashed(&[token, app, owner.unwrap_or_default()]);
+    if let Some((made, _)) = MADE.lock().unwrap().get(&key).filter(|(_, end)| *end > now) {
+        return made.clone();
+    }
+    let end = session.ends(app);
+    let said = Session {
+        aud: vec![app.to_string()],
+        identity: owner.map_or_else(|| session.identity.clone(), |owner| for_an_account(owner, &session.identity)),
+        apps: BTreeMap::from([(app.to_string(), end)]),
+        exp: end,
+        fucf: session.fucf.clone().filter(|_| owner.is_none()),
+        ..session.clone()
+    };
+    let Some(made) = serde_json::to_value(&said).ok().and_then(|claims| ring.sign_jws(&claims)) else { return String::new() };
+    let mut all = MADE.lock().unwrap();
+    if all.len() >= 4096 {
+        all.retain(|_, (_, end)| *end > now);
+        if all.len() >= 4096 {
+            all.clear();
+        }
+    }
+    all.insert(key, (made.clone(), end));
+    made
 }
 
 // ------------------------------------------------------------- helpers ----
@@ -501,8 +592,10 @@ pub struct Asked<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Signed {
     pub email: String,
-    /// The cookie's JWS, for `Cf-Access-Jwt-Assertion`.
+    /// For `Cf-Access-Jwt-Assertion` (see [`assertion`]).
     pub token: String,
+    /// The cookie's JWS.
+    pub session: Arc<str>,
     /// For the rules, should they change while a WebSocket is open.
     pub held: Held,
 }
@@ -547,7 +640,10 @@ pub async fn gate(edge: &Arc<Edge>, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate 
         }
         let held = Held::new(&session.identity, session.fucf.as_ref(), session.iat, &app.meta.id, asked.from);
         match held.ruled(&snap, now) {
-            Ruled::In => return Gate::Signed(Signed { email: session.identity.email.clone(), token: token.to_string(), held }),
+            Ruled::In => {
+                let shown = assertion(ring, zone, &app.meta.id, &session, token, now);
+                return Gate::Signed(Signed { email: session.identity.email.clone(), token: shown, session: token.into(), held });
+            }
             // (a page load goes to the sign-in, which asks for what is missing)
             Ruled::No(d) => {
                 let asks = d.worth_asking();
@@ -582,12 +678,12 @@ pub async fn gate(edge: &Arc<Edge>, zone: &ZoneSnap, asked: &Asked<'_>) -> Gate 
 /// `subrequest_stream`), which reaches that host's Worker, cache and origin
 /// without passing the front door [`gate`] stands at. As for a visitor, but
 /// never a sign-in (nobody would follow it): the session is one the
-/// Worker's own visitor brought, its cookie or the `Cf-Access-Jwt-Assertion`
-/// the gate gave the Worker, in the request the Worker makes or in the one
-/// it was run for (`parent`). A session holds for its application and host
+/// Worker's own visitor brought: what the gate let them in with (`held`),
+/// or a cookie or `Cf-Access-Jwt-Assertion` in the request the Worker makes
+/// or in the one it was run for (`parent`). A session holds for its application and host
 /// only, so a Worker reaches what its visitor may reach and nothing more.
 /// The rules hold as for the visitor (`from`: where that one is).
-pub fn gate_subrequest(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, headers: &HeaderMap, parent: &HeaderMap, from: From<'_>) -> Gate {
+pub fn gate_subrequest(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, headers: &HeaderMap, parent: &HeaderMap, held: &str, from: From<'_>) -> Gate {
     if zone.access.is_empty() {
         return Gate::Open;
     }
@@ -609,13 +705,16 @@ pub fn gate_subrequest(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str,
         let asserted = h.get_all("cf-access-jwt-assertion").iter().filter_map(|v| v.to_str().ok()).map(str::to_string);
         cookies(h, COOKIE).map(str::to_string).chain(asserted).collect()
     };
-    let tokens = carried(headers).into_iter().chain(carried(parent));
+    let tokens = carried(headers).into_iter().chain(Some(held.to_string()).filter(|h| !h.is_empty())).chain(carried(parent));
     let session = tokens.filter_map(|t| keys::check_session(ring, &t, &app.meta.id, host, now).map(|s| (s, t))).next();
     match session {
         Some((session, token)) if app.admits(&session.identity) => {
             let held = Held::new(&session.identity, session.fucf.as_ref(), session.iat, &app.meta.id, from);
             match held.ruled(snap, now) {
-                Ruled::In => Gate::Signed(Signed { email: session.identity.email.clone(), token, held }),
+                Ruled::In => {
+                    let shown = assertion(ring, zone, &app.meta.id, &session, &token, now);
+                    Gate::Signed(Signed { email: session.identity.email.clone(), token: shown, session: token.into(), held })
+                }
                 Ruled::Over => refused(401, "access_required", "sign in to this site first"),
                 Ruled::No(d) => Gate::Stop(ruled_out(false, &d, None)),
             }
@@ -641,11 +740,19 @@ pub fn guards(zone: &ZoneSnap, host: &str, path: &str) -> bool {
 /// (crate::withheld) hands such a request to a full node.
 pub fn sign_in_needed(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, method: &Method, headers: &HeaderMap, from: From<'_>) -> bool {
     let Pick::App(app) = app::pick(&zone.access, host, path) else { return false };
-    if app.decision != ALLOW || !is_navigation(method, headers) {
+    if app.decision != ALLOW {
         return false;
     }
     let now = unix_now();
-    let Some(session) = cookies(headers, COOKIE).find_map(|t| keys::check_session(&snap.access_keys, t, &app.meta.id, host, now)) else { return true };
+    let session = cookies(headers, COOKIE).find_map(|t| keys::check_session(&snap.access_keys, t, &app.meta.id, host, now));
+    // (what the origin is told of them has to be signed first)
+    if snap.access_keys.current().is_none() && session.as_ref().is_some_and(|s| says_more_than_the_origin_may_hear(zone, s)) {
+        return true;
+    }
+    if !is_navigation(method, headers) {
+        return false;
+    }
+    let Some(session) = session else { return true };
     match Held::new(&session.identity, session.fucf.as_ref(), session.iat, &app.meta.id, from).ruled(snap, now) {
         Ruled::In => false,
         Ruled::Over => true,
@@ -655,7 +762,7 @@ pub fn sign_in_needed(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, 
 
 /// The endpoints of [`handles`] that sign or seal with the private keys.
 pub fn signs(endpoint: &str) -> bool {
-    matches!(endpoint, "access/login" | "access/callback" | "access/authorized")
+    matches!(endpoint, "access/login" | "access/callback" | "access/consent" | "access/authorized")
 }
 
 /// 403: nobody passes here.
@@ -696,7 +803,7 @@ pub fn to_origin(headers: &mut HeaderMap, signed: Option<&Signed>) {
     }
     let ours = |pair: &[u8]| {
         let name = pair.split(|b| *b == b'=').next().unwrap_or_default().trim_ascii();
-        name == COOKIE.as_bytes() || name == AGAIN_COOKIE.as_bytes() || name.starts_with(FLOW_COOKIE.as_bytes())
+        name == COOKIE.as_bytes() || name == AGAIN_COOKIE.as_bytes() || [FLOW_COOKIE, AGREED_COOKIE].iter().any(|n| name.starts_with(n.as_bytes()))
     };
     let sent = || headers.get_all(header::COOKIE).iter().flat_map(|v| v.as_bytes().split(|b| *b == b';'));
     if sent().any(ours) {
@@ -712,7 +819,7 @@ pub fn to_origin(headers: &mut HeaderMap, signed: Option<&Signed>) {
                 headers.insert("cf-access-authenticated-user-email", v);
             }
         }
-        if let Ok(v) = HeaderValue::from_str(&s.token) {
+        if let (false, Ok(v)) = (s.token.is_empty(), HeaderValue::from_str(&s.token)) {
             headers.insert("cf-access-jwt-assertion", v);
         }
     }
@@ -722,7 +829,7 @@ pub fn to_origin(headers: &mut HeaderMap, signed: Option<&Signed>) {
 
 /// Is this one of the edge's Access endpoints (`/cdn-cgi/<endpoint>`)?
 pub fn handles(endpoint: &str) -> bool {
-    endpoint.strip_prefix("access/").is_some_and(|e| matches!(e, "login" | "callback" | "authorized" | "logout" | "get-identity" | "certs"))
+    endpoint.strip_prefix("access/").is_some_and(|e| matches!(e, "login" | "callback" | "consent" | "authorized" | "logout" | "get-identity" | "certs"))
 }
 
 /// Answer `/cdn-cgi/access/<name>`, on any host.
@@ -734,6 +841,7 @@ pub async fn serve(edge: Arc<Edge>, endpoint: String, req: Request<Body>, host: 
     let mut resp = match name {
         "login" => login(&edge, &host, &query).await,
         "callback" => callback(&edge, &host, &query, &headers, from).await,
+        "consent" => consent(&edge, &host, &query).await,
         "authorized" => authorized(&edge, &host, &query, &headers, from).await,
         "logout" => logout(&edge),
         "get-identity" => identity(&edge, &host, &headers),
@@ -892,7 +1000,10 @@ async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap
             return clear_flow(page(403, "Sign-in failed · 登录失败", "<p>The identity the provider sent could not be checked. · 无法校验身份提供方返回的身份。</p>"));
         }
     };
-    let mut id = oidc::identity(claims, &app.groups_claim, settings.trust_email);
+    let owner = zone_owner(&snap, &state.host);
+    // (an account's own site goes by groups, never by another thing the provider says of somebody)
+    let groups_claim = if owner.is_some() { app::DEFAULT_GROUPS_CLAIM } else { &app.groups_claim };
+    let mut id = oidc::identity(claims, groups_claim, settings.trust_email);
     if !app.admits(&id) {
         // (a callback is always a page load)
         return clear_flow(not_admitted(true, &id, "/cdn-cgi/access/logout"));
@@ -912,8 +1023,70 @@ async fn callback(edge: &Arc<Edge>, host: &str, query: &str, headers: &HeaderMap
     id.groups = cookie_groups(&id.groups, &[app]);
     let Some(jti) = keys::random(16) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", TRY_LATER)) };
     let grant = Grant { app: app.meta.id.clone(), host: state.host.clone(), ret: state.ret.clone(), id, sign, iat: now, exp: now + GRANT_SECS, jti };
-    let Some(sealed) = ring.seal(GRANT, &grant) else { return clear_flow(page(503, "Sign-in unavailable · 无法登录", TRY_LATER)) };
-    clear_flow(redirect(&format!("https://{}/cdn-cgi/access/authorized?grant={}", state.host, enc(&sealed))))
+    if owner.is_some() {
+        let about = Agreed::about(&grant);
+        let agreed = cookies(headers, &Agreed::cookie(&about)).filter_map(|c| ring.open::<Agreed>(AGREED, c, now)).any(|a| a.who == about && a.exp > now);
+        if !agreed {
+            return clear_flow(ask_consent(&ring, grant, now));
+        }
+    }
+    clear_flow(grant_to(&ring, &grant))
+}
+
+/// Whose the zone of `host` is; `None`: the administrators'.
+fn zone_owner(snap: &Snapshot, host: &str) -> Option<String> {
+    snap.edge_zone(host).and_then(|z| z.zone.owner.clone())
+}
+
+/// On to the application's host with `grant`.
+fn grant_to(ring: &Keyring, grant: &Grant) -> Response<Body> {
+    match ring.seal(GRANT, grant) {
+        Some(sealed) => redirect(&format!("https://{}/cdn-cgi/access/authorized?grant={}", grant.host, enc(&sealed))),
+        None => page(503, "Sign-in unavailable · 无法登录", TRY_LATER),
+    }
+}
+
+/// The site is an account's own: whoever runs it hears who visits it only
+/// from those who say so, once for each application.
+fn ask_consent(ring: &Keyring, grant: Grant, now: u64) -> Response<Body> {
+    let (host, who) = (grant.host.clone(), if grant.id.email.is_empty() { grant.id.name.clone() } else { grant.id.email.clone() });
+    let Some(sealed) = ring.seal(ASKED, &Waiting { grant, exp: now + FLOW_SECS }) else { return page(503, "Sign-in unavailable · 无法登录", TRY_LATER) };
+    page(
+        200,
+        "Continue to this site? · 继续访问此站点？",
+        &format!(
+            "<p><b>{0}</b> will learn that you are <b>{1}</b>. · <b>{0}</b> 将得知你是 <b>{1}</b>。</p><p><a href=\"/cdn-cgi/access/consent?request={2}\">Continue · 继续</a></p><p><small>Close this page if you do not want that. · 如果不愿意，关闭此页面即可。</small></p>",
+            esc(&host),
+            esc(&who),
+            enc(&sealed)
+        ),
+    )
+}
+
+/// `consent?request=`: the visitor said yes on the page before.
+async fn consent(edge: &Arc<Edge>, host: &str, query: &str) -> Response<Body> {
+    let snap = edge.store.snapshot();
+    if let Err(r) = on_team_host(&snap, host) {
+        return r;
+    }
+    let Some(ring) = keyring(edge).await else { return page(503, "Sign-in unavailable · 无法登录", TRY_LATER) };
+    let now = unix_now();
+    let Some(Waiting { mut grant, exp }) = param(query, "request").and_then(|r| ring.open::<Waiting>(ASKED, &r, now)) else {
+        return refused("This sign-in link is not valid.");
+    };
+    if exp <= now {
+        return refused("This sign-in took too long.");
+    }
+    if signing_into(&snap, &grant.app, &grant.host).is_none() {
+        return refused("This sign-in is for a site that no longer asks for one.");
+    }
+    (grant.iat, grant.exp) = (now, now + GRANT_SECS);
+    let about = Agreed::about(&grant);
+    let mut resp = grant_to(&ring, &grant);
+    if let Some(kept) = ring.seal(AGREED, &Agreed { who: about.clone(), exp: now + AGREED_SECS }) {
+        set_cookie(&mut resp, &format!("{}={kept}; Path=/cdn-cgi/access/; Max-Age={AGREED_SECS}; Secure; HttpOnly; SameSite=Lax", Agreed::cookie(&about)));
+    }
+    resp
 }
 
 /// What came of trading a sign-in's code with the provider.
@@ -1253,18 +1426,20 @@ fn identity(edge: &Edge, host: &str, headers: &HeaderMap) -> Response<Body> {
     let Some(s) = session else {
         return json_answer(401, &json!({ "success": false, "error": "access_required", "message": "not signed in on this site" }));
     };
+    // (an account's own site hears what its origin does)
+    let who = zone_owner(&snap, host).map_or_else(|| s.identity.clone(), |owner| for_an_account(&owner, &s.identity));
     let apps: Vec<&String> = s.aud.iter().filter(|a| s.ends(a) > now).collect();
     let mut v = json!({
-        "sub": s.identity.sub,
-        "email": s.identity.email,
-        "name": s.identity.name,
-        "groups": s.identity.groups,
+        "sub": who.sub,
+        "email": who.email,
+        "name": who.name,
+        "groups": who.groups,
         "apps": apps,
         "iss": s.iss,
         "iat": s.iat,
         "exp": s.exp,
     });
-    if s.identity.name.is_empty() {
+    if who.name.is_empty() {
         v.as_object_mut().map(|o| o.remove("name"));
     }
     json_answer(200, &v)
@@ -1339,7 +1514,7 @@ mod tests {
         h.insert("cf-access-authenticated-user-email", HeaderValue::from_static("root@example.com"));
         h.insert(header::COOKIE, HeaderValue::from_static("fucf_access=tok"));
         let alice = Identity { sub: "u".into(), email: "alice@example.com".into(), ..Default::default() };
-        to_origin(&mut h, Some(&Signed { email: alice.email.clone(), token: "jws".into(), held: Held::new(&alice, None, 1, "a", From::default()) }));
+        to_origin(&mut h, Some(&Signed { email: alice.email.clone(), token: "jws".into(), session: "cookie".into(), held: Held::new(&alice, None, 1, "a", From::default()) }));
         assert_eq!(h.get("cf-access-authenticated-user-email").unwrap(), "alice@example.com");
         assert_eq!(h.get("cf-access-jwt-assertion").unwrap(), "jws");
         assert!(h.get(header::COOKIE).is_none(), "nothing but our cookie: no Cookie header at all");

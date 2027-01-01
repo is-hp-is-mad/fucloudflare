@@ -92,6 +92,11 @@ pub struct ReqInfo {
     pub ray: String,
     /// The protocol of the visitor's connection (`HTTP/2`), for its Worker.
     pub protocol: &'static str,
+    /// Made by a Worker of another account (crate::edge): how many Workers ran before this request.
+    pub workers_before: u8,
+    /// The Access session the request came in with, for the gate alone when its Worker fetches
+    /// what the same visitor may open (crate::edge::access); no script sees it.
+    pub access: Arc<str>,
 }
 
 impl ReqInfo {

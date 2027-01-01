@@ -178,6 +178,13 @@ pub fn from_extended_connect<B>(req: &mut Request<B>) -> bool {
     true
 }
 
+/// The visitor of this upgrade is a Worker, which holds the other end of `side`.
+pub(super) fn joined_by<B>(req: &mut Request<B>, side: ClientSide) -> Result<(), String> {
+    let ClientSide::Pipe(pipe) = side else { return Err("the WebSocket cannot be passed on".into()) };
+    req.extensions_mut().insert(ExtendedConnect { h3: Some(H3Side(Arc::new(std::sync::Mutex::new(Some(pipe))))) });
+    Ok(())
+}
+
 /// Is this request (HTTP/1.1, or an extended CONNECT made into one) a
 /// WebSocket upgrade? Only WebSocket is switched to: any other `Upgrade`
 /// (`h2c` above all) would have the origin speak a protocol of its choosing

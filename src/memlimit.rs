@@ -53,6 +53,12 @@ pub fn own_limit() -> Option<u64> {
     limit_of(path, |file| std::fs::read_to_string(Path::new(CGROUP_ROOT).join(file.trim_start_matches('/'))).ok())
 }
 
+/// The memory of the machine, `MemTotal` of `/proc/meminfo`.
+pub fn installed() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?.checked_mul(1024)
+}
+
 /// The size of the cache's memory tier: what was asked for, but no more
 /// than a quarter of the memory limit (and never cut below [`CACHE_FLOOR`]).
 pub fn cache_bytes(configured: usize, limit: Option<u64>) -> usize {

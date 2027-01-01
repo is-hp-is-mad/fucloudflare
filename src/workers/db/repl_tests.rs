@@ -165,8 +165,9 @@ fn fetch_copies(net: &Arc<Net>) {
         d.asked.lock().unwrap().clear();
         let fwd = Fake { me: name.clone(), net: net.clone() };
         for (db, primary) in d.wanted_snapshots() {
-            if let Ok(v) = fwd.call(&primary, json!({ "store": "d1", "op": "snapshot", "db_id": db })) {
-                d.install_snapshot(&db, &v).unwrap();
+            match d.take_copy(&fwd, &primary, &db) {
+                Err(e) if !e.contains("is down") && !e.contains("no node") => panic!("{e}"),
+                _ => {}
             }
         }
     }
@@ -683,4 +684,148 @@ fn a_kv_key_not_here_yet_is_read_from_the_primary_and_only_then() {
     assert!(b.get_with_metadata(&ns.id, "gone:1").unwrap().is_none());
     assert!(b.get_with_metadata(&ns.id, "gone:2").unwrap().is_none());
     assert_eq!(reads().len(), before + 1);
+}
+
+/// A database larger than one part comes in several, and as it was at one
+/// moment, whatever is written meanwhile; a build that knows no parts gets
+/// and gives it whole.
+#[test]
+fn a_large_copy_comes_in_parts_and_older_builds_still_get_one() {
+    let net = fleet(&["a", "b"]);
+    let (a, b) = (d1(&net, "a"), d1(&net, "b"));
+    let db = a.create_database("big").unwrap();
+    gossip(&net);
+    q(&a, &db.id, "CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)");
+    for _ in 0..5 {
+        q(&a, &db.id, "INSERT INTO t (x) VALUES (randomblob(2000000))");
+    }
+    let first = a.serve_copy(&db.id, &json!({ "parts": true, "at": 0 })).unwrap();
+    assert!(first["size"].as_u64().unwrap() > 9_000_000 && first["b64"].as_str().unwrap().len() < 6_000_000);
+    q(&a, &db.id, "INSERT INTO t (x) VALUES ('later')");
+    let second = a.serve_copy(&db.id, &json!({ "parts": true, "copy": first["copy"], "at": 4 << 20 })).unwrap();
+    assert_eq!((&second["size"], &second["seq"]), (&first["size"], &first["seq"]));
+    assert!(a.serve_copy(&db.id, &json!({ "parts": true, "copy": "gone", "at": 0 })).is_err());
+
+    let fwd = Fake { me: "b".into(), net: net.clone() };
+    b.index.lock().unwrap().repl.entry(db.id.clone()).or_default().stale = true;
+    b.take_copy(&fwd, "a", &db.id).unwrap();
+    let sum = "SELECT count(*), sum(length(x)) FROM t";
+    assert_eq!(rows(&b, &db.id, sum), rows(&a, &db.id, sum));
+    assert!(b.position(&db.id) == a.position(&db.id) && std::fs::read_dir(b.dir.as_ref().unwrap().join("copies")).unwrap().next().is_none());
+
+    // what an older build asks for, and what it answers
+    let whole = a.serve_copy(&db.id, &json!({ "op": "snapshot" })).unwrap();
+    assert!(whole["size"].is_null());
+    b.index.lock().unwrap().repl.entry(db.id.clone()).or_default().stale = true;
+    b.install_snapshot(&db.id, &whole).unwrap();
+    assert_eq!(rows(&b, &db.id, sum), rows(&a, &db.id, sum));
+}
+
+/// A node without a disk keeps no database that is too much for its memory:
+/// the primary answers for it.
+#[test]
+fn a_node_without_a_disk_leaves_large_databases_to_their_primary() {
+    let net = fleet(&["a"]);
+    let a = d1(&net, "a");
+    let (small, big) = (a.create_database("small").unwrap(), a.create_database("big").unwrap());
+    for id in [&small.id, &big.id] {
+        q(&a, id, "CREATE TABLE t (x BLOB)");
+        q(&a, id, "INSERT INTO t VALUES ('one')");
+    }
+    for _ in 0..(copies::IN_MEMORY / 8_000_000 + 1) {
+        q(&a, &big.id, "INSERT INTO t VALUES (randomblob(8000000))");
+    }
+    let jp = D1Store::open_ephemeral(Arc::new(HlcClock::default()), "jp".into());
+    let fwd = Arc::new(Fake { me: "jp".into(), net: net.clone() });
+    jp.set_forward(fwd.clone());
+    jp.merge_delta(&a.export_since(0, None).unwrap(), &HlcClock::default()).unwrap();
+    for id in [&small.id, &big.id] {
+        jp.take_copy(fwd.as_ref(), "a", id).ok();
+    }
+    assert!(jp.mem_sizes.lock().unwrap().contains_key(&small.id) && !jp.mem_conns.lock().unwrap().contains_key(&big.id));
+    for (id, by_primary) in [(&small.id, false), (&big.id, true)] {
+        let (v, served) = jp.query_in(id, "SELECT x FROM t WHERE x = 'one'", vec![], false, false, Some("x"), &Session::default()).unwrap();
+        assert_eq!((v, served.primary), (json!("one"), by_primary));
+    }
+    assert!(jp.wanted_snapshots().iter().all(|(id, _)| *id != big.id), "not asked for again");
+}
+
+/// What one account writes does not fill the memory of every node: neither
+/// the log of its writes, nor an answer, nor one value.
+#[test]
+fn the_log_the_answers_and_the_values_have_a_size() {
+    let net = fleet(&["a", "b"]);
+    let (a, b) = (d1(&net, "a"), d1(&net, "b"));
+    let db = a.create_database("log").unwrap();
+    gossip(&net);
+    q(&a, &db.id, "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT)");
+    for i in 0..40 {
+        a.query(&db.id, "INSERT INTO t (x) VALUES (?)", vec![D1Param::Text(i.to_string().repeat(1_000_000))], false, false, None).unwrap();
+        q(&a, &db.id, "DELETE FROM t WHERE id > 20");
+    }
+    let held = |d: &D1Store| d.index.lock().unwrap().oplog.iter().map(D1Op::bytes).sum::<usize>();
+    assert!(held(&a) <= MAX_OPLOG_BYTES, "{}", held(&a));
+    // who missed some of it gets a copy
+    gossip(&net);
+    d1(&net, "b").pending.lock().unwrap().clear();
+    b.index.lock().unwrap().repl.entry(db.id.clone()).or_default().stale = true;
+    gossip(&net);
+    let sum = "SELECT count(*), sum(length(x)) FROM t";
+    assert_eq!(rows(&b, &db.id, sum), rows(&a, &db.id, sum));
+    assert!(held(&b) <= MAX_OPLOG_BYTES);
+
+    // a list that grew before there was a bound is read without the old end of it
+    let dir = std::env::temp_dir().join(format!("fucf-log-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut idx = a.index.lock().unwrap().clone();
+    let last = idx.oplog.last().unwrap().clone();
+    while idx.oplog.len() < 200 {
+        idx.oplog.push(last.clone());
+    }
+    std::fs::write(dir.join("index.json"), serde_json::to_vec(&idx).unwrap()).unwrap();
+    let again = D1Store::open(dir.clone(), Arc::new(HlcClock::default()), "a".into()).unwrap();
+    assert!(held(&again) <= MAX_OPLOG_BYTES && !again.index.lock().unwrap().oplog.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+
+    for sql in [
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 20) SELECT zeroblob(10000000) FROM c",
+        "SELECT zeroblob(40000000)",
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT n FROM c",
+    ] {
+        let e = a.query(&db.id, sql, vec![], false, false, None).unwrap_err();
+        assert!(e.contains("larger than") || e.contains("TOOBIG"), "{sql}: {e}");
+    }
+    let e = a.query(&db.id, "INSERT INTO t (x) VALUES (?)", vec![D1Param::Text("x".repeat(5 << 20))], false, false, None).unwrap_err();
+    assert!(e.contains("TOOBIG"), "{e}");
+    assert_eq!(q(&a, &db.id, "SELECT 1 AS one")["results"][0]["one"], 1, "and it goes on");
+}
+
+/// Values are sent a bounded amount at a time, and a node without a disk
+/// keeps as many as it has room for and reads the others from the primary.
+#[test]
+fn values_come_in_portions_and_a_node_without_a_disk_keeps_what_fits() {
+    let net = fleet(&["a"]);
+    let a = kv(&net, "a");
+    let ns = a.create_namespace("files").unwrap();
+    for i in 0..30 {
+        a.put(&ns.id, &format!("k{i}"), &vec![i as u8; 5 << 20], None, None, None).unwrap();
+    }
+    a.put(&ns.id, "huge", &vec![7; 20 << 20], None, None, None).unwrap();
+    a.delete(&ns.id, "k3").unwrap();
+    let jp = KvStore::open_ephemeral(Arc::new(HlcClock::default()), "jp".into());
+    jp.set_forward(Arc::new(Fake { me: "jp".into(), net: net.clone() }));
+    let (mut rev, mut epoch, mut trips) = (0, String::new(), 0);
+    while rev < a.current_rev() {
+        let d = a.export_since(rev, Some(&epoch)).unwrap();
+        assert!(d.to_rev > rev && d.payload.to_string().len() < (21 << 20) / 3 * 4 + 100_000);
+        jp.merge_delta(&d, &HlcClock::default()).unwrap();
+        (rev, epoch, trips) = (d.to_rev, d.epoch, trips + 1);
+    }
+    assert!(trips > 5, "{trips}");
+    for i in 0..30 {
+        let got = jp.get_with_metadata(&ns.id, &format!("k{i}")).unwrap().map(|(v, _)| (v.len(), v[0]));
+        assert_eq!(got, (i != 3).then_some((5 << 20, i as u8)), "k{i}");
+    }
+    assert_eq!(jp.get_with_metadata(&ns.id, "huge").unwrap().unwrap().0.len(), 20 << 20);
+    assert!(!net.reads.lock().unwrap().is_empty(), "some came from the primary");
 }

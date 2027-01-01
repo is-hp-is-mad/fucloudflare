@@ -366,13 +366,8 @@ pub fn spawn(kv: Arc<crate::workers::kv::KvStore>, d1: Arc<crate::workers::db::D
                     fail_over(&kv, &d1, &*fwd);
                 }
                 for (db, primary) in d1.wanted_snapshots() {
-                    match fwd.call(&primary, json!({ "store": "d1", "op": "snapshot", "db_id": db })) {
-                        Ok(v) => {
-                            if let Err(e) = d1.install_snapshot(&db, &v) {
-                                tracing::warn!(db = %db, "D1 copy from the primary {primary} not taken: {e}");
-                            }
-                        }
-                        Err(e) => tracing::warn!(db = %db, "D1 copy from the primary {primary}: {e}"),
+                    if let Err(e) = d1.take_copy(&*fwd, &primary, &db) {
+                        tracing::warn!(db = %db, "D1 copy from the primary {primary} not taken: {e}");
                     }
                 }
             })

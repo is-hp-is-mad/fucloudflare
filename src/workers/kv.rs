@@ -100,6 +100,60 @@ struct KvDeltaPayload {
     placements: Vec<(String, Placement)>,
 }
 
+/// The values a node without a disk of its own keeps, up to
+/// [`MEM_VALUES`]: past that some are let go, and asked of the namespace's
+/// primary when they are read.
+#[derive(Default)]
+struct MemBlobs {
+    values: HashMap<(String, String), Bytes>,
+    bytes: usize,
+}
+
+const MEM_VALUES: usize = 128 << 20;
+/// A value larger than this is not kept there at all.
+const MEM_VALUE: usize = 8 << 20;
+
+impl MemBlobs {
+    fn insert(&mut self, id: (String, String), value: Bytes) {
+        self.remove(&id);
+        if value.len() > MEM_VALUE {
+            return;
+        }
+        while self.bytes + value.len() > MEM_VALUES {
+            let Some(other) = self.values.keys().next().cloned() else { break };
+            self.remove(&other);
+        }
+        self.bytes += value.len();
+        self.values.insert(id, value);
+    }
+
+    fn get(&self, id: &(String, String)) -> Option<&Bytes> {
+        self.values.get(id)
+    }
+
+    fn remove(&mut self, id: &(String, String)) {
+        if let Some(old) = self.values.remove(id) {
+            self.bytes -= old.len();
+        }
+    }
+
+    fn drop_namespace(&mut self, ns: &str) {
+        let bytes = &mut self.bytes;
+        self.values.retain(|(n, _), v| {
+            let keep = n != ns;
+            if !keep {
+                *bytes -= v.len();
+            }
+            keep
+        });
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, id: &(String, String)) -> bool {
+        self.values.contains_key(id)
+    }
+}
+
 pub struct KvStore {
     dir: Option<PathBuf>,
     read_only: AtomicBool,
@@ -108,7 +162,7 @@ pub struct KvStore {
     index: Mutex<KvIndex>,
     write_lock: Mutex<()>,
     /// In-memory blob fallback for `open_ephemeral` (`--role accelerate`).
-    mem_blobs: Mutex<HashMap<(String, String), Bytes>>,
+    mem_blobs: Mutex<MemBlobs>,
     /// Where the quotas of users' namespaces come from; none: no quotas.
     limits: std::sync::OnceLock<LimitsSource>,
     /// How writes reach a namespace's primary on another node.
@@ -257,7 +311,7 @@ impl KvStore {
             sync_node: std::sync::RwLock::new(sync_node),
             index: Mutex::new(idx),
             write_lock: Mutex::new(()),
-            mem_blobs: Mutex::new(HashMap::new()),
+            mem_blobs: Mutex::default(),
             limits: std::sync::OnceLock::new(),
             forward: std::sync::OnceLock::new(),
             misses: Mutex::default(),
@@ -275,7 +329,7 @@ impl KvStore {
             sync_node: std::sync::RwLock::new(sync_node),
             index: Mutex::new(idx),
             write_lock: Mutex::new(()),
-            mem_blobs: Mutex::new(HashMap::new()),
+            mem_blobs: Mutex::default(),
             limits: std::sync::OnceLock::new(),
             forward: std::sync::OnceLock::new(),
             misses: Mutex::default(),
@@ -786,7 +840,7 @@ impl KvStore {
                 let _ = std::fs::remove_dir_all(dir.join("blobs").join(id));
             }
         } else {
-            self.mem_blobs.lock().unwrap().retain(|(ns, _), _| ns != id);
+            self.mem_blobs.lock().unwrap().drop_namespace(id);
         }
         Ok(tomb)
     }
@@ -810,7 +864,8 @@ impl KvStore {
             return Ok(None);
         }
         let Some(bytes) = self.read_blob(ns_id, key)? else {
-            return Ok(None);
+            // (let go of here for want of room: see `MemBlobs`)
+            return Ok(if self.dir.is_none() { self.ask_primary(ns_id, key) } else { None });
         };
         Ok(Some((bytes, entry.metadata)))
     }
@@ -1099,6 +1154,9 @@ impl KvStore {
     }
 }
 
+/// Bytes of values one delta takes along (at least one value).
+const DELTA_BYTES: usize = 16 << 20;
+
 impl KvStore {
     /// The delta since `since_rev` (crate::sync::SyncProvider); with `own`,
     /// past a full resync, only what that node wrote (crate::sync::written_by).
@@ -1107,7 +1165,7 @@ impl KvStore {
     fn export_of(&self, since_rev: u64, peer_epoch: Option<&str>, own: Option<&str>) -> Result<DomainDelta, String> {
         let mut payload = KvDeltaPayload::default();
         let mut wanted: Vec<(String, String, Option<u64>, Option<Value>, SyncMeta)> = Vec::new();
-        let (epoch, local_rev, full_resync) = {
+        let (epoch, mut to_rev, full_resync) = {
             let idx = self.index.lock().unwrap();
             let full_resync = peer_epoch != Some(idx.epoch.as_str()) || since_rev == 0 || since_rev > idx.local_rev;
             let threshold = if full_resync { 0 } else { since_rev };
@@ -1143,6 +1201,12 @@ impl KvStore {
             payload.placements = idx.placements.iter().filter(|(_, p)| fresh(&p.sync)).map(|(id, p)| (id.clone(), p.clone())).collect();
             (idx.epoch.clone(), idx.local_rev, full_resync)
         };
+        // What is sent at once has an end: the values in the order they were
+        // written here, as far as there is room for them, and the peer, which
+        // is told it got no further than that, asks for the rest next.
+        wanted.sort_by_key(|(.., sync)| sync.local_rev);
+        let mut room = DELTA_BYTES;
+        let mut first = true;
         for (ns_id, key, expiration, metadata, sync) in wanted {
             // a value written again since it was picked is newer than its stamp here: it
             // goes out with the next delta, under its own stamp, so this one is left out
@@ -1155,6 +1219,11 @@ impl KvStore {
                 continue;
             }
             if let Ok(Some(bytes)) = self.read_blob(&ns_id, &key) {
+                if bytes.len() > room && !first {
+                    to_rev = sync.local_rev.saturating_sub(1);
+                    break;
+                }
+                (room, first) = (room.saturating_sub(bytes.len() + 128), false);
                 payload.entries.push(KvSyncEntry { ns_id, key, expiration, metadata, value_b64: B64.encode(&bytes), sync });
             }
         }
@@ -1162,7 +1231,7 @@ impl KvStore {
             domain: "kv".into(),
             epoch,
             from_rev: if full_resync { 0 } else { since_rev },
-            to_rev: local_rev,
+            to_rev,
             full_resync,
             payload: serde_json::to_value(payload).map_err(|e| e.to_string())?,
         })
@@ -1249,7 +1318,7 @@ impl SyncProvider for KvStore {
                 if let Some(dir) = &self.dir {
                     let _ = std::fs::remove_dir_all(dir.join("blobs").join(&id));
                 } else {
-                    self.mem_blobs.lock().unwrap().retain(|(ns, _), _| ns != &id);
+                    self.mem_blobs.lock().unwrap().drop_namespace(&id);
                 }
             }
         }

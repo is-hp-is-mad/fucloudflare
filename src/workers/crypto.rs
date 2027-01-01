@@ -1018,6 +1018,12 @@ fn scrypt(password: &[u8], salt: &[u8], [n, r, p]: [u32; 3], len: usize, memory:
         return Err(operation_error("Invalid scrypt params"));
     }
     let mut out = vec![0u8; len];
+    // (what it works in is the node's memory, and not counted as the script's)
+    let needs = (u64::from(n) + u64::from(p)).saturating_mul(r.into()).saturating_mul(128).min(memory.min(MAX_SCRYPT_MEMORY) as u64);
+    let room = super::room::Reading::new(&super::running());
+    if !room.more_now(needs as usize) {
+        return Err(operation_error("the node has no memory left for scrypt"));
+    }
     // SAFETY: the pointers go with the lengths of their slices.
     let done = unsafe { lc::EVP_PBE_scrypt(password.as_ptr().cast(), password.len(), salt.as_ptr(), salt.len(), n.into(), r.into(), p.into(), memory.min(MAX_SCRYPT_MEMORY), out.as_mut_ptr(), out.len()) };
     ok(done).ok_or_else(|| operation_error("Invalid scrypt params"))?;

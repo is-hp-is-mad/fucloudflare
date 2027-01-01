@@ -874,7 +874,9 @@ export default {
   `request.cf` 有 `clientIp`、`country`、`city`、`colo`、`asn`、`httpProtocol` 等。Worker 拿访客的请求头去请求别人的服务器时，访客地址这几个头不会带出去。
 - **没有的**：WebAssembly、R2、Queues、Durable Objects、Service bindings。
 - **时间**：一次请求最多等 100 秒，已经开始应答的流和 WebSocket 不算（流最长 1 小时，WebSocket 最长 24 小时），定时任务 15 分钟，应答之后 `waitUntil` 再给 30 秒；一次执行最多 500 个子请求。等待不占 CPU 时间。
-- **内存**：一个 Worker 最多占 512 MiB（节点给 fucf 的内存不到 1 GiB 时是它的一半，不低于 256 MiB），超过就停下并报 `exceeded the memory limit`，不会拖垮节点；流式转手大文件不受影响。
+- **内存**：一个 Worker 最多占 512 MiB（节点给 fucf 的内存不到 1.5 GiB 时是它的三分之一，不低于 128 MiB），超过就停下并报 `exceeded the memory limit`；流式转手大文件不受影响。
+  一个节点上所有脚本和替它们存着的请求体合计最多占进程内存上限的 60%，其中一个普通账户最多一半；超过时停下占得多的（16 MiB 以上）那个。
+  每个节点同时跑 16 到 64 个，一个普通账户最多占四分之一，管理员的单个脚本最多四分之三，内置登录服务另有自己的名额；5 秒内等不到名额回 503。
   单个 `ArrayBuffer` 最多 128 MiB，字符串最多约 5.3 亿个字符，`BigInt` 最多 800 万位二进制；PBKDF2 最多 400 万轮，scrypt 最多用 160 MiB。
 
 - **隔离**：两个脚本之间什么都不共享。管理员的 Worker 像 Cloudflare 那样留着上下文给下一个请求用（模块顶层变量还在，省下编译的时间；抛错、超时的那次用过就丢，节点忙时也可能换新的），其他账户的 Worker 每个请求都新建上下文；`PATCH /workers/limits` 的 `warm_isolates` 可以改（0 都新建，1 只留管理员的，2 都留）。要跨请求可靠保存的东西放 KV 或 D1。
@@ -2085,8 +2087,10 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
 ### 源站看到什么
 
 - 访客自己发来的 `Cf-Access-*` 请求头总是去掉（不管这个路径受不受保护），`Cookie` 里的 `fucf_access` 和登录流程的 Cookie 也去掉。
-- 登录了的请求加上 `Cf-Access-Authenticated-User-Email` 和 `Cf-Access-Jwt-Assertion`（就是会话令牌）。源站可以用 `/cdn-cgi/access/certs` 的公钥验它：
-  `iss` 是 `https://<team_host>`，`aud` 是应用 ID 的列表，`host` 是主机名，还有 `email`、`sub`、`exp`。
+- 登录了的请求加上 `Cf-Access-Authenticated-User-Email` 和 `Cf-Access-Jwt-Assertion`（只对当前路径的应用有效的令牌）。源站可以用 `/cdn-cgi/access/certs` 的公钥验它：
+  `iss` 是 `https://<team_host>`，`aud` 是只含这个应用 ID 的列表，`host` 是主机名，还有 `email`、`sub`、`exp`。
+- 归普通用户所有的域名只能得知登录者的邮箱：没有姓名和用户组，`sub` 换成只在这个用户的站点之间相同的代号，`groups_claim` 固定为 `groups`。
+  访客第一次进入这样的应用时，登录域名上会先问一次是否继续，同一个浏览器记住 180 天。
 - 带登录身份的请求不走共享缓存（不读也不写），所以一个人登录后看到的内容不会给别人；没登录的请求在 Access 这一步就停下，也到不了缓存。
   `bypass` 的路径照常缓存。
 
@@ -2095,7 +2099,7 @@ GET|PUT|PATCH|DELETE  /zones/{id}/access/apps/{app_id}
 - 先把所有节点升级到带 Access 的版本，再建应用：旧版本的节点不认识 Access 应用，会照常放行。
 - 授权只在每个节点上限用一次；同一个授权在 60 秒内被拿到另一个节点上还能再用一次（它仍然只对原来的主机名、应用和登录者有效）。
 - 两个节点几乎同时第一次生成签名密钥时，同步后只留下一把，另一把签的会话要重新登录（只在刚开始配置的那一刻）。
-- 不覆盖原生反向代理（Caddy 式）规则和 Spectrum 转发；Worker 发给域名的子请求不经过 Access（Worker 是管理员写的代码，能拿到受保护路径的内容）。
+- 不覆盖原生反向代理（Caddy 式）规则和 Spectrum 转发；Worker 发给本账号域名的子请求凭它自己访客的会话进入受保护的路径，没有会话就是 401。
 
 ## 托管改写（Managed Transforms）
 
@@ -2298,6 +2302,7 @@ Cloudflare 令牌（Zone DNS 编辑权限）放在 WSL 的 `~/.config/fucf-cf-to
 
 - **Workers KV**：内置键值存储，可通过 `/client/v4/kv/namespaces` 管理命名空间与键值，并在 Worker 设置的 `kv_bindings` 中绑定到脚本的 `env`。
 - **Workers D1（SQLite）**：基于内嵌 SQLite 的关系型数据库，可通过 `/client/v4/d1/database` 创建与查询，并通过 `d1_bindings` 绑定到 `env`。
+  单个绑定参数最多 4 MiB，一次请求的参数合计 64 MiB，应答 32 MiB；普通账户的数据库合计最多 10 GiB（`d1_total_bytes`，管理员可改）。没有磁盘的节点只留 64 MiB 以下的副本（合计 192 MiB），更大的向主节点查询。
 - **Cron Triggers**：支持在 Worker 设置中配置 5 段式 UTC `crons` 表达式，按计划触发 `scheduled(controller, env, ctx)`，也可通过 `POST /client/v4/workers/scripts/{name}/scheduled` 手动触发。
 - **WebCrypto**：Worker 运行时内置 `crypto.getRandomValues` 与 `crypto.subtle`（摘要、HMAC、AES、RSA/ECDSA 签名与验签、PBKDF2/HKDF 等）。
 
