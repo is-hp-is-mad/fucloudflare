@@ -334,7 +334,7 @@ async fn grpc_to_a_node_of_the_build_before_fails_by_itself() {
     let (b, _, _) = two_nodes(&env, old_port).await;
     let origin = NodeOrigin { address: "127.0.0.1".into(), port: 1, scheme: "http".into(), sni: String::new(), host_header: "app.inside.example".into() };
     let mut target = b.node_relay_target("a", "app.inside.example", &origin).unwrap();
-    assert_eq!(target.tls, crate::edge::upstream::Tls::PinnedFirst);
+    assert_eq!(target.tls, crate::edge::upstream::Tls::Pinned);
     target.h2 = true;
     let call = Request::post("/x").header("content-type", "application/grpc").body(full(Bytes::new())).unwrap();
     let e = b.upstream.send(&target, call).await.unwrap_err();

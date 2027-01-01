@@ -333,11 +333,26 @@ struct Connector {
 struct Fallback {
     connector: TlsConnector,
     unpinned: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// The nodes that did show it.
+    pinned: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 const UNPINNED_FOR: Duration = Duration::from_secs(60);
 
 impl Fallback {
+    /// Whether the node there has shown the relay identity before: one that
+    /// has does not go back to before it knew it.
+    fn knows_better(&self, at: &str) -> bool {
+        self.pinned.lock().unwrap().contains(at)
+    }
+
+    fn showed_it(&self, at: &str) {
+        let mut pinned = self.pinned.lock().unwrap();
+        if pinned.len() < 1024 {
+            pinned.insert(at.to_string());
+        }
+    }
+
     fn lately(&self, at: &str) -> bool {
         self.unpinned.lock().unwrap().get(at).is_some_and(|since| since.elapsed() < UNPINNED_FOR)
     }
@@ -432,9 +447,16 @@ impl Connector {
                     // a node not upgraded yet, lately: as it was
                     Some(f) if f.lately(&at) => shake(f.connector.clone(), name, tcp).await?,
                     Some(f) => match shake(connector, name.clone(), tcp).await {
-                        Ok(s) => s,
+                        Ok(s) => {
+                            f.showed_it(&at);
+                            s
+                        }
+                        Err(e) if f.knows_better(&at) => {
+                            tracing::warn!(node = %at, "a node that has shown the fleet's relay identity did not this time ({e}): nothing is sent there");
+                            return Err(e);
+                        }
                         Err(e) => {
-                            tracing::debug!(node = %at, "no relay identity there ({e}): unverified TLS, as before the edge secret");
+                            tracing::warn!(node = %at, "no relay identity there ({e}): unverified TLS, as before the edge secret");
                             f.note(&at);
                             shake(f.connector.clone(), name, connect().await?).await?
                         }
@@ -512,6 +534,8 @@ pub struct Upstream {
     pinned: std::sync::RwLock<Option<Arc<ClientConfig>>>,
     /// The nodes [`Tls::PinnedFirst`] found without the relay identity lately.
     unpinned: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Those that have shown it.
+    showed: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Set once the node's limits are known ([`Upstream::meter_fleet`]).
     meter: MeterSlot,
     /// The places left for relays over HTTP/2 ([`RELAYS_OVER_H2`]).
@@ -617,6 +641,7 @@ impl Upstream {
             fleet: None,
             pinned: Default::default(),
             unpinned: Default::default(),
+            showed: Default::default(),
             meter: Default::default(),
             relays: Arc::new(tokio::sync::Semaphore::new(RELAYS_OVER_H2)),
         })
@@ -637,7 +662,12 @@ impl Upstream {
     /// Relay to the other nodes of the fleet whose edge secret is `edge`
     /// over TLS pinned to its relay identity ([`Tls::Pinned`]).
     pub fn pin_relays(&self, edge: &str) -> anyhow::Result<()> {
-        let cfg = super::tls::relay_client_config(edge)?;
+        self.pin_relays_to(&[edge])
+    }
+
+    /// The same, for any of these edge secrets.
+    pub fn pin_relays_to(&self, edges: &[&str]) -> anyhow::Result<()> {
+        let cfg = super::tls::relay_client_config(edges)?;
         *self.pinned.write().unwrap() = Some(cfg);
         self.clients.lock().unwrap().retain(|key, _| !matches!(key.0, Tls::Pinned | Tls::PinnedFirst));
         Ok(())
@@ -714,7 +744,7 @@ impl Upstream {
                 Some((TlsConnector::from(cfg.clone()), name))
             }
         };
-        let fallback = (t.tls == Tls::PinnedFirst).then(|| Fallback { connector: TlsConnector::from(self.no_verify.clone()), unpinned: self.unpinned.clone() });
+        let fallback = (t.tls == Tls::PinnedFirst).then(|| Fallback { connector: TlsConnector::from(self.no_verify.clone()), unpinned: self.unpinned.clone(), pinned: self.showed.clone() });
         let way = Self::way(t, offer);
         Ok(Connector {
             tls,

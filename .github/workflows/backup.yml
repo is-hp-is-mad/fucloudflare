@@ -2,12 +2,18 @@ name: backup
 
 # A copy of everything the fleet replicates, away from every node: pulled
 # from the panel's API, encrypted to an age public key (only whoever holds
-# the private key can read it), kept as a workflow artifact.
+# the private key can read it), kept for 90 days as an asset of the release
+# "backups" in a private repository. (Not in a public one: whoever holds an
+# old copy and, some day, the key reads everything. An artifact of a private
+# repository will do, too.)
 #
 # Set up (nothing happens until all three are there):
 #   secret   FUCF_BACKUP_URL            e.g. https://panel.example.com/client/v4/backup
 #   secret   FUCF_BACKUP_TOKEN          an API token with only "Backup Read"
 #   variable FUCF_BACKUP_AGE_RECIPIENT  an age public key (age1...); keep the private key offline
+# and, where this repository is public:
+#   variable FUCF_BACKUP_REPO           a private repository for the copies (owner/name, with at least one commit)
+#   secret   FUCF_BACKUP_REPO_TOKEN     a token that may write the contents of that one alone
 # Restore: age -d -i key.txt fucf-backup-*.json.gz.age > b.json.gz, then start a
 # node with --restore-from b.json.gz (see README, "备份与恢复").
 
@@ -29,13 +35,25 @@ jobs:
           URL: ${{ secrets.FUCF_BACKUP_URL }}
           TOKEN: ${{ secrets.FUCF_BACKUP_TOKEN }}
           RECIPIENT: ${{ vars.FUCF_BACKUP_AGE_RECIPIENT }}
+          PRIVATE: ${{ github.event.repository.private }}
+          REPO: ${{ vars.FUCF_BACKUP_REPO }}
+          REPO_TOKEN: ${{ secrets.FUCF_BACKUP_REPO_TOKEN }}
         run: |
           if [ -z "$URL" ] || [ -z "$TOKEN" ] || [ -z "$RECIPIENT" ]; then
             echo "backup is not set up (FUCF_BACKUP_URL, FUCF_BACKUP_TOKEN, FUCF_BACKUP_AGE_RECIPIENT): nothing to do"
             echo "ready=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          if [ -n "$REPO" ] && [ -n "$REPO_TOKEN" ]; then
+            to=repository
+          elif [ "$PRIVATE" = "true" ]; then
+            to=artifact
+          else
+            echo "::error::this repository is public, so the copies are not kept here: set FUCF_BACKUP_REPO and FUCF_BACKUP_REPO_TOKEN"
+            exit 1
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "to=$to" >> "$GITHUB_OUTPUT"
       - name: fetch and encrypt
         if: steps.setup.outputs.ready == 'true'
         env:
@@ -53,8 +71,23 @@ jobs:
           [ "$size" -gt 200 ] || { echo "the backup is suspiciously small ($size bytes)"; exit 1; }
           echo "NAME=$name.age" >> "$GITHUB_ENV"
           echo "encrypted backup: $name.age ($size bytes)"
-      - uses: actions/upload-artifact@v4
-        if: steps.setup.outputs.ready == 'true'
+      - name: keep it in the private repository
+        if: steps.setup.outputs.to == 'repository'
+        env:
+          GH_TOKEN: ${{ secrets.FUCF_BACKUP_REPO_TOKEN }}
+          REPO: ${{ vars.FUCF_BACKUP_REPO }}
+        run: |
+          set -euo pipefail
+          [ "$(gh api "repos/$REPO" --jq .private)" = "true" ] || { echo "::error::FUCF_BACKUP_REPO is not a private repository"; exit 1; }
+          gh release view backups --repo "$REPO" >/dev/null 2>&1 || gh release create backups --repo "$REPO" --title backups --notes "Encrypted copies of the fleet's state."
+          gh release upload backups "$NAME" --repo "$REPO"
+          # those of the last 90 days stay
+          before=$(date -u -d '90 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          gh release view backups --repo "$REPO" --json assets --jq ".assets[] | select(.createdAt < \"$before\") | .name" | while read -r old; do
+            gh release delete-asset backups "$old" --repo "$REPO" --yes
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.setup.outputs.to == 'artifact'
         with:
           name: ${{ env.NAME }}
           path: ${{ env.NAME }}

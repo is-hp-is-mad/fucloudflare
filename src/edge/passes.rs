@@ -37,7 +37,7 @@
 //! A check begun on one family may be answered from the other (the browser
 //! went from HTTP/3 to TCP in between): both places are filled then.
 
-use super::tunnel::{sign, unix, verify, SIGNED_FOR};
+use super::tunnel::{sign, unix, SIGNED_FOR};
 use super::upstream::{Target, Tls};
 use super::waf::{unix_now, Verdict};
 use super::{full, Body, Edge};
@@ -431,7 +431,7 @@ impl Edge {
         #[cfg(test)]
         self.waf.passes.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (now, id, ip) = (unix().to_string(), id.simple().to_string(), ip.map_or(LOOK.to_string(), |ip| ip.to_string()));
-        let signature = sign(self.tunnels.key2.get()?, &["edge-pass", &now, &id, &ip]);
+        let signature = sign(&*self.tunnels.key2()?, &["edge-pass", &now, &id, &ip]);
         self.ask_node(addr, name, ASK_HEADER, format!("{now} {id} {ip} {signature}")).await
     }
 
@@ -495,7 +495,7 @@ impl Edge {
     /// Does the question come from a node of the fleet, fresh and signed?
     pub(super) fn asked_by_node(&self, from: IpAddr, at: &str, signed: &[&str], signature: &str) -> bool {
         let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
-        fresh && super::cgi::is_fucf_node(from, &self.store.snapshot().nodes) && self.tunnels.key2.get().is_some_and(|key| verify(key, signed, signature))
+        fresh && super::tunnel::sender(&self.store.snapshot(), from).is_some() && self.tunnels.signed2(signed, signature)
     }
 }
 

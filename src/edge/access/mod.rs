@@ -724,6 +724,31 @@ pub fn gate_subrequest(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str,
     }
 }
 
+/// Whether a request that another node let pass its gate, and that node is
+/// one of less trust, may go on to what stands behind `host`: where an
+/// application guards the path, with the token of somebody who signed in on
+/// this host. What the request says of who that is becomes what the token
+/// says.
+pub fn vouched(snap: &Snapshot, zone: &ZoneSnap, host: &str, path: &str, headers: &mut HeaderMap) -> bool {
+    let now = unix_now();
+    let token = headers.get("cf-access-jwt-assertion").and_then(|v| v.to_str().ok()).map(str::to_string);
+    let session = token.as_deref().and_then(|t| keys::read_session(&snap.access_keys, t, host, now)).filter(|s| s.aud.iter().any(|a| s.ends(a) > now));
+    for name in headers.keys().filter(|k| k.as_str().starts_with("cf-access-")).cloned().collect::<Vec<_>>() {
+        headers.remove(name);
+    }
+    let known = session.is_some();
+    if let (Some(s), Some(token)) = (session, token) {
+        if let (false, Ok(v)) = (s.identity.email.is_empty(), HeaderValue::from_str(&s.identity.email)) {
+            headers.insert("cf-access-authenticated-user-email", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&token) {
+            headers.insert("cf-access-jwt-assertion", v);
+        }
+    }
+    // (a path that a rule rewrote is not the one the visitor asked for, and was let in by)
+    known || !guards(zone, host, path) || zone.transforms.iter().any(|(rule, _)| rule.rewrite_path.is_some())
+}
+
 /// Whether an application that does not let everyone through covers this address.
 pub fn guards(zone: &ZoneSnap, host: &str, path: &str) -> bool {
     !zone.access.is_empty()

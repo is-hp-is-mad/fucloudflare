@@ -5210,7 +5210,7 @@ POST   /fleet/{node}/detect/apply         {"fields": ["colo", "ipv4", "ipv6", "c
 GET    /fleet/airports?code=NRT           one airport of the embedded table
 GET    /fleet/airports?lat=..&lon=..      the airport a place is named after, and the five nearest
 POST   /fleet/locate                      {"ip": "..."}: GeoIP place of a public address and the airport it is named after
-GET    /fleet/security                    {"strict_relays", "revoked_accelerate", "modified_on"}: see "Between nodes"
+GET    /fleet/security                    {"strict_relays", "revoked_accelerate", "edge_generation", "modified_on"}: see "Between nodes"
 PUT    /fleet/security  PATCH             {"strict_relays": true|false, "revoked_accelerate": ["node name", ...]}: the fields
                                            given are changed (admins; 409 on an accelerate node)
 GET    /nodes
@@ -5806,9 +5806,11 @@ fucf --role accelerate --api-token fucf_acc1.tyo1.<...> --peers peer.example.com
   one goes to a full node (see "What accelerate nodes are not sent" below). Certificate keys it does
   get: it terminates TLS.
 - `PUT /fleet/security {"revoked_accelerate": ["tyo1"]}` revokes a name: its credential is answered
-  `401` from then on. The host still knows the edge secret, so also remove it from the node list
-  (relays and presence are only taken from node addresses); to shut it out of everything, change the
-  token and give every accelerate node a new credential.
+  `401` from then on, and nothing it sends counts as another node's. It has seen the edge secret, so
+  that is renewed too (`edge_generation` counts up): full nodes make the next one from the token, the
+  accelerate nodes that stay find it in the configuration, each in an envelope only its own credential
+  opens; no restart, no new credential. Both are taken for some minutes, so relays go on; clearances
+  end, and visitors are checked again. Upgrade nodes of older builds before revoking.
 - An accelerate node still started with the token works as before (it says it is accelerate).
 
 #### What accelerate nodes are not sent
@@ -5911,18 +5913,24 @@ to a node, WAF clearances (challenges, widget tokens, waiting room admissions) a
   the address of a `NODE` record that names it, with that record's port (the scheme's default when
   it has none) or a port one of the zone's origin rules sets. Anything else is a 403, so the edge
   secret (which accelerate nodes hold) does not let a node be sent to arbitrary addresses.
-- While `strict_relays` is off, an upgraded full node also sends the token-signed headers of nodes
+- What an accelerate node sends on counts only for what it may serve: a host on its `accel_hosts` (or
+  of a proxy rule that names it), the tunnel that host's record names, and, where Access guards the
+  address, only with the token of somebody who signed in on that host; anything else is a 403. The
+  visitor's address in a hand-over may not be a private one. An accelerate node may hold tunnel
+  connections, but is asked only when no full node holds one of the same tunnel.
+- While `strict_relays` is off (needed only with builds from before December 2026), an upgraded full node also sends the token-signed headers of nodes
   not upgraded yet (`fucf-tunnel-relay`, `fucf-tunnel-presence`, `fucf-node-relay`) and takes them;
-  when a node does not show the relay identity it falls back to unverified TLS to it for 60 seconds.
-  An active attacker on the path can force that fallback, as before.
-- `PUT /fleet/security {"strict_relays": true}` (synced to every node): relays go only pinned and
-  signed with the edge secret; the token-signed headers are ignored. Turn it on once no node runs an
-  older build: nodes not upgraded can then neither relay to nor take relays from the others.
-- Clearances and SRS addresses made with the token before the upgrade are still taken by full nodes.
-  New ones are made with the edge secret, which nodes not upgraded yet do not take: during the
-  roll-out a visitor may see a challenge again when moved to such a node.
+  to a node that never showed the relay identity it falls back to unverified TLS for 60 seconds; one
+  that did once is not spoken to without it again.
+- While it is on (the default; `PUT /fleet/security`, synced to every node) relays go only pinned and
+  signed with the edge secret; the token-signed headers are ignored. Nodes not upgraded can then
+  neither relay to nor take relays from the others.
+- Clearances made with the token before the upgrade are still taken by full nodes. New ones are made
+  with the edge secret, which nodes not upgraded yet do not take: during the roll-out a visitor may
+  see a challenge again when moved to such a node. SRS addresses are made by full nodes alone and
+  signed with the token; those signed with the edge secret are taken until 2027-02-15.
 
 Roll-out order: 1) upgrade every peer; 2) upgrade every accelerate node (still with the token);
 3) on a peer, `fucf accelerate-key --node <name>` for each accelerate node and restart it with that
-credential in place of the token (`--api-token`); 4) when every node
-runs the new build, `PUT /fleet/security {"strict_relays": true}`.
+credential in place of the token (`--api-token`). Turn `strict_relays` off before, and on again when
+every node runs the new build.

@@ -1667,8 +1667,8 @@ WantedBy=multi-user.target
 - 每个节点（包括 accelerate 节点）每 6 小时把手里的副本写成一份备份到 `<数据目录>/backups`，保留最近 28 份
   （`FUCF_BACKUP_DIR`、`FUCF_BACKUP_EVERY_HOURS`、`FUCF_BACKUP_KEEP`）。不在同一家云的节点上的备份就是异地备份。
 - `GET /client/v4/backup`：现拿一份（管理员，或只有 “Backup Read” 权限的令牌）。
-- `.github/workflows/backup.yml`：每天从面板拉一份，用 age 公钥加密后存为 workflow artifact（90 天）。仓库是公开的，所以只存加密后的；
-  需要 secret `FUCF_BACKUP_URL`、`FUCF_BACKUP_TOKEN` 和变量 `FUCF_BACKUP_AGE_RECIPIENT`，私钥自己离线保管。
+- `.github/workflows/backup.yml`：每天从面板拉一份，用 age 公钥加密，留 90 天。仓库是公开的，所以放进另一个私有仓库的 release `backups`
+  （变量 `FUCF_BACKUP_REPO`，加一个只能写那个仓库的 secret `FUCF_BACKUP_REPO_TOKEN`）；仓库本身是私有的时候也可以存为 workflow artifact。需要 secret `FUCF_BACKUP_URL`、`FUCF_BACKUP_TOKEN` 和变量 `FUCF_BACKUP_AGE_RECIPIENT`，私钥自己离线保管。
 - 恢复：拿任意一份备份（`age -d -i key.txt x.json.gz.age > x.json.gz`），在一台新机器（或幸存的节点上改成 `FUCF_ROLE=peer`）
   用 `FUCF_RESTORE_FROM=/path/x.json.gz` 启动一次，再把注册商那里的 NS 记录指向还活着的节点。
 
@@ -2394,8 +2394,9 @@ FUCF_API_TOKEN=fucf_acc1.tyo1.<...> fucf --role accelerate --peers peer.example.
 - 它只能调 `GET`/`POST /replication/sync`（配置与 `kv`、`d1` 两类数据，从不给账户和其他数据；只能推自己的上报）、
   `GET /replication/whoami`、`GET /releases/{sha256}/binary`、登记自己用的 `POST /nodes` 和 `PATCH /nodes/{id}`，其他一律 `403`。
 - 配置里提供服务和缓存用不到的密钥不发给它；还要用这些密钥的请求交给完整节点处理（见下面的“加速节点收不到的密钥”）。证书私钥照发，因为它要终止 TLS。
-- 吊销：`PUT /fleet/security {"revoked_accelerate": ["tyo1"]}`（随配置同步），之后这个凭据一律 `401`。那台机器仍知道边缘密钥，
-  所以同时把它从节点列表里删掉（转发和在线通告只认节点列表里的地址）；要彻底隔绝，换机群令牌并给所有加速节点重新生成凭据。
+- 吊销：`PUT /fleet/security {"revoked_accelerate": ["tyo1"]}`（随配置同步），之后这个凭据一律 `401`，它发来的转发、转交、在线通告和面板跳转也不再认。
+  那台机器见过边缘密钥，所以边缘密钥同时换一把（`edge_generation` 加一）：完整节点用令牌算出新的，留下的加速节点从配置里拿到只有自己凭据能打开的一份，不用重启也不用换凭据。
+  换的时候节点之间两把都认几分钟，转发不断；访客手里的放行凭证作废，要重新过一次质询。机群里还有不认识这一项的旧版本节点时先升级再吊销。
 - 仍用机群令牌启动的加速节点照旧工作（自己声明是加速节点）。
 
 #### 加速节点收不到的密钥
@@ -2463,14 +2464,16 @@ curl -s -X PATCH $BASE/zones/$ZONE/settings/non_secret_request_headers -H "Autho
   `fucf-edge-pass` 是一个节点拿着人机验证的通行去问发证的节点（见 docs/challenge.md 的“一张通行两个地址”），不管对方是完整节点还是加速节点；`fucf-edge-reopen` 同样，问的是断了的 WebSocket 能不能免验证重连（同一篇的“断线重连免验证”）。
   收到 `NODE` 转交的节点只连自己配置里有的源站：某条指向本节点的 `NODE` 记录的地址，加上那条记录的端口（没写就是协议的默认端口）
   或者这个域名的回源规则设的端口；别的地址和端口一律 403，所以拿到边缘密钥的加速节点也不能借它去连任意地址。
-- `strict_relays` 关闭时（默认），升级后的完整节点同时发送和接受旧版本用令牌签名的请求头（`fucf-tunnel-relay`、`fucf-tunnel-presence`、
-  `fucf-node-relay`）；对方节点不出示转发身份时，60 秒内对它退回不校验证书的 TLS。路径上的主动攻击者能强迫这种退回，和以前一样。
-- `PUT /fleet/security {"strict_relays": true}`（随配置同步到所有节点）：只走钉住的 TLS 和边缘密钥签名，忽略令牌签名的请求头。
-  所有节点都升级之后再开：没升级的节点之后既不能转发给别的节点，也收不到别的节点的转发。
-- 升级前用令牌做的放行凭证和 SRS 地址，完整节点仍然认；新做的用边缘密钥，没升级的节点不认，所以升级期间访客被换到旧节点上可能要重新过一次质询。
+- 加速节点转来的东西只在它能服务的范围内算数：主机名要在它的 `accel_hosts` 里（或有指名它的反向代理规则），隧道要是这个主机名的记录指的那一条，
+  地址受 Access 保护时还要带着这个主机名下登录者的令牌，否则 403；转交时报的访客地址不能是内网地址。加速节点也可以拿着隧道连接，但只有没有完整节点拿着同一条隧道时才找它。
+- `strict_relays` 关掉时（2026 年 12 月之前的版本还在机群里才需要），升级后的完整节点同时发送和接受旧版本用令牌签名的请求头（`fucf-tunnel-relay`、`fucf-tunnel-presence`、
+  `fucf-node-relay`）；对方节点从没出示过转发身份时，60 秒内对它退回不校验证书的 TLS；出示过一次的节点不再退回，日志里有警告。
+- `strict_relays` 打开时（默认，`PUT /fleet/security` 可改，随配置同步到所有节点）：只走钉住的 TLS 和边缘密钥签名，忽略令牌签名的请求头。
+  没升级的节点之后既不能转发给别的节点，也收不到别的节点的转发。
+- 升级前用令牌做的放行凭证，完整节点仍然认；新做的用边缘密钥，没升级的节点不认，所以升级期间访客被换到旧节点上可能要重新过一次质询。SRS 地址只由完整节点做，用令牌签名；用边缘密钥签过的认到 2027-02-15。
 
 升级顺序：1）升级所有 peer 节点；2）升级所有加速节点（仍用令牌）；3）在 peer 上为每个加速节点运行 `fucf accelerate-key --node <名字>`，
-用凭据代替令牌重启它；4）所有节点都是新版本之后，`PUT /fleet/security {"strict_relays": true}`。接口见 `docs/api.md` 的“Between nodes”。
+用凭据代替令牌重启它。升级期间要先 `PUT /fleet/security {"strict_relays": false}`，全部升级后再打开。接口见 `docs/api.md` 的“Between nodes”。
 
 ### 原生反向代理、Hysteria 2 回落、`/cdn-cgi/*` 与节点内回源
 

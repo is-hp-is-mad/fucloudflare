@@ -997,7 +997,7 @@ async fn main() -> anyhow::Result<()> {
     // fleet share it, so they accept each other's, and restarts do not void
     // them. Full nodes also take those made from the token itself (before the upgrade).
     let waf = {
-        let (secret, former) = secrets.clearance();
+        let (secret, former) = secrets.clearance(&store.fleet_security());
         Arc::new(edge::waf::Waf::with_secret(&secret).also_taking(former.as_deref()))
     };
     // TLS session tickets are this node's own (random keys, in memory only)
@@ -1461,7 +1461,7 @@ async fn main() -> anyhow::Result<()> {
             // secret: every node of a fleet shares it, so a bounce for what
             // one node forwarded can come back to any of them (full nodes
             // also take what was signed with the token before the upgrade).
-            let (secret, former) = secrets.mail();
+            let (secret, former) = secrets.mail(u64::try_from(chrono::Utc::now().timestamp() / 86400).unwrap_or(0));
             let mut mail = mail::Mail::new(store.clone(), &secret, hosts, relay)?.also_taking(former);
             if let Some(out) = &outbound {
                 mail = mail.sending_through(out.clone());
@@ -1488,8 +1488,8 @@ async fn main() -> anyhow::Result<()> {
     // very node by its address: on every node, with or without a panel host (edge, asked_directly)
     let _ = edge.own_api.set(args.api_listen);
     let _ = edge.panel_seal.set(secrets.panel_seal());
-    if let Some(other) = secrets.other_panel_seal() {
-        let _ = edge.panel_seal_also.set(other);
+    if secrets.token.is_some() {
+        let _ = edge.panel_seal_also.set(fleetkey::panel_seal(&secrets.edge));
     }
     if let Some(host) = &panel_host {
         let _ = edge.panel.set((host.clone(), args.api_listen));
@@ -1505,6 +1505,7 @@ async fn main() -> anyhow::Result<()> {
         Some(token) => edge.use_fleet_token(token),
         None => edge.use_edge_secret(&secrets.edge),
     }
+    tokio::spawn(edge.clone().follow_edge_secret(secrets.clone()));
     let fleet_port = edge::tunnel::fleet_https_port(&args.https_listen, args.fleet_https_port);
     tracing::info!(port = fleet_port, "other nodes are reached on this HTTPS port (tunnel relays and presence)");
     edge.tunnels.set_port(fleet_port);

@@ -428,6 +428,8 @@ async fn a_hand_over_signed_with_the_token_counts_only_until_relays_are_strict()
     let svc = service(hits.clone()).await;
     let zone = env.store.create_zone("inside.example").unwrap().id;
     node_record(&env.store, &zone, "app", "a", svc);
+    assert!(env.store.fleet_security().strict_relays, "unless it is turned off");
+    strict_relays(&env.store, false).await;
 
     // a node not upgraded yet signs with the token's key; an upgraded one with the edge secret's
     for v2 in [false, true] {
@@ -498,6 +500,7 @@ async fn a_hand_over_goes_only_to_a_node_that_shows_the_fleets_relay_identity() 
     node_record(&env.store, &zone, "app", "a", svc);
 
     // while relays are not strict, b falls back to what nodes not upgraded yet do
+    strict_relays(&env.store, false).await;
     let r = ask_at(b_port, "GET", "app.inside.example", "/compat", "", "").await;
     assert!(r.status == 200 && r.body.contains("svc GET /compat"), "{} {}", r.status, r.body);
     // strict: no relay over TLS b cannot pin
@@ -505,6 +508,111 @@ async fn a_hand_over_goes_only_to_a_node_that_shows_the_fleets_relay_identity() 
     let r = ask_at(b_port, "GET", "app.inside.example", "/strict", "", "").await;
     assert!(r.status >= 500, "{} {}", r.status, r.body);
     assert_eq!(hits.load(Ordering::SeqCst), 1, "nothing went on to the origin");
+}
+
+/// A node that has shown the relay identity is not spoken to without it
+/// afterwards, strict or not.
+#[tokio::test]
+async fn a_node_that_has_shown_its_identity_does_not_lose_it() {
+    let env = setup().await;
+    let (b, b_port, b_tls_port) = second_edge(&env).await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
+    for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
+        let _ = edge.node_name.set(name.into());
+        edge.use_fleet_token(FLEET_TOKEN);
+        edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
+        edge.tunnels.addrs.lock().unwrap().insert("b".into(), ([127, 0, 0, 1], b_tls_port).into());
+    }
+    strict_relays(&env.store, false).await;
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let svc = service(hits.clone()).await;
+    node_record(&env.store, &zone, "app", "a", svc);
+    assert_eq!(ask_at(b_port, "GET", "app.inside.example", "/one", "", "").await.status, 200);
+    b.upstream.pin_relays("an edge secret of another fleet").unwrap();
+    assert!(ask_at(b_port, "GET", "app.inside.example", "/two", "", "").await.status >= 500);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// What an accelerate node sends on is taken for the sites it serves, and
+/// behind Access only with the token of somebody who signed in; one whose
+/// credential was taken back is no node any more.
+#[tokio::test]
+async fn an_accelerate_node_sends_on_only_what_is_its_to_send() {
+    use crate::edge::access::{app::AccessApp, keys, unix_now};
+    let env = setup().await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.3" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.1", "role": "accelerate", "accel_hosts": ["app.inside.example"] })).unwrap();
+    let _ = env.edge.node_name.set("a".into());
+    env.edge.use_fleet_token(FLEET_TOKEN);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let svc = service(hits.clone()).await;
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    node_record(&env.store, &zone, "app", "a", svc);
+    node_record(&env.store, &zone, "other", "a", svc);
+    let sent = async |host: &str, path: &str, more: &str| ask_at(env.port, "GET", host, path, &(hand_over(true, svc, host) + more), "").await;
+    assert_eq!(sent("app.inside.example", "/", "").await.status, 200);
+    assert_eq!(sent("other.inside.example", "/", "").await.status, 403);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // an address Access guards
+    let app = env.store.save_item::<AccessApp>(&zone, None, json!({ "name": "x", "domain": "app.inside.example", "paths": ["/admin"], "include": { "everyone": true } }), true).unwrap().meta.id;
+    env.store.ensure_access_keys_async().await.unwrap();
+    let forged = "Cf-Access-Authenticated-User-Email: root@example.com\r\n";
+    assert_eq!(sent("app.inside.example", "/admin", forged).await.status, 403);
+    let now = unix_now();
+    let token = |host: &str| {
+        let claims = json!({ "iss": "https://t", "aud": [app], "sub": "u1", "email": "a@example.com", "host": host, "iat": now, "exp": now + 600, "typ": keys::SESSION_TYP });
+        env.store.snapshot().access_keys.sign_jws(&claims).unwrap()
+    };
+    assert_eq!(sent("app.inside.example", "/admin", &format!("Cf-Access-Jwt-Assertion: {}\r\n", token("other.inside.example"))).await.status, 403);
+    assert_eq!(sent("app.inside.example", "/admin", &format!("{forged}Cf-Access-Jwt-Assertion: {}\r\n", token("app.inside.example"))).await.status, 200);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("cf-access-authenticated-user-email", "root@example.com".parse().unwrap());
+    headers.insert("cf-access-jwt-assertion", token("app.inside.example").parse().unwrap());
+    let snap = env.store.snapshot();
+    assert!(crate::edge::access::vouched(&snap, snap.edge_zone("app.inside.example").unwrap(), "app.inside.example", "/admin", &mut headers));
+    assert_eq!(headers["cf-access-authenticated-user-email"], "a@example.com", "who it is, the token says");
+
+    // taken back: its header counts for nothing, the request is a visitor's
+    env.store.set_fleet_security_async(|cur| cur.patched(&json!({ "revoked_accelerate": ["b"] })).map_err(StoreError::Invalid)).await.unwrap();
+    let before = hits.load(Ordering::SeqCst);
+    let snap = env.store.snapshot();
+    assert!(crate::edge::tunnel::sender(&snap, "127.0.0.1".parse().unwrap()).is_none());
+    assert_ne!(sent("www.example.com", "/echo-headers", "").await.status, 403);
+    assert_eq!(hits.load(Ordering::SeqCst), before);
+}
+
+/// While the edge secret is renewed, nodes that know of it and nodes that do
+/// not yet go on reaching each other; afterwards the old one counts no more.
+#[tokio::test]
+async fn relays_go_on_while_the_edge_secret_is_renewed() {
+    let env = setup().await;
+    let (b, b_port, b_tls_port) = second_edge(&env).await;
+    env.store.save_node(None, json!({ "name": "a", "ipv4": "127.0.0.1" })).unwrap();
+    env.store.save_node(None, json!({ "name": "b", "ipv4": "127.0.0.2" })).unwrap();
+    for (edge, name) in [(&env.edge, "a"), (&b, "b")] {
+        let _ = edge.node_name.set(name.into());
+        edge.use_fleet_token(FLEET_TOKEN);
+        edge.tunnels.addrs.lock().unwrap().insert("a".into(), ([127, 0, 0, 1], env.tls_port).into());
+        edge.tunnels.addrs.lock().unwrap().insert("b".into(), ([127, 0, 0, 1], b_tls_port).into());
+    }
+    let zone = env.store.create_zone("inside.example").unwrap().id;
+    let svc = service(Arc::default()).await;
+    node_record(&env.store, &zone, "app", "a", svc);
+    let (old, new) = (crate::fleetkey::edge_secret(FLEET_TOKEN), crate::fleetkey::edge_secret_at(FLEET_TOKEN, 1));
+    // (each step of one node with each the other may be at then; the relay identity a shows is the process's in these tests)
+    for (a_has, b_has) in [((&old, Some(&new)), (&old, None)), ((&old, Some(&new)), (&old, Some(&new))), ((&new, Some(&old)), (&old, Some(&new))), ((&new, Some(&old)), (&new, Some(&old))), ((&new, None), (&new, Some(&old)))] {
+        b.renew_edge_secret(b_has.0, b_has.1.map(|s| s.as_str()));
+        env.edge.renew_edge_secret(a_has.0, a_has.1.map(|s| s.as_str()));
+        let r = ask_at(b_port, "GET", "app.inside.example", "/", "", "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    b.renew_edge_secret(&old, None);
+    env.edge.renew_edge_secret(&new, None);
+    assert!(ask_at(b_port, "GET", "app.inside.example", "/", "", "").await.status >= 500);
+    env.edge.renew_edge_secret(&old, None);
 }
 
 /// The zone's upper tier (`cache_tier_node`) takes what another node fetches

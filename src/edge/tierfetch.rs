@@ -175,13 +175,13 @@ impl Edge {
             EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, why.to_string())
                 .hint("这个域名的改写规则给源站设了加速节点没有的请求头，要经完整节点回源；现在没有可用的完整节点。")
         };
-        let key2 = self.tunnels.key2.get().ok_or_else(|| unavailable("this node holds no edge secret"))?;
+        let key2 = self.tunnels.key2().ok_or_else(|| unavailable("this node holds no edge secret"))?;
         let (node, addr) = self.full_node().ok_or_else(|| unavailable("no full node is up to fetch from the origin"))?;
         let now = unix().to_string();
         let visitor = info.ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_else(|| "-".into());
         let over_tls = if info.ssl { "1" } else { "0" };
         let ids = if rules.is_empty() { "-".to_string() } else { rules.join(",") };
-        let signature = sign(key2, &["edge-tier2", &now, &visitor, over_tls, &zone.zone.id, &ids, &info.method, &info.host, pq]);
+        let signature = sign(&key2, &["edge-tier2", &now, &visitor, over_tls, &zone.zone.id, &ids, &info.method, &info.host, pq]);
         let target = Target {
             host: addr.ip().to_string(),
             alternates: Vec::new(),
@@ -238,7 +238,9 @@ impl Edge {
             return None;
         }
         let value = req.headers_mut().remove(EDGE_TIER2_HEADER)?;
-        let key2 = self.tunnels.key2.get().filter(|_| !self.secrets_elsewhere())?;
+        if self.secrets_elsewhere() {
+            return None;
+        }
         let value = value.to_str().ok()?.to_string();
         let f: Vec<&str> = value.split(' ').collect();
         let [at, visitor, over_tls, zone_id, ids, signature] = f.as_slice() else {
@@ -249,8 +251,9 @@ impl Edge {
         let host = request_host(&host);
         let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
         let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
-        let from_node = super::cgi::is_fucf_node(ip.to_canonical(), &self.store.snapshot().nodes);
-        let signed = verify(key2, &["edge-tier2", at, visitor, over_tls, zone_id, ids, req.method().as_str(), &host, &pq], signature);
+        let snap = self.store.snapshot();
+        let from_node = super::tunnel::sender(&snap, ip).is_some_and(|s| s.serves(&snap, &host, req.uri().path()));
+        let signed = self.tunnels.signed2(&["edge-tier2", at, visitor, over_tls, zone_id, ids, req.method().as_str(), &host, &pq], signature);
         if !(fresh && from_node && signed && matches!(*over_tls, "0" | "1")) {
             tracing::warn!(client = %ip, "a tier fetch that does not verify: ignored");
             return None;
