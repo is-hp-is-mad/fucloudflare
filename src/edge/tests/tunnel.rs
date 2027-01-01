@@ -492,6 +492,24 @@ async fn a_node_without_a_connection_relays_to_the_node_that_has_one() {
     let now = chrono::Utc::now().timestamp();
     let forged = send(&env, "GET", "www.example.com", "/echo-headers", &format!("Fucf-Tunnel-Relay: {id}.{now}.{}\r\n", "ab".repeat(32)), "").await;
     assert!(forged.status == 200 && forged.body.contains("origin=main") || forged.body.contains("host: www.example.com"), "{}", forged.body);
+
+    // from an accelerate node only for a site it serves, and only down the tunnel that site's record names
+    let node = |name: &str| env.store.snapshot().nodes.iter().find(|n| n.name == name).unwrap().id.clone();
+    let b_is = |hosts: &[&str]| {
+        env.store.save_node(Some(&node("a")), json!({ "ipv4": "127.0.0.3" })).unwrap();
+        env.store.save_node(Some(&node("b")), json!({ "ipv4": "127.0.0.1", "role": "accelerate", "accel_hosts": hosts })).unwrap();
+    };
+    let sent = async |host: &str| {
+        let now = chrono::Utc::now().timestamp().to_string();
+        let signature = crate::edge::tunnel::sign(&b.tunnels.key2().unwrap(), &["relay2", &id, &now, "GET", host, "/echo-headers"]);
+        send(&env, "GET", host, "/echo-headers", &format!("Fucf-Tunnel-Relay2: {id}.{now}.{signature}\r\n"), "").await
+    };
+    b_is(&["www.example.com"]);
+    assert_eq!(sent("only.example.com").await.status, 403);
+    assert_eq!(sent("www.example.com").await.status, 403, "no record there names the tunnel");
+    b_is(&["only.example.com"]);
+    let r = sent("only.example.com").await;
+    assert!(r.status == 200 && r.body.contains("svc GET /echo-headers"), "{} {}", r.status, r.body);
 }
 
 /// A GET to the plain-HTTP listener at `port`.

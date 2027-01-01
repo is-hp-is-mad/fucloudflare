@@ -421,7 +421,7 @@ impl Edge {
     async fn ask_keeper_at(&self, zone_name: &str, made: &Made, what: &str, ip: IpAddr, within: u32) -> Option<(Said, Option<IpAddr>)> {
         let (_, addr) = self.maker_of(made)?;
         let f = [super::tunnel::unix().to_string(), what.to_string(), made.id.simple().to_string(), ip.to_string(), within.to_string()];
-        let signature = super::tunnel::sign(self.tunnels.key2.get()?, &["edge-reopen", &f[0], &f[1], &f[2], &f[3], &f[4]]);
+        let signature = super::tunnel::sign(&*self.tunnels.key2()?, &["edge-reopen", &f[0], &f[1], &f[2], &f[3], &f[4]]);
         self.ask_node(addr, zone_name, REOPEN_HEADER, format!("{} {signature}", f.join(" "))).await
     }
 

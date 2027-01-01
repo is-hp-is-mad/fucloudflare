@@ -31,11 +31,11 @@ jobs:
     name: build fucf
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: compat
       # A plain glibc release build: the jobs below run it on the same image.
@@ -46,7 +46,7 @@ jobs:
           mkdir -p dist
           cp target/release/fucf dist/fucf-linux-x86_64
           ./dist/fucf-linux-x86_64 --version || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fucf-compat
           path: dist/
@@ -66,10 +66,10 @@ jobs:
       # the provider's HTTP exchanges, uploaded below; the token in them is dead once the job ends
       TF_LOG_PROVIDER: DEBUG
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fucf-compat
           path: dist
@@ -153,7 +153,7 @@ jobs:
           terraform destroy -auto-approve
           source ../lib.sh
           must "no zone example.com left" '.result | length == 0' "$(admin GET "/zones?name=example.com")"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: compat-terraform-logs
@@ -171,14 +171,14 @@ jobs:
       WRANGLER_VERSION: 4.155.0
       WRANGLER_SEND_METRICS: "false"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fucf-compat
           path: dist
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: start fucf
@@ -242,7 +242,7 @@ jobs:
           BODY=$(curl -sS -m 10 -H "Host: worker.example.net" "$FUCF_EDGE/")
           [ "$BODY" = "compat worker ok" ] || { echo "::error::the edge answered: $BODY"; exit 1; }
           echo "ok: the edge runs the deployed Worker"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: compat-wrangler-logs
@@ -260,21 +260,19 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     env:
+      GOTOOLCHAIN: go1.25.10
       LEGO_VERSION: v4.35.2
       PEBBLE_VERSION: v2.10.1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fucf-compat
           path: dist
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.25.10"
-          cache: false
-      # go install checks both modules against the Go checksum database. The
+      # The runner's own Go fetches this toolchain (GOTOOLCHAIN) and, as for
+      # both modules, checks it against the Go checksum database. The
       # pebble module's own directory holds its test config and test CA.
       - name: install lego and pebble
         run: |
@@ -340,7 +338,7 @@ jobs:
           openssl x509 -in "$CRT" -noout -subject -issuer -ext subjectAltName | tee "$RUNNER_TEMP/cert.txt"
           grep -q 'DNS:compat.example.com' "$RUNNER_TEMP/cert.txt" || { echo "::error::certificate does not name compat.example.com"; exit 1; }
           grep -qi 'pebble' "$RUNNER_TEMP/cert.txt" || { echo "::error::certificate not issued by pebble"; exit 1; }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: compat-dns01-logs
@@ -370,10 +368,10 @@ jobs:
       # (the runner context is not available at job level, hence a fixed path)
       FUCF_TLS_CERT_DIR: /tmp/compat-certs
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fucf-compat
           path: dist
@@ -440,7 +438,7 @@ jobs:
           sleep 1
           python3 scripts/dnsq.py 127.0.0.1 15353 home.example.com A | tee "$RUNNER_TEMP/dns-after.txt"
           grep -q ' AN home.example.com .* A 203.0.113.10' "$RUNNER_TEMP/dns-after.txt" || { echo "::error::DNS does not answer 203.0.113.10"; exit 1; }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: compat-ddns-logs

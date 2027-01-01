@@ -265,7 +265,7 @@ async fn a_question_counts_only_from_a_node_and_signed() {
         let probe = Edge::new(env.store.clone(), Arc::new(Cache::new(1 << 20)), Arc::new(Waf::new()), vec![]).unwrap();
         probe.tunnels.set_edge_secret(&edge);
         let (at, id) = (at.to_string(), id.simple().to_string());
-        let signature = crate::edge::tunnel::sign(probe.tunnels.key2.get().unwrap(), &["edge-pass", &at, &id, V6]);
+        let signature = crate::edge::tunnel::sign(&probe.tunnels.key2().unwrap(), &["edge-pass", &at, &id, V6]);
         format!("{at} {id} {V6} {signature}")
     };
     let now = crate::edge::tunnel::unix();
@@ -621,7 +621,7 @@ async fn a_visitor_cannot_ask_about_websockets() {
     let (_env, a, _, _) = fleet_that_lets_back(600).await;
     let now = crate::edge::tunnel::unix().to_string();
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let good = crate::edge::tunnel::sign(a.tunnels.key2.get().unwrap(), &["edge-reopen", &now, "may", &id, V4, "600"]);
+    let good = crate::edge::tunnel::sign(&a.tunnels.key2().unwrap(), &["edge-reopen", &now, "may", &id, V4, "600"]);
     for (from, value, answered) in [
         ("127.0.0.1", format!("{now} may {id} {V4} 600 {good}"), true),
         (V4, format!("{now} may {id} {V4} 600 {good}"), false),

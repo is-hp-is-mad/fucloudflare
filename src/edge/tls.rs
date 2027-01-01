@@ -181,14 +181,15 @@ fn spki_of(cert: &[u8]) -> Option<&[u8]> {
 /// Takes only a server that holds the fleet's relay key (see [`relay_identity`]).
 #[derive(Debug)]
 struct RelayPin {
-    spki: Vec<u8>,
+    /// The keys it may have: one, or two while the edge secret is renewed.
+    spki: Vec<Vec<u8>>,
     provider: Arc<CryptoProvider>,
 }
 
 impl ServerCertVerifier for RelayPin {
     fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
         match spki_of(end_entity) {
-            Some(spki) if crate::auth::ct_eq(spki, &self.spki) => Ok(ServerCertVerified::assertion()),
+            Some(spki) if self.spki.iter().any(|known| crate::auth::ct_eq(spki, known)) => Ok(ServerCertVerified::assertion()),
             _ => Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure)),
         }
     }
@@ -206,8 +207,8 @@ impl ServerCertVerifier for RelayPin {
 /// The client configuration of relays to the other nodes of the fleet whose
 /// edge secret is `edge`: it offers [`RELAY_ALPN`] and takes only a server
 /// with the fleet's relay key. HTTP/1.1 (see [`relay_h2_client_config`]).
-pub fn relay_client_config(edge: &str) -> anyhow::Result<Arc<ClientConfig>> {
-    let spki = relay_spki(edge).ok_or_else(|| anyhow::anyhow!("cannot make the relay key"))?;
+pub fn relay_client_config(edges: &[&str]) -> anyhow::Result<Arc<ClientConfig>> {
+    let spki = edges.iter().map(|edge| relay_spki(edge)).collect::<Option<Vec<_>>>().ok_or_else(|| anyhow::anyhow!("cannot make the relay key"))?;
     let mut cfg = ClientConfig::builder_with_provider(crypto())
         .with_safe_default_protocol_versions()?
         .dangerous()
@@ -883,7 +884,7 @@ mod kex_tests {
         let identity = relay_identity(&ours).unwrap();
         assert_eq!(identity.cert, relay_identity(&ours).unwrap().cert, "every node makes the same one");
         assert_eq!(spki_of(&identity.cert[0]), relay_spki(&ours).as_deref());
-        let client = (*relay_client_config(&ours).unwrap()).clone();
+        let client = (*relay_client_config(&[&ours]).unwrap()).clone();
         // a node of the fleet: HTTP/1.1, whatever the server name
         let (c, _) = shake(client.clone(), serving(identity)).unwrap();
         assert_eq!(c.alpn_protocol(), Some(b"http/1.1".as_slice()));

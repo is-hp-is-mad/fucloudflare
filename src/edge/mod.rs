@@ -3830,8 +3830,9 @@ impl Edge {
             let seals = [seal, self.panel_seal_also.get()];
             let sealed = |name: &str| req.headers().get(name).is_some_and(|v| seals.iter().flatten().any(|seal| crate::auth::ct_eq(v.as_bytes(), seal.as_bytes())));
             let hopped = sealed(PANEL_HOP);
-            let is_node = cgi::is_fucf_node(ip, &self.store.snapshot().nodes);
-            let from_node = hopped && is_node;
+            // (an accelerate node passes on the panel only where it may serve it)
+            let now = self.store.snapshot();
+            let from_node = hopped && tunnel::sender(&now, ip).is_some_and(|s| s.serves(&now, &host, req.uri().path()));
             // a sign-in with a password, where a rule of the panel's zone asks for the human check:
             // asked for once, by the node the visitor came to
             let mut notice = None;
@@ -4630,7 +4631,7 @@ impl Edge {
         }
         let seals = [self.panel_seal.get(), self.panel_seal_also.get()];
         let sealed = req.headers().get(SYNC_DIRECT).is_some_and(|v| seals.iter().flatten().any(|seal| crate::auth::ct_eq(v.as_bytes(), seal.as_bytes())));
-        sealed && cgi::is_fucf_node(ip, &self.store.snapshot().nodes)
+        sealed && tunnel::sender(&self.store.snapshot(), ip).is_some()
     }
 
     /// Is a request through the HTTP/3 front for nothing of the edge's own: neither the panel, a

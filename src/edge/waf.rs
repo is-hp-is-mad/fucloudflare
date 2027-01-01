@@ -212,7 +212,7 @@ pub struct Waf {
     pub(super) scrape: super::scrapelimit::ScrapeLimit,
     /// The rate limit counts of the other nodes, and the hottest here for them.
     fleet: super::fleetrate::FleetRate,
-    key: hmac::Key,
+    key: std::sync::RwLock<hmac::Key>,
     /// A key whose clearances are still taken, not made (see [`Waf::also_taking`]).
     former: Option<hmac::Key>,
     /// Failed answers to the human check per address (see super::challenge::strike).
@@ -263,8 +263,18 @@ impl Waf {
     }
 
     /// The keys a MAC is checked with: this node's, then the former one.
-    fn keys(&self) -> impl Iterator<Item = &hmac::Key> {
-        std::iter::once(&self.key).chain(self.former.as_ref())
+    fn keys(&self) -> impl Iterator<Item = hmac::Key> {
+        std::iter::once(self.key()).chain(self.former.clone())
+    }
+
+    fn key(&self) -> hmac::Key {
+        self.key.read().unwrap().clone()
+    }
+
+    /// The edge secret was renewed (crate::fleetkey): what was made with the
+    /// one before counts no more, and visitors are checked again.
+    pub fn renew_secret(&self, secret: &[u8]) {
+        *self.key.write().unwrap() = Self::derive(secret);
     }
 
     fn with_key(key: hmac::Key) -> Self {
@@ -277,7 +287,7 @@ impl Waf {
             origin_logged: Mutex::default(),
             scrape: Default::default(),
             fleet: Default::default(),
-            key,
+            key: std::sync::RwLock::new(key),
             former: None,
             strikes: Mutex::default(),
             passes: Default::default(),
@@ -492,24 +502,24 @@ impl Waf {
 
     #[cfg(test)]
     fn sign(&self, zone_id: &str, ip: IpAddr, expiry: u64) -> String {
-        hex(hmac::sign(&self.key, format!("{zone_id}|{ip}|{expiry}").as_bytes()).as_ref())
+        hex(hmac::sign(&self.key(), format!("{zone_id}|{ip}|{expiry}").as_bytes()).as_ref())
     }
 
     /// A MAC of `data` under the fleet's secret, hex.
     pub fn mac(&self, data: &str) -> String {
-        hex(hmac::sign(&self.key, data.as_bytes()).as_ref())
+        hex(hmac::sign(&self.key(), data.as_bytes()).as_ref())
     }
 
     /// [`Waf::mac`] of `data` under each key this node checks with (its own
     /// first): for values made again from a MAC, not checked against one.
     pub fn macs(&self, data: &str) -> Vec<String> {
-        self.keys().map(|key| hex(hmac::sign(key, data.as_bytes()).as_ref())).collect()
+        self.keys().map(|key| hex(hmac::sign(&key, data.as_bytes()).as_ref())).collect()
     }
 
     /// Whether `mac_hex` is [`Waf::mac`] of `data`.
     pub fn mac_ok(&self, data: &str, mac_hex: &str) -> bool {
         let bytes: Option<Vec<u8>> = (0..mac_hex.len() / 2).map(|i| mac_hex.get(i * 2..i * 2 + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
-        mac_hex.len() == 64 && bytes.is_some_and(|m| self.keys().any(|key| hmac::verify(key, data.as_bytes(), &m).is_ok()))
+        mac_hex.len() == 64 && bytes.is_some_and(|m| self.keys().any(|key| hmac::verify(&key, data.as_bytes(), &m).is_ok()))
     }
 
     /// A clearance for the zone and the address alone, as nodes before the
@@ -535,7 +545,7 @@ impl Waf {
 
     fn clearance_until(&self, zone_id: &str, ip: IpAddr, ua: &str, managed: bool, expiry: u64) -> String {
         let data = Self::clearance_data(zone_id, ip, expiry, ua, managed);
-        format!("{expiry}.{}", hex(hmac::sign(&self.key, data.as_bytes()).as_ref()))
+        format!("{expiry}.{}", hex(hmac::sign(&self.key(), data.as_bytes()).as_ref()))
     }
 
     fn clearance_data(zone_id: &str, ip: IpAddr, expiry: u64, ua: &str, managed: bool) -> String {
@@ -627,7 +637,7 @@ impl Waf {
                 if !managed {
                     good.push(Self::clearance_data(zone_id, ip, expiry, ua, false));
                 }
-                expiry > unix_now() && self.keys().any(|key| good.iter().any(|d| hmac::verify(key, d.as_bytes(), &mac).is_ok()))
+                expiry > unix_now() && self.keys().any(|key| good.iter().any(|d| hmac::verify(&key, d.as_bytes(), &mac).is_ok()))
             })
             || self.pairs(zone_id, info, managed).iter().any(|(made, _)| self.passes.heard(made.id, ip) == Some(true))
     }

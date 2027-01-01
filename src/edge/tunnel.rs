@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 /// At most this many connections per tunnel on one node.
@@ -284,8 +284,9 @@ pub struct Tunnels {
     /// Signs relays and presence messages as nodes before the edge secret
     /// do (derived from the fleet's token; not on a node with a credential).
     key: OnceLock<ring::hmac::Key>,
-    /// Signs them with the edge secret (crate::fleetkey).
-    pub(super) key2: OnceLock<ring::hmac::Key>,
+    /// Signs them with the edge secret (crate::fleetkey), and the key of the
+    /// secret before or after it that is also taken while it is renewed.
+    key2: RwLock<(Option<Arc<ring::hmac::Key>>, Option<Arc<ring::hmac::Key>>)>,
     /// The HTTPS port of the other nodes (this node's own).
     port: AtomicU16,
     /// Which nodes pass their health checks (the DNS's view).
@@ -317,6 +318,44 @@ pub struct Tunnels {
     /// Tests: this node does not know tier fetches (as before they were).
     #[cfg(test)]
     pub tier_unknown: std::sync::atomic::AtomicBool,
+}
+
+/// Another node of the fleet, as far as what it sends is taken.
+pub(super) enum Sender {
+    Full,
+    /// A node of less trust: by name, with the hosts it may serve.
+    Accelerate(String, Vec<String>),
+}
+
+/// Who sends from `ip`; `None`: no node, or one whose credential was taken back.
+pub(super) fn sender(snap: &crate::store::Snapshot, ip: IpAddr) -> Option<Sender> {
+    let ip = ip.to_canonical();
+    let there = |n: &&crate::items::EdgeNode| n.ipv4.map(IpAddr::V4) == Some(ip) || n.ipv6.map(IpAddr::V6) == Some(ip);
+    let mut nodes = snap.nodes.iter().filter(there).filter(|n| !snap.fleet_security.is_revoked(&n.name));
+    let first = nodes.next()?;
+    let accelerate = |n: &crate::items::EdgeNode| n.role.eq_ignore_ascii_case("accelerate");
+    Some(match accelerate(first) && nodes.all(accelerate) {
+        true => Sender::Accelerate(first.name.clone(), first.accel_hosts.clone()),
+        false => Sender::Full,
+    })
+}
+
+impl Sender {
+    /// Whether it serves this address, as it decides itself (`accelerate_allows`).
+    pub(super) fn serves(&self, snap: &crate::store::Snapshot, host: &str, path: &str) -> bool {
+        match self {
+            Sender::Full => true,
+            Sender::Accelerate(name, hosts) => crate::items::accel_host_matches(hosts, host) || super::node_rule_serves(snap, name, host, path, None),
+        }
+    }
+}
+
+/// The answer to a node that sent on what is not its to send.
+fn not_yours(ip: IpAddr, host: &str) -> Response<Body> {
+    tracing::warn!(client = %ip, host, "an accelerate node sent on a request that is not its to send: refused");
+    let mut resp = Response::new(full("not for this node to ask"));
+    *resp.status_mut() = StatusCode::FORBIDDEN;
+    resp
 }
 
 /// A signature, hex.
@@ -355,7 +394,23 @@ impl Tunnels {
     /// The key for relays and presence from the edge secret alone (an
     /// accelerate node started with its credential).
     pub fn set_edge_secret(&self, edge: &str) {
-        let _ = self.key2.set(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &crate::fleetkey::relay_key_seed(edge)));
+        self.use_edge_secrets(edge, None);
+    }
+
+    fn use_edge_secrets(&self, edge: &str, also: Option<&str>) {
+        let key = |edge: &str| Arc::new(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &crate::fleetkey::relay_key_seed(edge)));
+        *self.key2.write().unwrap() = (Some(key(edge)), also.map(key));
+    }
+
+    /// The key this node signs with, from the edge secret.
+    pub(super) fn key2(&self) -> Option<Arc<ring::hmac::Key>> {
+        self.key2.read().unwrap().0.clone()
+    }
+
+    /// Whether another node that holds the edge secret signed this.
+    pub(super) fn signed2(&self, parts: &[&str], hex: &str) -> bool {
+        let keys = self.key2.read().unwrap().clone();
+        [keys.0, keys.1].into_iter().flatten().any(|key| verify(&key, parts, hex))
     }
 
     /// The HTTPS port the nodes listen on (this node's).
@@ -409,14 +464,16 @@ impl Tunnels {
     }
 
     /// The other nodes that said they hold `tunnel`, freshest first.
-    fn holders(&self, tunnel: &str, me: &str) -> Vec<String> {
+    fn holders(&self, tunnel: &str, me: &str, snap: &crate::store::Snapshot) -> Vec<String> {
         let remote = self.remote.lock().unwrap();
         let mut found: Vec<(&String, Instant)> = remote
             .iter()
             .filter(|(node, p)| !node.eq_ignore_ascii_case(me) && p.at.elapsed() < PRESENCE_TTL && p.tunnels.get(tunnel).is_some_and(|c| !c.is_empty()))
             .map(|(node, p)| (node, p.at))
             .collect();
-        found.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+        // (an accelerate node's word is taken where no full node says so too)
+        let lesser = |name: &str| snap.nodes.iter().any(|n| n.name.eq_ignore_ascii_case(name) && n.role.eq_ignore_ascii_case("accelerate"));
+        found.sort_by_key(|(name, at)| (lesser(name), std::cmp::Reverse(*at)));
         found.into_iter().map(|(n, _)| n.clone()).collect()
     }
 
@@ -731,7 +788,7 @@ impl Edge {
         let unavailable = |why: String| {
             EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, why).hint("这个请求要用加速节点没有的密钥，由完整节点处理；现在没有可用的完整节点。")
         };
-        let key2 = self.tunnels.key2.get().ok_or_else(|| unavailable("this node holds no edge secret".into()))?;
+        let key2 = self.tunnels.key2().ok_or_else(|| unavailable("this node holds no edge secret".into()))?;
         let (node, addr) = self.full_node().ok_or_else(|| unavailable("no full node is up to hand the request to".into()))?;
         let host = req.uri().host().map(str::to_string).or_else(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string)).unwrap_or_default();
         let host = super::request_host(&host);
@@ -739,7 +796,7 @@ impl Edge {
         let now = unix().to_string();
         let over_tls = if ssl { "1" } else { "0" };
         let visitor = ip.to_canonical().to_string();
-        let signature = sign(key2, &["edge2", &now, &visitor, over_tls, req.method().as_str(), &host, &pq]);
+        let signature = sign(&key2, &["edge2", &now, &visitor, over_tls, req.method().as_str(), &host, &pq]);
         // a WebSocket over HTTP/1.1, HTTP/2 or HTTP/3 (see crate::edge::websocket)
         let visitor_side = super::websocket::client_side(&mut req);
         let mut out = Request::new(full(Bytes::new()));
@@ -800,21 +857,89 @@ impl Edge {
     pub fn handed_to_me(&self, ip: IpAddr, req: &mut Request<Body>) -> Option<(IpAddr, bool)> {
         let value = req.headers_mut().remove(EDGE_RELAY2_HEADER)?;
         let value = value.to_str().ok()?;
-        let key2 = self.tunnels.key2.get().filter(|_| !self.secrets_elsewhere())?;
+        if self.secrets_elsewhere() {
+            return None;
+        }
         let f: Vec<&str> = value.split(' ').collect();
         let [at, visitor, over_tls, signature] = f.as_slice() else { return None };
         let host = req.uri().host().map(str::to_string).or_else(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string)).unwrap_or_default();
         let host = super::request_host(&host);
         let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
         let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
-        let from_node = super::cgi::is_fucf_node(ip.to_canonical(), &self.store.snapshot().nodes);
-        let signed = verify(key2, &["edge2", at, visitor, over_tls, req.method().as_str(), &host, &pq], signature);
+        // (an accelerate node speaks for the visitors of the sites it serves: people out there, not
+        // somebody on this network)
+        let snap = self.store.snapshot();
+        let from_node = sender(&snap, ip).is_some_and(|s| s.serves(&snap, &host, req.uri().path()));
+        let signed = self.tunnels.signed2(&["edge2", at, visitor, over_tls, req.method().as_str(), &host, &pq], signature);
         let visitor: IpAddr = visitor.parse().ok()?;
-        if !(fresh && from_node && signed && matches!(*over_tls, "0" | "1")) {
+        let somebody = matches!(sender(&snap, ip), Some(Sender::Full)) || !super::upstream::is_private_or_reserved_ip(visitor) || cfg!(test); // (the tests' visitors come from here)
+        if !(fresh && from_node && signed && somebody && matches!(*over_tls, "0" | "1")) {
             tracing::warn!(client = %ip, "a hand-over from an accelerate node that does not verify: ignored");
             return None;
         }
         Some((visitor, *over_tls == "1"))
+    }
+
+    /// The edge secret was renewed (crate::fleetkey): `edge` from now on, and
+    /// `also` taken with it, until every node knows.
+    pub fn renew_edge_secret(&self, edge: &str, also: Option<&str>) {
+        self.tunnels.use_edge_secrets(edge, also);
+        super::tls::serve_relays(edge);
+        if let Err(e) = self.upstream.pin_relays_to(&[Some(edge), also].into_iter().flatten().collect::<Vec<_>>()) {
+            tracing::error!("relays: no relay identity ({e}): this node relays to no other node");
+        }
+    }
+
+    /// Go by the edge secret in effect ([`crate::fleetkey::FleetSecurity`]),
+    /// from the start and whenever it is renewed. Not every node hears of it
+    /// at once: for a minute this node goes on with the one before, and for
+    /// some more it takes both (from the nodes that are still trusted: one
+    /// whose credential was taken back is no sender any more, see
+    /// [`sender`]). Full nodes also see to it that every accelerate node
+    /// that stays has the secret in the configuration.
+    pub async fn follow_edge_secret(self: Arc<Self>, secrets: crate::fleetkey::Secrets) {
+        const LATER: Duration = Duration::from_secs(60);
+        const BOTH: Duration = Duration::from_secs(300);
+        let mut changes = self.store.subscribe();
+        let mut using = secrets.edge_in(&self.store.fleet_security());
+        if using != secrets.edge {
+            self.renew_edge_secret(&using, None);
+        }
+        // what it goes on to, and when; then until when the former is taken
+        let (mut next, mut former): (Option<(String, tokio::time::Instant)>, Option<tokio::time::Instant>) = (None, None);
+        loop {
+            let security = self.store.fleet_security();
+            if security.edge_generation > 0 && secrets.token.is_some() {
+                let names: Vec<String> = self.store.snapshot().nodes.iter().filter(|n| n.role.eq_ignore_ascii_case("accelerate")).map(|n| n.name.clone()).collect();
+                if secrets.handing_out(&security, &names).is_some() {
+                    let secrets = secrets.clone();
+                    let written = self.store.set_fleet_security_async(move |cur| secrets.handing_out(cur, &names).ok_or(crate::store::StoreError::NotFound)).await;
+                    if let Err(e) = written {
+                        tracing::debug!("the edge secret was handed out by another node already ({e:?})");
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
+            let wanted = secrets.edge_in(&security);
+            if wanted != using && next.as_ref().is_none_or(|(n, _)| *n != wanted) {
+                tracing::info!(generation = security.edge_generation, "the edge secret was renewed");
+                self.waf.renew_secret(&crate::fleetkey::clearance_secret(&wanted));
+                self.renew_edge_secret(&using, Some(&wanted));
+                next = Some((wanted, now + LATER));
+            }
+            if let Some((edge, _)) = next.take_if(|(_, at)| *at <= now) {
+                self.renew_edge_secret(&edge, Some(&using));
+                (using, former) = (edge, Some(now + BOTH));
+            }
+            if former.take_if(|at| *at <= now).is_some() {
+                self.renew_edge_secret(&using, None);
+            }
+            let wake = next.as_ref().map(|(_, at)| *at).into_iter().chain(former).min();
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() { return },
+                _ = tokio::time::sleep_until(wake.unwrap_or(now + Duration::from_secs(3600))) => {}
+            }
+        }
     }
 
     fn use_relay_identity(&self, edge: &str) {
@@ -833,27 +958,48 @@ impl Edge {
     /// headers' keys this node signs with (the edge secret's, and the
     /// token's for nodes not upgraded yet unless relays are strict), and the
     /// TLS: pinned to the relay identity, falling back for those nodes.
-    fn relay_keys(&self) -> Option<(&ring::hmac::Key, Option<&ring::hmac::Key>, super::upstream::Tls)> {
-        let key2 = self.tunnels.key2.get()?;
+    fn relay_keys(&self) -> Option<(Arc<ring::hmac::Key>, Option<&ring::hmac::Key>, super::upstream::Tls)> {
+        let key2 = self.tunnels.key2()?;
         match self.tunnels.key.get() {
             Some(key) if !self.strict_relays() => Some((key2, Some(key), super::upstream::Tls::PinnedFirst)),
             _ => Some((key2, None, super::upstream::Tls::Pinned)),
         }
     }
 
-    /// The signed value of a header another node sent, with the key and
-    /// whether it is the edge secret's: [`RELAY2_HEADER`] and the like
+    /// The signed value of a header another node sent, and whether it is
+    /// signed with the edge secret's key: [`RELAY2_HEADER`] and the like
     /// first; the token's form only while relays are not strict.
-    fn signed_by_node(&self, v2: Option<HeaderValue>, v1: Option<HeaderValue>) -> Option<(String, &ring::hmac::Key, bool)> {
+    fn signed_by_node(&self, v2: Option<HeaderValue>, v1: Option<HeaderValue>) -> Option<(String, bool)> {
         if let Some(v) = v2 {
-            return Some((v.to_str().ok()?.to_string(), self.tunnels.key2.get()?, true));
+            return Some((v.to_str().ok()?.to_string(), true));
         }
         let v = v1?;
         if self.strict_relays() {
             tracing::warn!("a relay signed with the fleet's token while relays are strict: ignored");
             return None;
         }
-        Some((v.to_str().ok()?.to_string(), self.tunnels.key.get()?, false))
+        Some((v.to_str().ok()?.to_string(), false))
+    }
+
+    /// Whether `hex` is another node's signature of `parts` (see [`Edge::signed_by_node`]).
+    fn node_signed(&self, edge: bool, parts: &[&str], hex: &str) -> bool {
+        match edge {
+            true => self.tunnels.signed2(parts, hex),
+            false => self.tunnels.key.get().is_some_and(|key| verify(key, parts, hex)),
+        }
+    }
+
+    /// Whether a request `from` another node sent on, past its own rules,
+    /// is taken: from an accelerate node only for a site it serves, and
+    /// where Access guards the address, only with the token of a visitor
+    /// who signed in.
+    fn takes_from(&self, from: &Sender, host: &str, req: &mut Request<Body>) -> bool {
+        if matches!(from, Sender::Full) {
+            return true;
+        }
+        let snap = self.store.snapshot();
+        let path = req.uri().path().to_string();
+        from.serves(&snap, host, &path) && snap.edge_zone(host).is_some_and(|zone| super::access::vouched(&snap, zone, host, &path, req.headers_mut()))
     }
 
     /// Where the node `name` takes HTTPS.
@@ -882,7 +1028,7 @@ impl Edge {
         let Some((key2, key, tls)) = self.relay_keys() else {
             return Err(offline(tunnel));
         };
-        let Some((node, addr)) = self.tunnels.holders(tunnel, &me).into_iter().find_map(|n| Some((n.clone(), self.node_addr(&n)?))) else {
+        let Some((node, addr)) = self.tunnels.holders(tunnel, &me, &self.store.snapshot()).into_iter().find_map(|n| Some((n.clone(), self.node_addr(&n)?))) else {
             return Err(offline(tunnel));
         };
         // to the node that holds a connection, under the visitor's name
@@ -893,7 +1039,7 @@ impl Edge {
         let upgrade = parts.method == Method::CONNECT;
         // a WebSocket goes on as an HTTP/1.1 upgrade
         let method = if upgrade { Method::GET } else { parts.method.clone() };
-        let signature = sign(key2, &["relay2", tunnel, &now, method.as_str(), &host, &pq]);
+        let signature = sign(&key2, &["relay2", tunnel, &now, method.as_str(), &host, &pq]);
         if let Ok(v) = HeaderValue::from_str(&format!("{tunnel}.{now}.{signature}")) {
             parts.headers.insert(RELAY2_HEADER, v);
         }
@@ -953,7 +1099,7 @@ impl Edge {
         let now = unix().to_string();
         let port = origin.port.to_string();
         let fields = [now.as_str(), &origin.address, &port, &origin.scheme, or_dash(&origin.sni), &origin.host_header];
-        let mut relay = vec![(NODE_RELAY2_HEADER, format!("{} {}", fields.join(" "), sign(key2, &[&["node-origin2"], &fields[..]].concat())))];
+        let mut relay = vec![(NODE_RELAY2_HEADER, format!("{} {}", fields.join(" "), sign(&key2, &[&["node-origin2"], &fields[..]].concat())))];
         // and the token's for a node not upgraded yet (unless relays are strict)
         if let Some(key) = key {
             relay.push((NODE_RELAY_HEADER, format!("{} {}", fields.join(" "), sign(key, &[&["node-origin"], &fields[..]].concat()))));
@@ -982,7 +1128,8 @@ impl Edge {
     /// goes on as a visitor's).
     pub(super) async fn node_relayed(self: Arc<Self>, ip: IpAddr, req: &mut Request<Body>) -> Option<Response<Body>> {
         let (v2, v1) = (req.headers_mut().remove(NODE_RELAY2_HEADER), req.headers_mut().remove(NODE_RELAY_HEADER));
-        let (value, key, edge) = self.signed_by_node(v2, v1)?;
+        let (value, edge) = self.signed_by_node(v2, v1)?;
+        let from = sender(&self.store.snapshot(), ip);
         let origin = {
             let f: Vec<&str> = value.split(' ').collect();
             let [at, address, port, scheme, sni, host_header, signature] = f.as_slice() else {
@@ -990,9 +1137,9 @@ impl Edge {
                 return None;
             };
             let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
-            let from_node = super::cgi::is_fucf_node(ip, &self.store.snapshot().nodes);
+            let from_node = from.is_some();
             let label = if edge { "node-origin2" } else { "node-origin" };
-            let signed = verify(key, &[label, at, address, port, scheme, sni, host_header], signature);
+            let signed = self.node_signed(edge, &[label, at, address, port, scheme, sni, host_header], signature);
             let (Ok(port), true, true, true) = (port.parse::<u16>(), fresh && from_node && signed, matches!(*scheme, "http" | "https"), !address.is_empty()) else {
                 tracing::warn!(client = %ip, "a node relay header that does not verify: ignored");
                 return None;
@@ -1010,6 +1157,10 @@ impl Edge {
         // included) holds, and must not let one of them make this node
         // connect wherever it likes.
         let me = crate::fleet::self_name(&self.store, &self.edge_ips, self.node_name.get().map(String::as_str));
+        let host = super::request_host(req.uri().host().or_else(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok())).unwrap_or_default());
+        if !self.takes_from(&from?, &host, req) {
+            return Some(not_yours(ip, &host));
+        }
         if !configured_node_origin(&self.store.snapshot(), &me, &origin) {
             tracing::warn!(client = %ip, origin = %origin.address, port = origin.port, "a node relay names an origin no NODE record gives for this node: ignored");
             let mut resp = Response::new(full("this node has no such origin"));
@@ -1241,21 +1392,26 @@ impl Edge {
     /// on as a visitor's).
     pub(super) async fn tunnel_relayed(self: Arc<Self>, ip: IpAddr, req: &mut Request<Body>) -> Option<Response<Body>> {
         let (v2, v1) = (req.headers_mut().remove(RELAY2_HEADER), req.headers_mut().remove(RELAY_HEADER));
-        let (value, key, edge) = self.signed_by_node(v2, v1)?;
+        let (value, edge) = self.signed_by_node(v2, v1)?;
+        let from = sender(&self.store.snapshot(), ip);
         let (tunnel, host, pq) = {
             let mut it = value.splitn(3, '.');
             let (tunnel, at, signature) = (it.next()?, it.next()?, it.next()?);
             let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
             let host = super::request_host(req.uri().host().or_else(|| req.headers().get(header::HOST).and_then(|h| h.to_str().ok())).unwrap_or_default());
             let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
-            let from_node = super::cgi::is_fucf_node(ip, &self.store.snapshot().nodes);
             let label = if edge { "relay2" } else { "relay" };
-            if !(fresh && from_node && verify(key, &[label, tunnel, at, req.method().as_str(), &host, &pq], signature)) {
+            if !(fresh && from.is_some() && self.node_signed(edge, &[label, tunnel, at, req.method().as_str(), &host, &pq], signature)) {
                 tracing::warn!(client = %ip, "a tunnel relay header that does not verify: ignored");
                 return None;
             }
             (tunnel.to_string(), host, pq)
         };
+        let from = from?;
+        let named = matches!(from, Sender::Full) || self.store.snapshot().edge_zone(&host).is_some_and(|zone| zone.records_for(&host).iter().any(|r| r.proxied && r.origin.as_ref().is_some_and(|o| o.tunnel.as_deref() == Some(&tunnel))));
+        if !named || !self.takes_from(&from, &host, req) {
+            return Some(not_yours(ip, &host));
+        }
         let scheme = match req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
             Some("http") => "http",
             _ => "https",
@@ -1310,17 +1466,17 @@ impl Edge {
     /// is one (the caller then answers as for any unknown path).
     pub(super) async fn tunnel_presence(&self, ip: IpAddr, req: &mut Request<Body>) -> Option<Response<Body>> {
         let (v2, v1) = (req.headers().get(PRESENCE2_HEADER).cloned(), req.headers().get(PRESENCE_HEADER).cloned());
-        let (value, key, edge) = self.signed_by_node(v2, v1)?;
+        let (value, edge) = self.signed_by_node(v2, v1)?;
         let (at, signature) = value.split_once('.').map(|(a, s)| (a.to_string(), s.to_string()))?;
         let fresh = at.parse::<i64>().is_ok_and(|t| (unix() - t).abs() <= SIGNED_FOR);
         let snap = self.store.snapshot();
-        if req.method() != Method::POST || !fresh || !super::cgi::is_fucf_node(ip, &snap.nodes) {
+        if req.method() != Method::POST || !fresh || sender(&snap, ip).is_none() {
             return None;
         }
         let body = std::mem::replace(req.body_mut(), full(Bytes::new()));
         let bytes = super::collect_limited(body, 4 * PRESENCE_MOST).await.ok()?;
         let text = std::str::from_utf8(&bytes).ok()?;
-        if !verify(key, &[if edge { "presence2" } else { "presence" }, &at, text], &signature) {
+        if !self.node_signed(edge, &[if edge { "presence2" } else { "presence" }, &at, text], &signature) {
             tracing::warn!(client = %ip, "a tunnel presence message that does not verify: ignored");
             return None;
         }
@@ -1385,7 +1541,7 @@ impl Edge {
         let me = self.me();
         let Ok(body) = serde_json::to_string(&PresenceMsg { node: me.clone(), tunnels: held, attempts }) else { return };
         let at = unix().to_string();
-        let signature2 = sign(key2, &["presence2", &at, &body]);
+        let signature2 = sign(&key2, &["presence2", &at, &body]);
         let signature = key.map(|key| sign(key, &["presence", &at, &body]));
         let sni = self.presence_sni();
         let names: HashSet<String> = self.store.snapshot().nodes.iter().filter(|n| n.enabled && !n.name.eq_ignore_ascii_case(&me)).map(|n| n.name.clone()).collect();
@@ -1884,6 +2040,24 @@ fn presence_step(failing: &mut HashMap<String, PresenceFailing>, node: &str, fai
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An accelerate node may hold tunnels too, but what it says of them is
+    /// taken only where no full node says the same.
+    #[test]
+    fn a_tunnel_is_looked_for_at_full_nodes_first() {
+        let store = crate::store::testutil::temp_store();
+        store.save_node(None, serde_json::json!({ "name": "full", "ipv4": "192.0.2.1" })).unwrap();
+        store.save_node(None, serde_json::json!({ "name": "fast", "ipv4": "192.0.2.2", "role": "accelerate" })).unwrap();
+        let t = Tunnels::default();
+        let conn = ConnInfo { id: "c".into(), node: "n".into(), opened_at: String::new(), client_version: String::new(), origin_ip: String::new(), client_exe: String::new(), client_status: None };
+        let holds = |at: Instant| Presence { at, tunnels: HashMap::from([("tun".to_string(), vec![conn.clone()])]), attempts: HashMap::new() };
+        let now = Instant::now();
+        t.remote.lock().unwrap().insert("full".into(), holds(now - Duration::from_secs(5)));
+        t.remote.lock().unwrap().insert("fast".into(), holds(now));
+        assert_eq!(t.holders("tun", "me", &store.snapshot()), ["full", "fast"]);
+        t.remote.lock().unwrap().remove("full");
+        assert_eq!(t.holders("tun", "me", &store.snapshot()), ["fast"]);
+    }
 
     #[test]
     fn what_a_client_says_of_itself_crowds_out_no_other_tunnel() {

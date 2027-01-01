@@ -228,7 +228,7 @@ async fn a_tier_fetch_counts_only_from_a_node_with_the_edge_secret_and_never_com
     assert!(!r.body.contains("203.0.113.9") && !r.body.to_ascii_lowercase().contains("fucf-edge-tier2"), "{}", r.body);
 
     // signed with the edge secret, it is still not taken by a node without the secrets: no loop
-    let key2 = b.tunnels.key2.get().unwrap();
+    let key2 = &*b.tunnels.key2().unwrap();
     let signature = crate::edge::tunnel::sign(key2, &["edge-tier2", &now, "203.0.113.9", "0", &zone, "-", "GET", "headers.example", "/echo-headers?loop"]);
     let extra = format!("Fucf-Edge-Tier2: {now} 203.0.113.9 0 {zone} - {signature}\r\nCDN-Loop: fucf\r\n");
     let r = ask_at(b_port, "GET", "headers.example", "/echo-headers?loop", &extra).await;
