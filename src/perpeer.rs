@@ -14,14 +14,15 @@ pub struct PerPeer(Arc<Mutex<HashMap<IpAddr, u32>>>);
 pub struct Counted(PerPeer, IpAddr);
 
 impl PerPeer {
-    /// Count one more of `ip`; `None` when it has `most` already. A front on
-    /// this host, which everybody then comes from, is not bounded.
+    /// Count one more of `ip`; `None` when it has `most` already. An address
+    /// that stands for many (a front on this host, a load balancer, a NAT;
+    /// see `crate::edge::ddos::public`) is not bounded.
     pub fn one(&self, ip: IpAddr, most: u32) -> Option<Counted> {
-        let here = ip.to_canonical().is_loopback();
+        let alone = crate::edge::ddos::public(ip.to_canonical());
         let ip = crate::mail::peer_key(ip);
         let mut held = self.0.lock().unwrap();
         let n = held.entry(ip).or_insert(0);
-        if *n >= most && !here {
+        if *n >= most && alone {
             return None;
         }
         *n += 1;
@@ -52,7 +53,7 @@ mod tests {
         let held: Vec<Counted> = (0..64).map(|n| open.one(ip(&format!("2001:db8::{n:x}")), 64).unwrap()).collect();
         assert!(open.one(ip("2001:db8::ffff"), 64).is_none(), "the /64 counts as one");
         assert!(open.one(ip("2001:db8:0:1::1"), 64).is_some() && open.one(ip("192.0.2.1"), 64).is_some());
-        let front: Vec<_> = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].iter().flat_map(|a| (0..65).map(|_| open.one(ip(a), 64)).collect::<Vec<_>>()).collect();
+        let front: Vec<_> = ["127.0.0.1", "::1", "::ffff:127.0.0.1", "172.17.0.1", "fd00::1"].iter().flat_map(|a| (0..65).map(|_| open.one(ip(a), 64)).collect::<Vec<_>>()).collect();
         assert!(front.iter().all(Option::is_some));
         drop((held, front));
         assert!(open.0.lock().unwrap().is_empty() && open.one(ip("2001:db8::1"), 64).is_some());

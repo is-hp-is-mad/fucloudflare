@@ -4802,8 +4802,8 @@ CRUD   /zones/{id}/spectrum/apps          {"protocol": "tcp/2222", "dns": {"name
 
 One app per protocol and port across the fleet; `proxy_protocol` is for TCP only. On each node an
 app carries at most 10000 TCP connections or 1024 UDP sessions at a time, and one address (an IPv6
-`/64`) at most a quarter of them; what comes over a front on the node itself (loopback) is not
-bounded by address.
+`/64`) at most a quarter of them; addresses that stand for many (loopback, private
+ones, as of a load balancer) are not bounded so.
 
 ### Analytics
 
