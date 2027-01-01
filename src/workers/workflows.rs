@@ -61,9 +61,9 @@
 //! # Limits
 //!
 //! Instances are kept in the configuration every node holds and every write
-//! saves, so they are small and few: at most [`MAX_WORKFLOWS`] workflows,
+//! saves, so they are small and few: at most [`MAX_WORKFLOWS`] workflows an account,
 //! [`MAX_INSTANCES_PER_WORKFLOW`] instances per workflow and
-//! [`MAX_INSTANCES`] in all (finished ones are dropped, oldest first, to make
+//! [`MAX_INSTANCES`] of all an account's (finished ones are dropped, oldest first, to make
 //! room, and [`RETENTION_MS`] after they end anyway), [`MAX_STEPS`] steps an
 //! instance, [`MAX_RESULT`] bytes for the params, each step's result and
 //! `run`'s output, [`MAX_INSTANCE`] bytes for an instance's whole stored
@@ -99,7 +99,7 @@ const DAY: u64 = 24 * HOUR;
 pub const MAX_WORKFLOWS: usize = 50;
 /// Instances kept for one workflow, finished ones included.
 pub const MAX_INSTANCES_PER_WORKFLOW: usize = 100;
-/// Instances kept for all workflows together.
+/// Instances kept for all workflows of an account together.
 pub const MAX_INSTANCES: usize = 200;
 /// Instances made by one call (`createBatch`).
 pub const MAX_BATCH: usize = 100;
@@ -580,15 +580,21 @@ pub fn put_workflow(d: &mut Data, clock: &HlcClock, node: &str, actor: Option<&s
         let l = crate::workers::quota::current(d);
         crate::workers::quota::Quota::Workflows.check(d.workflows.iter().filter(|w| w.owner.as_deref() == Some(me)).count() as u64 + 1, l.workflows)?;
     }
+    // a name that a Worker of somebody else is bound to already would bring that Worker's params here
+    if let (None, Some(_)) = (existing, actor) {
+        if d.workers.iter().any(|w| w.owner.as_deref() != actor && w.workflow_bindings.values().any(|n| n == name)) {
+            return Err(StoreError::Conflict(format!("the workflow name '{name}' is taken: choose another")));
+        }
+    }
+    if existing.is_none() && d.workflows.iter().filter(|w| w.owner == owner).count() >= MAX_WORKFLOWS {
+        return Err(StoreError::Conflict(format!("at most {MAX_WORKFLOWS} workflows")));
+    }
     let ts = crate::store::now();
     let sync = stamp(d, clock, node, false);
     d.tombstones.workflows.remove(name);
     if let Some(w) = d.workflows.iter_mut().find(|w| w.name == name) {
         (w.script_name, w.class_name, w.modified_on, w.sync) = (script, class, ts, sync);
         return Ok(w.clone());
-    }
-    if d.workflows.len() >= MAX_WORKFLOWS {
-        return Err(StoreError::Conflict(format!("at most {MAX_WORKFLOWS} workflows")));
     }
     let w = Workflow { name: name.to_string(), script_name: script, class_name: class, owner, created_on: ts.clone(), modified_on: ts, sync };
     d.workflows.push(w.clone());
@@ -631,10 +637,13 @@ pub fn prune_expired(d: &mut Data, clock: &HlcClock, node: &str, now: u64) -> us
 
 /// Make room for `more` instances of `workflow` within both caps by
 /// dropping finished instances, oldest first; refused when not enough of
-/// them are finished.
+/// them are finished. The second cap is each account's own: nobody's
+/// instances go, or are refused, for somebody else's.
 fn make_room(d: &mut Data, clock: &HlcClock, node: &str, workflow: &str, more: usize) -> Result<(), StoreError> {
+    let owner = d.workflows.iter().find(|w| w.name == workflow).and_then(|w| w.owner.clone());
+    let account: HashSet<String> = d.workflows.iter().filter(|w| w.owner == owner).map(|w| w.name.clone()).collect();
     for (cap, only_this) in [(MAX_INSTANCES_PER_WORKFLOW, true), (MAX_INSTANCES, false)] {
-        let counts = |i: &Instance| !only_this || i.workflow == workflow;
+        let counts = |i: &Instance| if only_this { i.workflow == workflow } else { account.contains(&i.workflow) };
         let have = d.workflow_instances.iter().filter(|i| counts(i)).count();
         let over = (have + more).saturating_sub(cap);
         if over == 0 {
@@ -1841,6 +1850,27 @@ export default {
         let t = rig.now();
         rig.write(move |d, c, n| create_instances(d, c, n, "flow2", (0..MAX_INSTANCES_PER_WORKFLOW).map(|_| NewInstance::default()).collect(), "api", t)).unwrap();
         assert!(matches!(rig.create_in("flow3", "x", Value::Null), Err(StoreError::Conflict(m)) if m.contains("all workflows together")));
+
+        // it is each account's own: another's instances neither stand in the way nor go for it
+        let alice = Some("alice".to_string());
+        let of_alice = alice.clone();
+        rig.write(move |d, c, n| {
+            let mut w = d.workers.iter().find(|w| w.name == "wf").cloned().unwrap();
+            (w.name, w.owner) = ("alices".into(), of_alice);
+            d.workers.push(w);
+            put_workflow(d, c, n, Some("alice"), "hers", &json!({ "script_name": "alices", "class_name": "Counter" }))
+        })
+        .unwrap();
+        rig.control("one-more", "terminate").unwrap();
+        rig.create_in("hers", "x", Value::Null).unwrap();
+        assert_eq!(rig.store.with_data(|d| d.workflow_instances.len()), MAX_INSTANCES + 1);
+        assert!(rig.store.with_data(|d| find(d, "flow/one-more").is_some()), "a finished one of somebody else stays");
+        // nor does a user take a name that the administrators' Worker calls already
+        let taken = rig.write(move |d, c, n| {
+            d.workers.iter_mut().find(|w| w.name == "wf").unwrap().workflow_bindings.insert("LATER".into(), "later".into());
+            put_workflow(d, c, n, alice.as_deref(), "later", &json!({ "script_name": "alices", "class_name": "Counter" }))
+        });
+        assert!(matches!(taken, Err(StoreError::Conflict(m)) if m.contains("taken")));
     }
 
     #[test]

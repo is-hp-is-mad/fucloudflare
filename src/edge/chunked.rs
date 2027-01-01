@@ -440,7 +440,8 @@ impl Edge {
         let (Some((start, _)), Some((_, end))) = (bounds(lo, total), bounds(hi, total)) else { return Refill::Refetch };
 
         let mut ask = headers.clone();
-        for name in [header::RANGE, header::IF_RANGE, header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::IF_MATCH, header::IF_UNMODIFIED_SINCE] {
+        // (sent without a body: a length the visitor's headers state is not its)
+        for name in [header::RANGE, header::IF_RANGE, header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::IF_MATCH, header::IF_UNMODIFIED_SINCE, header::CONTENT_LENGTH] {
             ask.remove(name);
         }
         let Ok(range) = HeaderValue::from_str(&format!("bytes={start}-{end}")) else { return Refill::Unchunked(None) };

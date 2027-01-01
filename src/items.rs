@@ -77,11 +77,57 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, StoreError> {
     Err(StoreError::Invalid(msg.into()))
 }
 
-/// The expression parses, and every IP list it names (`$name`) exists.
-fn check_expr(src: &str, d: &Data) -> Result<(), StoreError> {
-    Expr::parse(src)
-        .and_then(|e| crate::lists::check_refs(&e, d))
-        .map_err(|e| StoreError::Invalid(format!("invalid expression: {e}")))
+/// The expression of the rule `id` of `zone` parses, every IP list it names
+/// (`$name`) exists, and its regexes fit.
+pub(crate) fn check_expr(src: &str, zone: &Zone, id: &str, d: &Data) -> Result<(), StoreError> {
+    let e = Expr::parse(src).map_err(|e| StoreError::Invalid(format!("invalid expression: {e}")))?;
+    crate::lists::check_refs(&e, d).map_err(|e| StoreError::Invalid(format!("invalid expression: {e}")))?;
+    check_regexes(&e, zone, id, d)
+}
+
+/// Most regexes in one rule, and what all regexes in the rules of one user's
+/// zones may take compiled: every node keeps them in memory, and compiles
+/// them again at each change of anybody's configuration. (The
+/// administrators' are bound by what the nodes bear.)
+const MAX_RULE_REGEXES: usize = 32;
+const MAX_REGEX_BYTES: usize = 8 << 20;
+
+fn check_regexes(e: &Expr, zone: &Zone, id: &str, d: &Data) -> Result<(), StoreError> {
+    let (count, cost) = e.regexes();
+    let Some(owner) = zone.owner.as_deref().filter(|_| count > 0) else { return Ok(()) };
+    let zones: std::collections::HashSet<&str> = d.zones.iter().filter(|z| z.owner.as_deref() == Some(owner)).map(|z| z.id.as_str()).collect();
+    fn of<T: Item>(all: &[T], expr: impl Fn(&T) -> &str) -> impl Iterator<Item = (&Meta, &str)> {
+        all.iter().map(move |r| (r.meta(), expr(r)))
+    }
+    let (mut others, mut before) = (0, (0, 0));
+    let rules = of(&d.firewall_rules, |r| &r.expression)
+        .chain(of(&d.rate_limits, |r| &r.expression))
+        .chain(of(&d.origin_rules, |r| &r.expression))
+        .chain(of(&d.redirect_rules, |r| &r.expression))
+        .chain(of(&d.transform_rules, |r| &r.expression))
+        .chain(of(&d.cache_rules, |r| &r.expression))
+        .chain(of(&d.snippets, |r| &r.expression));
+    for (meta, src) in rules.filter(|(m, src)| zones.contains(m.zone_id.as_str()) && (src.contains("matches") || src.contains('~'))) {
+        let taken = Expr::parse(src).map(|e| e.regexes()).unwrap_or_default();
+        if meta.id == id {
+            before = taken;
+        } else {
+            others += taken.1;
+        }
+    }
+    // (a rule from before these limits may still be changed, only not grow)
+    if count > MAX_RULE_REGEXES && count > before.0 {
+        return invalid(format!("invalid expression: at most {MAX_RULE_REGEXES} regexes (matches) in a rule"));
+    }
+    if others + cost > MAX_REGEX_BYTES && cost > before.1 {
+        return invalid(format!(
+            "invalid expression: its regexes take {} KiB compiled, and those of all your rules together may take {} KiB: {} KiB are left",
+            cost >> 10,
+            MAX_REGEX_BYTES >> 10,
+            MAX_REGEX_BYTES.saturating_sub(others) >> 10
+        ));
+    }
+    Ok(())
 }
 
 fn one_of(what: &str, value: &str, allowed: &[&str]) -> Result<(), StoreError> {
@@ -520,8 +566,8 @@ pub struct FirewallRule {
 
 impl Item for FirewallRule {
     item_boilerplate!(firewall_rules);
-    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression, d)?;
+    fn validate(&mut self, zone: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, zone, &self.meta.id, d)?;
         one_of("action", &self.action, &["block", "js_challenge", "managed_challenge", "log", "skip"])?;
         if self.reconnect_seconds > crate::edge::reopen::MAX_RECONNECT {
             return invalid(format!("reconnect_seconds must be 0 to {}", crate::edge::reopen::MAX_RECONNECT));
@@ -597,8 +643,8 @@ fn lenient_codes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u16>, D::
 
 impl Item for RateLimit {
     item_boilerplate!(rate_limits);
-    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression, d)?;
+    fn validate(&mut self, zone: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, zone, &self.meta.id, d)?;
         one_of("action", &self.action, &["block", "log"])?;
         if self.threshold == 0 || !(1..=86400).contains(&self.period) || self.mitigation_timeout > 86400 {
             return invalid("threshold must be >= 1, period 1-86400 and mitigation_timeout 0-86400");
@@ -661,7 +707,7 @@ pub struct OriginRule {
 impl Item for OriginRule {
     item_boilerplate!(origin_rules);
     fn validate(&mut self, zone: &Zone, d: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression, d)?;
+        check_expr(&self.expression, zone, &self.meta.id, d)?;
         for (what, field) in
             [("host_header", &mut self.host_header), ("sni", &mut self.sni), ("origin_host", &mut self.origin_host)]
         {
@@ -1319,8 +1365,8 @@ impl RedirectRule {
 
 impl Item for RedirectRule {
     item_boilerplate!(redirect_rules);
-    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression, d)?;
+    fn validate(&mut self, zone: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, zone, &self.meta.id, d)?;
         let t = &self.target_url;
         let well_formed = (t.starts_with("https://") || t.starts_with("http://") || t.starts_with('/'))
             && t.bytes().all(|b| b.is_ascii_graphic());
@@ -1369,8 +1415,8 @@ pub struct TransformRule {
 
 impl Item for TransformRule {
     item_boilerplate!(transform_rules);
-    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression, d)?;
+    fn validate(&mut self, zone: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, zone, &self.meta.id, d)?;
         let check_name = |n: &str| {
             let name = n.to_ascii_lowercase();
             if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() || PROTECTED_HEADERS.contains(&name.as_str()) {
@@ -1542,8 +1588,8 @@ impl StatusTtl {
 
 impl Item for CacheRule {
     item_boilerplate!(cache_rules);
-    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
-        check_expr(&self.expression, d)?;
+    fn validate(&mut self, zone: &Zone, d: &Data) -> Result<(), StoreError> {
+        check_expr(&self.expression, zone, &self.meta.id, d)?;
         if self.edge_ttl.is_some_and(|t| t == 0 || t > 31_536_000) {
             return invalid("edge_ttl must be between 1 and 31536000 seconds");
         }
@@ -2648,4 +2694,44 @@ fn normalize_password_hash(secret: &str) -> Result<String, StoreError> {
         ));
     }
     crate::bcrypt::hash(secret.as_bytes(), 10).map_err(StoreError::Invalid)
+}
+
+#[cfg(test)]
+mod regex_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Regexes stay compiled in every node's memory: one user's are bounded
+    /// together, over all rules of all their zones, and what is there already
+    /// may still be changed.
+    #[tokio::test]
+    async fn a_users_regexes_fit_in_a_budget() {
+        let path = std::env::temp_dir().join(format!("fucf-regexes-{}.json", uuid::Uuid::new_v4().simple()));
+        let store = crate::store::Store::open(&path, Vec::new()).unwrap();
+        let (mine, other, admins) = (store.create_zone("mine.example").unwrap(), store.create_zone("other.example").unwrap(), store.create_zone("admins.example").unwrap());
+        store.set_zone_owner_async(&mine.id, Some("alice".into()), true).await.unwrap();
+        store.set_zone_owner_async(&other.id, Some("alice".into()), true).await.unwrap();
+        // (a large one: near the most a single regex may take)
+        let big = |n: usize| format!("http.request.uri.path matches \"^/{n}[a-z0-9]{{10000}}$\"");
+        let save = |zone: &str, n: usize| store.save_item::<FirewallRule>(zone, None, json!({ "expression": big(n), "action": "block" }), true);
+        let mut kept = Vec::new();
+        let refused = loop {
+            match save(if kept.len() % 2 == 0 { &mine.id } else { &other.id }, kept.len()) {
+                Ok(r) => kept.push(r),
+                Err(e) => break e,
+            }
+            assert!(kept.len() < 64, "never refused");
+        };
+        assert!(matches!(&refused, StoreError::Invalid(m) if m.contains("KiB are left")), "{refused:?}");
+        assert!(kept.len() >= 8, "{}", kept.len());
+        let zone = &kept[0].meta.zone_id;
+        assert!(store.save_item::<FirewallRule>(zone, Some(&kept[0].meta.id), json!({ "enabled": false }), false).is_ok(), "what is there may be changed");
+        assert!(store.save_item::<RedirectRule>(zone, None, json!({ "expression": "http.request.uri.path eq \"/a\"", "target_url": "/b" }), true).is_ok(), "and rules without one added");
+        assert!(save(&admins.id, 1000).is_ok(), "the administrators' are not in it");
+        let many = vec!["http.host matches \"^a$\""; MAX_RULE_REGEXES + 1].join(" or ");
+        store.delete_item::<FirewallRule>(zone, &kept[0].meta.id).unwrap();
+        let r = store.save_item::<FirewallRule>(&mine.id, None, json!({ "expression": many, "action": "block" }), true);
+        assert!(matches!(&r, Err(StoreError::Invalid(m)) if m.contains("at most")), "{r:?}");
+        let _ = std::fs::remove_file(path);
+    }
 }

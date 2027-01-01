@@ -129,7 +129,7 @@ pub fn check(who: &Principal, reads: bool, path: &str, store: &Store) -> Result<
 /// object? Tunnels, Workers, workflows, KV and D1 are their makers' (the
 /// handlers answer others' as not there, see [`Reach`]); in a zone, the
 /// owner changes everything, and what a route or an e-mail rule names
-/// is checked by [`worker_named`].
+/// is checked by [`workers_named`].
 pub fn admins_only(reads: bool, path: &str) -> bool {
     use crate::tokens::Area;
     if reads || zone_of(path).is_some() {
@@ -139,18 +139,19 @@ pub fn admins_only(reads: bool, path: &str) -> bool {
 }
 
 /// Is this a write to a zone's e-mail rules or Worker routes, whose body
-/// names a Worker ([`worker_named`]) that must be the caller's?
+/// names a Worker ([`workers_named`]) that must be the caller's?
 pub fn names_worker(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     matches!(segs.as_slice(), ["zones", _, "email", "rules", ..] | ["zones", _, "workers", "routes", ..])
 }
 
-/// The Worker a route or e-mail rule body names: a route's `script`, an
-/// e-mail rule's `worker` (`Some("")` for `"action": "worker"` with no
+/// The Workers a route or e-mail rule body names: a route's `script`, an
+/// e-mail rule's `worker`, and both where both are there, since each handler
+/// reads its own and passes over the other (`""` for `"action": "worker"` with no
 /// name, which the handler refuses anyway). A body that is not JSON is
 /// not looked at: the handler refuses it too.
-pub fn worker_named(body: &[u8]) -> Option<String> {
-    let Ok(serde_json::Value::Object(o)) = serde_json::from_slice::<serde_json::Value>(body) else { return None };
+pub fn workers_named(body: &[u8]) -> Vec<String> {
+    let Ok(serde_json::Value::Object(o)) = serde_json::from_slice::<serde_json::Value>(body) else { return Vec::new() };
     let named = |k: &str| match o.get(k) {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) | None => None,
@@ -158,7 +159,11 @@ pub fn worker_named(body: &[u8]) -> Option<String> {
         Some(_) => Some(String::new()),
     };
     let to_worker = o.get("action").and_then(|a| a.as_str()).is_some_and(|a| a.trim().eq_ignore_ascii_case("worker"));
-    named("script").or_else(|| named("worker")).or_else(|| to_worker.then(String::new))
+    let mut names: Vec<String> = ["script", "worker"].into_iter().filter_map(named).collect();
+    if names.is_empty() && to_worker {
+        names.push(String::new());
+    }
+    names
 }
 
 /// May a zone called `name` be made for `owner` by somebody who is not an
@@ -265,14 +270,15 @@ mod tests {
         for path in ["/zones/z1/email", "/zones/z1/dns_records", "/workers/scripts/w", "/zones/z1/workers/domains"] {
             assert!(!names_worker(path), "{path}");
         }
-        let named = |body: &str| worker_named(body.as_bytes());
-        assert_eq!(named(r#"{"action":"worker","worker":"w"}"#), Some("w".into()));
-        assert_eq!(named(r#"{"pattern":"example.com/*","script":" w "}"#), Some("w".into()));
-        assert_eq!(named(r#"{"action":"forward","worker":"w"}"#), Some("w".into()), "a name is a name whatever the action");
-        assert_eq!(named(r#"{"action":" Worker "}"#), Some(String::new()), "to a Worker with no name: nobody's");
-        assert_eq!(named(r#"{"worker":{"name":"w"}}"#), Some(String::new()), "not a name: nobody's");
+        let named = |body: &str| workers_named(body.as_bytes());
+        assert_eq!(named(r#"{"action":"worker","worker":"w"}"#), ["w"]);
+        assert_eq!(named(r#"{"pattern":"example.com/*","script":" w "}"#), ["w"]);
+        assert_eq!(named(r#"{"action":"forward","worker":"w"}"#), ["w"], "a name is a name whatever the action");
+        assert_eq!(named(r#"{"action":"worker","worker":"theirs","script":"mine"}"#), ["mine", "theirs"], "one name does not stand in for the other");
+        assert_eq!(named(r#"{"action":" Worker "}"#), [""], "to a Worker with no name: nobody's");
+        assert_eq!(named(r#"{"worker":{"name":"w"}}"#), [""], "not a name: nobody's");
         for body in [r#"{"action":"forward","destinations":["a@example.net"]}"#, r#"{"worker":null}"#, r#"{"worker":""}"#, r#"{"pattern":"example.com/*","script":null}"#, r#"{"description":"worker"}"#, "not json", "[]", ""] {
-            assert_eq!(named(body), None, "{body}");
+            assert!(named(body).is_empty(), "{body}");
         }
     }
 

@@ -274,9 +274,12 @@ pub fn tags_of(headers: &HeaderMap) -> Vec<String> {
     split_tags(headers.get_all("cache-tag").iter().filter_map(|v| std::str::from_utf8(v.as_bytes()).ok()))
 }
 
-/// May this request be answered from / stored into the cache?
-pub fn request_cacheable(method: &Method, headers: &HeaderMap) -> bool {
-    not_cacheable(method, headers).is_none()
+/// May this request be answered from or stored into the cache, asked before
+/// it is known who the visitor is: whatever it says of an
+/// Access sign-in is the visitor's own word and comes off later
+/// (crate::edge::access::to_origin), so the cache may have a part in it yet.
+pub fn may_be_cacheable(method: &Method, headers: &HeaderMap) -> bool {
+    matches!(not_cacheable(method, headers), None | Some("access"))
 }
 
 /// Why a request is neither answered from nor stored into the cache
@@ -492,7 +495,13 @@ pub fn static_path(path: &str, armor: bool) -> bool {
 /// or an API answer under such a path is the origin answering a path it
 /// read as something else (Cache Deception Armor).
 fn page_like(headers: &HeaderMap) -> bool {
-    matches!(media_type(headers).as_str(), "text/html" | "application/xhtml+xml" | "application/json" | "application/ld+json" | "text/json")
+    let kind = media_type(headers);
+    match kind.as_str() {
+        "text/html" | "application/json" | "text/json" | "application/xml" | "text/xml" => true,
+        // (an image that is written in XML is a file all the same)
+        "image/svg+xml" => false,
+        k => k.ends_with("+json") || k.ends_with("+xml"),
+    }
 }
 
 /// What a cache rule and the zone say about keeping an answer.

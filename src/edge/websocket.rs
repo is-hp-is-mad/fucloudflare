@@ -165,6 +165,8 @@ pub fn from_extended_connect<B>(req: &mut Request<B>) -> bool {
     let h = req.headers_mut();
     h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    // (what follows are the WebSocket's frames, no body of the length it may state)
+    h.remove(header::CONTENT_LENGTH);
     h.entry("sec-websocket-version").or_insert(HeaderValue::from_static("13"));
     // the key proves nothing between us and the origin: any fresh one does
     h.remove("sec-websocket-key");

@@ -166,6 +166,74 @@ async fn headers_that_would_poison_a_kept_page_do_not_reach_the_origin() {
     assert_eq!(asked.lock().unwrap().len(), 4);
 }
 
+/// A visitor who claims an Access sign-in (only the edge can say so, and it
+/// takes the claim off) does not get those headers past the cache's filter,
+/// nor does one whose `Authorization` a rule of the zone takes off.
+#[tokio::test]
+async fn a_claimed_sign_in_does_not_let_such_headers_into_a_kept_page() {
+    let env = setup().await;
+    let (zone, asked) = site(&env).await;
+    let evil = "X-Forwarded-Host: evil.example\r\nX-Original-URL: /admin\r\n";
+    let r = ask(&env, "GET", "/echo/claimed", &format!("{evil}Cf-Access-Jwt-Assertion: x\r\n")).await;
+    assert_eq!(status(&r), (200, Some("MISS")));
+    assert!(!r.body.contains("evil.example") && !r.body.contains("/admin") && !r.body.to_ascii_lowercase().contains("cf-access"), "{}", r.body);
+    assert_eq!(status(&ask(&env, "GET", "/echo/claimed", "").await), (200, Some("HIT")));
+
+    env.store
+        .save_item::<crate::items::TransformRule>(
+            &zone,
+            None,
+            json!({ "expression": "starts_with(http.request.uri.path, \"/echo/t\")", "remove_request_headers": ["Authorization"], "set_request_headers": { "X-Forwarded-Port": "8443" } }),
+            true,
+        )
+        .unwrap();
+    let r = ask(&env, "GET", "/echo/t", &format!("{evil}Authorization: Bearer x\r\n")).await;
+    assert_eq!(status(&r), (200, Some("MISS")));
+    assert!(!r.body.contains("evil.example") && !r.body.contains("/admin"), "{}", r.body);
+    assert!(r.body.contains("x-forwarded-port: 8443"), "what the rule sets stays: {}", r.body);
+    assert_eq!(asked.lock().unwrap().len(), 2);
+}
+
+/// A body that holds nothing and says so only when it ends, as HTTP/3's do.
+fn late_end() -> Body {
+    Outbound(tokio::sync::mpsc::channel(1).1).boxed()
+}
+
+/// The answer to a GET that brings a body is that visitor's alone: an origin
+/// may have read the body, which is no part of the cache's key.
+#[tokio::test]
+async fn a_get_with_a_body_has_no_part_in_the_cache() {
+    let env = setup().await;
+    let (_, asked) = site(&env).await;
+    for extra in ["", "Content-Type: application/x-www-form-urlencoded\r\n"] {
+        let r = send(&env, "GET", "cdn.test", "/echo/form", extra, "q=evil").await;
+        assert_eq!(status(&r), (200, Some("DYNAMIC")), "{}", r.body);
+        assert!(r.body.contains("content-length: 6"), "the origin still gets it: {}", r.body);
+    }
+    assert_eq!(status(&ask(&env, "GET", "/echo/form", "").await), (200, Some("MISS")), "nothing of it was kept");
+    assert_eq!(status(&send(&env, "GET", "cdn.test", "/echo/form", "", "q=evil").await), (200, Some("DYNAMIC")), "nor is it answered from there");
+    // over HTTP/3 whether there is a body is known only when the stream ends: an empty one is none
+    let empty = || late_end();
+    for want in ["MISS", "HIT"] {
+        let req = Request::builder().method("GET").version(hyper::Version::HTTP_3).uri("https://cdn.test/echo/h3").body(empty()).unwrap();
+        let resp = respond(env.edge.clone(), "127.0.0.1:4000".parse().unwrap(), true, req).await;
+        assert_eq!(resp.headers().get("fcf-cache-status").unwrap(), want);
+    }
+    assert_eq!(asked.lock().unwrap().len(), 5);
+}
+
+/// What a visitor says an edge in front of the origin said never reaches it.
+#[tokio::test]
+async fn the_origin_hears_the_scheme_from_the_edge() {
+    let env = setup().await;
+    site(&env).await;
+    let r = ask(&env, "GET", "/echo/v", "CF-Visitor: {\"scheme\":\"gopher\"}\r\nCF-Ray: theirs\r\nCF-Connecting-IPv6: 2001:db8::1\r\nCF-Pseudo-IPv4: 240.1.2.3\r\n").await;
+    assert!(r.body.contains("cf-visitor: {\"scheme\":\"http\"}"), "{}", r.body);
+    for theirs in ["gopher", "cf-ray", "2001:db8::1", "240.1.2.3"] {
+        assert!(!r.body.contains(theirs), "{theirs}: {}", r.body);
+    }
+}
+
 /// A request over HTTP/2 or HTTP/3 (whose parsers leave `Content-Length`
 /// to the server) says one length, and its body is that long; else 400,
 /// and the origin never hears of it.

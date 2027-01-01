@@ -30,6 +30,9 @@ const PATHS_CAP: usize = 100;
 const SETTLED_CAP: usize = 20;
 const SETTLED_COUNTRIES: usize = 60;
 const OTHER: &str = "(other)";
+/// Most countries, statuses and cache labels told apart in an hour (there are
+/// fewer of each): a node's report may name whatever it likes.
+const LABELS_CAP: usize = 300;
 /// Label of the node's own buckets until it is given a name for display.
 const SELF: &str = "";
 
@@ -133,9 +136,9 @@ fn trim(map: &mut BTreeMap<String, u64>, cap: usize) {
 impl Dims {
     fn add(&mut self, o: &Dims) {
         let all = [
-            (&mut self.countries, &o.countries, usize::MAX),
-            (&mut self.statuses, &o.statuses, usize::MAX),
-            (&mut self.cache, &o.cache, usize::MAX),
+            (&mut self.countries, &o.countries, LABELS_CAP),
+            (&mut self.statuses, &o.statuses, LABELS_CAP),
+            (&mut self.cache, &o.cache, LABELS_CAP),
             (&mut self.hosts, &o.hosts, HOSTS_CAP),
             (&mut self.paths, &o.paths, PATHS_CAP),
         ];
@@ -143,9 +146,7 @@ impl Dims {
             for (k, n) in theirs {
                 *mine.entry(k.clone()).or_default() += n;
             }
-            if cap != usize::MAX {
-                trim(mine, cap);
-            }
+            trim(mine, cap);
         }
     }
 
@@ -252,6 +253,11 @@ impl Series {
     }
 
     fn prune(&mut self, now: u64) {
+        // what is dated past the next hour is no count of anything (another node's
+        // report, whatever its clock says) and would otherwise stay for good
+        let _ = self.minutes.split_off(&(now / 60 + 61));
+        let _ = self.hours.split_off(&(now / 3600 + 2));
+        let _ = self.days.split_off(&(now / 86_400 + 2));
         let (first_minute, first_hour) = ((now / 60).saturating_sub(MINUTES_KEPT), (now / 3600).saturating_sub(HOURS_KEPT));
         self.minutes = self.minutes.split_off(&first_minute);
         let kept = self.hours.split_off(&first_hour);
@@ -719,6 +725,21 @@ mod tests {
         let mut merged = Dims::default();
         merged.add(&a);
         assert_eq!(merged.hosts.len(), HOSTS_CAP + 1);
+        // nor do names another node makes up, or hours that are yet to come, add up
+        let mut made_up = Dims::default();
+        for k in 0..5000 {
+            made_up.countries.insert(format!("c{k}"), 1);
+            made_up.statuses.insert(format!("s{k}"), 1);
+        }
+        merged.add(&made_up);
+        assert!(merged.countries.len() <= LABELS_CAP + 1 && merged.statuses.len() <= LABELS_CAP + 1);
+        let now = 1_800_000_000;
+        let mut s = Series::default();
+        for ahead in [0, 1, 1000, u64::MAX / 3600 - now / 3600] {
+            s.hours.insert(now / 3600 + ahead, HourBucket::default());
+        }
+        s.prune(now);
+        assert_eq!(s.hours.keys().copied().collect::<Vec<_>>(), vec![now / 3600, now / 3600 + 1]);
         assert!(merged.hosts.contains_key("h149") && !merged.hosts.contains_key("h000"));
         assert_eq!(merged.hosts.values().sum::<u64>(), (1..=150).sum::<u64>());
     }

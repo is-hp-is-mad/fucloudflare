@@ -327,6 +327,34 @@ struct Parser<'a> {
 
 /// The deepest nesting of brackets and `not` an expression may have.
 const MAX_DEPTH: usize = 64;
+/// Most memory one compiled regex may take.
+const MAX_REGEX: usize = 1 << 20;
+
+/// What `pattern` takes compiled, in bytes, to the next power of two: the
+/// smallest limit it compiles within. (Kept by pattern: an account's rules
+/// are all asked about each time one is saved.)
+fn regex_cost(pattern: &str) -> usize {
+    static KNOWN: std::sync::Mutex<std::collections::BTreeMap<String, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cost) = known().get(pattern) {
+        return *cost;
+    }
+    let cost = measure_regex(pattern);
+    let mut known = known();
+    if known.len() >= 4096 {
+        known.clear();
+    }
+    known.insert(pattern.to_string(), cost);
+    cost
+}
+
+fn measure_regex(pattern: &str) -> usize {
+    let mut limit = 1 << 13;
+    while limit < MAX_REGEX && regex::RegexBuilder::new(pattern).size_limit(limit).build().is_err() {
+        limit *= 2;
+    }
+    limit
+}
 
 fn parse_net(s: &str) -> Option<Lit> {
     let (addr, prefix) = match s.split_once('/') {
@@ -439,7 +467,8 @@ impl Parser<'_> {
             "contains" if ty == Ty::Str => Op::Contains(self.string()?),
             "matches" | "~" if ty == Ty::Str => {
                 let pattern = self.string()?;
-                let re = regex::RegexBuilder::new(&pattern).size_limit(1 << 20).build();
+                // (the smaller cache changes nothing it matches, only what it may hold in memory while it does)
+                let re = regex::RegexBuilder::new(&pattern).size_limit(MAX_REGEX).dfa_size_limit(1 << 18).build();
                 Op::Matches(re.map_err(|e| format!("invalid regex: {e}"))?)
             }
             "wildcard" | "strict wildcard" if ty == Ty::Str => Op::Wildcard(Wild::parse(&self.string()?, op != "wildcard")?),
@@ -684,6 +713,19 @@ impl Node {
         }
     }
 
+    /// See [`Expr::regexes`].
+    fn regexes<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Node::And(a, b) | Node::Or(a, b) => {
+                a.regexes(out);
+                b.regexes(out);
+            }
+            Node::Not(a) => a.regexes(out),
+            Node::Cmp(_, Op::Matches(re)) => out.push(re.as_str()),
+            Node::Cmp(..) | Node::Truthy(_) => {}
+        }
+    }
+
     /// See [`Expr::literal_stars`].
     fn stars<'a>(&'a self, out: &mut Vec<&'a str>) {
         fn note<'a>(s: &'a str, out: &mut Vec<&'a str>) {
@@ -745,6 +787,18 @@ impl Expr {
             n.stars(&mut out);
         }
         out
+    }
+
+    /// How many regexes (`matches`) the expression holds, and what they take
+    /// compiled, in bytes (see [`regex_cost`]). Every node holds them
+    /// compiled for as long as the rule is there, and compiles them again at
+    /// each change of the configuration.
+    pub fn regexes(&self) -> (usize, usize) {
+        let mut out = Vec::new();
+        if let Some(n) = &self.0 {
+            n.regexes(&mut out);
+        }
+        (out.len(), out.into_iter().map(regex_cost).sum())
     }
 
     /// The names of the IP lists the expression uses, sorted, each once.

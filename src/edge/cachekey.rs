@@ -86,8 +86,8 @@ fn check_unique(names: &[String], field: &str) -> Result<(), String> {
 /// header and no cookie, so such rules keep exactly the key they had. A
 /// header or cookie that is not sent counts as an empty value. A header
 /// sent more than once counts as its values joined by commas, as HTTP reads
-/// it; a cookie sent more than once counts by its first value, as most
-/// servers read it.
+/// it; a cookie sent more than once counts as its values joined by `;`
+/// (which none can hold), since servers differ in which one they read.
 pub fn part(headers: &[String], cookies: &[String], req: &HeaderMap) -> String {
     let mut out = String::new();
     for name in headers {
@@ -107,7 +107,10 @@ pub fn part(headers: &[String], cookies: &[String], req: &HeaderMap) -> String {
         out.push('c');
         out.push_str(name);
         out.push('=');
-        if let Some(value) = cookie(req, name) {
+        for (i, value) in cookies_named(req, name).enumerate() {
+            if i > 0 {
+                out.push(';');
+            }
             clean(value, &mut out);
         }
     }
@@ -119,11 +122,11 @@ pub fn fits(key: &str) -> bool {
     key.len() <= MAX_KEY
 }
 
-/// The first value of cookie `name` in the request's `Cookie` headers
+/// The values of cookie `name` in the request's `Cookie` headers
 /// (HTTP/2 clients may send several). Pairs are split at `;`, spaces and
 /// tabs around names and values are ignored, and a pair without `=` names
 /// no cookie.
-fn cookie<'a>(req: &'a HeaderMap, name: &str) -> Option<&'a [u8]> {
+fn cookies_named<'a>(req: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
     req.get_all(header::COOKIE)
         .iter()
         .flat_map(|v| v.as_bytes().split(|b| *b == b';'))
@@ -131,7 +134,7 @@ fn cookie<'a>(req: &'a HeaderMap, name: &str) -> Option<&'a [u8]> {
             let at = pair.iter().position(|b| *b == b'=')?;
             Some((trim(&pair[..at]), trim(&pair[at + 1..])))
         })
-        .find(|(n, _)| *n == name.as_bytes())
+        .filter(move |(n, _)| *n == name.as_bytes())
         .map(|(_, v)| v)
 }
 
@@ -141,14 +144,13 @@ fn trim(b: &[u8]) -> &[u8] {
     &b[start..end]
 }
 
-/// Append a value: control characters dropped, `%` and non-ASCII bytes
+/// Append a value: control characters, `%` and non-ASCII bytes
 /// percent-encoded (so distinct byte strings stay distinct and the key
 /// stays valid text whatever the client sent).
 fn clean(value: &[u8], out: &mut String) {
     for &b in value {
         match b {
-            0..=0x1f | 0x7f => {}
-            b'%' | 0x80..=0xff => out.push_str(&format!("%{b:02X}")),
+            0..=0x1f | b'%' | 0x7f..=0xff => out.push_str(&format!("%{b:02X}")),
             _ => out.push(char::from(b)),
         }
     }
@@ -194,15 +196,16 @@ mod tests {
     }
 
     #[test]
-    fn values_lose_control_characters_and_cannot_forge_another_pair() {
+    fn control_characters_are_encoded_and_no_value_forges_another_pair() {
         let h = names(&["x-a", "x-b"]);
         // a tab is the one control character hyper lets a header value carry
         let tabbed = part(&h, &[], &req(&[("x-a", b"1\t2")]));
-        assert_eq!(tabbed, "\u{1f}hx-a=12\u{1f}hx-b=");
+        assert_eq!(tabbed, "\u{1f}hx-a=1%092\u{1f}hx-b=");
+        assert_ne!(tabbed, part(&h, &[], &req(&[("x-a", b"12")])), "the origin sees another value: another copy");
         // whatever bytes reach it, no value can hold the separator
         let mut out = String::new();
         clean(b"1\x1fhx-b=2\x00\x7f\r\n", &mut out);
-        assert_eq!(out, "1hx-b=2");
+        assert_eq!(out, "1%1Fhx-b=2%00%7F%0D%0A");
         let sneaky = part(&h, &[], &req(&[("x-a", b"1hx-b=2")]));
         let honest = part(&h, &[], &req(&[("x-a", b"1"), ("x-b", b"2")]));
         assert_ne!(sneaky, honest);
@@ -224,7 +227,7 @@ mod tests {
         let c = names(&["sess"]);
         let of = |pairs: &[(&str, &[u8])]| part(&[], &c, &req(pairs));
         assert_eq!(of(&[("cookie", b"a=1;  sess = abc ; b=2")]), "\u{1f}csess=abc");
-        assert_eq!(of(&[("cookie", b"sess=first; sess=second")]), "\u{1f}csess=first", "the first of repeated names");
+        assert_eq!(of(&[("cookie", b"sess=first; sess=second")]), "\u{1f}csess=first;second", "all of repeated names: the origin may read any");
         assert_eq!(of(&[("cookie", b"a=1"), ("cookie", b"sess=two")]), "\u{1f}csess=two", "a second Cookie header");
         assert_eq!(of(&[]), "\u{1f}csess=", "no Cookie header");
         assert_eq!(of(&[("cookie", b"")]), "\u{1f}csess=", "an empty Cookie header");

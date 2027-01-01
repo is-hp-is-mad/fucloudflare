@@ -835,6 +835,7 @@ impl Upstream {
                 req.headers_mut().insert(*name, value);
             }
         }
+        state_length(&mut req);
         // No limit on the wait for the answer of a gRPC origin: a stream may be silent
         // for as long as both ends like (the pings watch over the connection). Nor for
         // the fleet's own calls, which have limits of their own.
@@ -874,6 +875,31 @@ impl Upstream {
                 }
             }
         }
+    }
+}
+
+/// Make a `Content-Length` say how long the body sent with it is. The
+/// headers are often a visitor's while the body is not (a stale copy fetched
+/// anew, missing chunks, a WebSocket's opening request), and the client sends
+/// the length it is given even with no body behind it: an origin that answers
+/// at once then takes the next request on that connection, somebody else's,
+/// for the body it was promised.
+fn state_length(req: &mut Request<Body>) {
+    use hyper::body::Body as _;
+    if !req.headers().contains_key(hyper::header::CONTENT_LENGTH) {
+        return;
+    }
+    let long = if req.body().is_end_stream() { Some(0) } else { req.body().size_hint().exact() };
+    let may_have_body = matches!(*req.method(), hyper::Method::POST | hyper::Method::PUT | hyper::Method::PATCH);
+    match long {
+        Some(0) if !may_have_body => {
+            req.headers_mut().remove(hyper::header::CONTENT_LENGTH);
+        }
+        Some(n) => {
+            req.headers_mut().insert(hyper::header::CONTENT_LENGTH, n.into());
+        }
+        // (not known before it ends: a body shorter or longer than it says closes the connection)
+        None => {}
     }
 }
 
@@ -921,6 +947,29 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// A length stated for a body that is not sent would have the origin take
+    /// the next request on the connection for it.
+    #[test]
+    fn a_stated_length_is_the_bodys_own() {
+        let ask = |method: &str, stated: Option<&str>, body: &'static str| {
+            let mut b = Request::builder().method(method).uri("/");
+            if let Some(n) = stated {
+                b = b.header("content-length", n);
+            }
+            let mut req = b.body(super::super::full(bytes::Bytes::from_static(body.as_bytes()))).unwrap();
+            state_length(&mut req);
+            let said: Vec<String> = req.headers().get_all("content-length").iter().map(|v| v.to_str().unwrap().to_string()).collect();
+            said.join(",")
+        };
+        for method in ["GET", "HEAD", "DELETE", "OPTIONS"] {
+            assert_eq!(ask(method, Some("57"), ""), "", "{method}");
+        }
+        assert_eq!(ask("POST", Some("57"), ""), "0");
+        assert_eq!(ask("POST", Some("57"), "abc"), "3");
+        assert_eq!(ask("GET", Some("3"), "abc"), "3");
+        assert_eq!(ask("POST", None, "abc"), "", "nothing stated: the client says it");
     }
 
     #[test]

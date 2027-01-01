@@ -296,6 +296,22 @@ pub fn is_reserved(d: &Data, id: &str) -> bool {
     current(d).is_some_and(|s| !id.is_empty() && (s.kv_namespace_id == id || s.d1_database_id == id))
 }
 
+/// Whether it holds the service's signing key: its reserved storage, and the
+/// storage of the script it was moved from (the keys were copied, so those
+/// there sign for the service still). No API token or agent touches it.
+pub fn is_private(d: &Data, id: &str) -> bool {
+    let moved_from = |s: &AuthService| {
+        let old = d.workers.iter().find(|w| s.enabled && !s.migrated_from.is_empty() && w.name == s.migrated_from);
+        old.is_some_and(|w| w.kv_bindings.get(KV_BINDING).is_some_and(|k| k == id) || w.d1_bindings.get(D1_BINDING).is_some_and(|k| k == id))
+    };
+    !id.is_empty() && (is_reserved(d, id) || current(d).is_some_and(|s| moved_from(&s)))
+}
+
+/// Whether the script `name` is bound to such storage: what runs there reads it.
+pub fn reads_private(d: &Data, name: &str) -> bool {
+    d.workers.iter().filter(|w| w.name == name).flat_map(|w| w.kv_bindings.values().chain(w.d1_bindings.values())).any(|id| is_private(d, id))
+}
+
 /// A variable or secret name, as an `env` property: a letter or `_`, then
 /// letters, digits and `_`, at most 64 characters.
 fn valid_name(name: &str) -> bool {

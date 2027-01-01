@@ -627,13 +627,28 @@ impl Item for LogJob {
     fn meta_mut(&mut self) -> &mut Meta {
         &mut self.meta
     }
-    fn validate(&mut self, _: &Zone, _: &Data) -> Result<(), StoreError> {
+    fn public(&self) -> Value {
+        let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(o) = v.as_object_mut() {
+            o.remove("sync");
+            o.insert("destination".into(), json!(shown_destination(&self.destination)));
+        }
+        v
+    }
+    fn validate(&mut self, _: &Zone, d: &Data) -> Result<(), StoreError> {
         let invalid = |m: String| Err(StoreError::Invalid(m));
         self.name = self.name.trim().to_string();
         if self.name.is_empty() || self.name.chars().count() > 64 || self.name.chars().any(char::is_control) {
             return invalid("a log job needs a name (max 64 characters)".into());
         }
         self.destination = self.destination.trim().to_string();
+        // the address as it was shown, sent back: the one it stands for
+        if self.destination.ends_with(crate::alerts::MASK) {
+            match d.log_jobs.iter().find(|j| j.meta.id == self.meta.id && shown_destination(&j.destination) == self.destination) {
+                Some(stored) => self.destination = stored.destination.clone(),
+                None => return invalid("destination is masked: send the whole URL, or the masked value unchanged to keep the stored one".into()),
+            }
+        }
         check_destination(&self.destination).or_else(invalid)?;
         if self.status_min != 0 && !(100..=599).contains(&self.status_min) {
             return invalid("status_min must be 0 (every request) or a status code from 100 to 599".into());
@@ -642,6 +657,15 @@ impl Item for LogJob {
             return invalid(format!("batch_seconds must be between {BATCH_MIN} and {BATCH_MAX}"));
         }
         Ok(())
+    }
+}
+
+/// A destination as the API shows it: where it has more than a host, the
+/// rest, which is where its token is, is masked.
+fn shown_destination(url: &str) -> String {
+    match url.parse::<hyper::Uri>() {
+        Ok(uri) if matches!(uri.path(), "" | "/") && uri.query().is_none() => url.to_string(),
+        _ => crate::alerts::mask_url(url),
     }
 }
 
@@ -1273,6 +1297,15 @@ mod tests {
         assert!(matches!(store.save_item::<LogJob>("no-such-zone", None, base.clone(), true), Err(StoreError::ZoneNotFound)));
         assert!(matches!(store.item::<LogJob>(&z, "no-such-job"), Err(StoreError::NotFound)));
 
+        // its token is shown to nobody, and stays when the masked address is sent back
+        let shown = j.public();
+        assert_eq!(shown["destination"], json!("https://logs.example.com/***"));
+        let same: LogJob = store.save_item(&z, Some(&j.meta.id), json!({ "name": "errors", "destination": shown["destination"] }), true).unwrap();
+        assert_eq!(same.destination, "https://logs.example.com/in");
+        for other in [(Some(&j.meta.id), "https://elsewhere.example/***"), (None, "https://logs.example.com/***")] {
+            let r = store.save_item::<LogJob>(&z, other.0.map(String::as_str), json!({ "name": "x", "destination": other.1 }), true);
+            assert!(matches!(r, Err(StoreError::Invalid(m)) if m.contains("masked")));
+        }
         let off: LogJob = store.save_item(&z, Some(&j.meta.id), json!({ "enabled": false }), false).unwrap();
         assert!(!off.enabled && off.destination == "https://logs.example.com/in", "a patch keeps the rest");
         assert_eq!(store.all_items::<LogJob>().len(), 5);
