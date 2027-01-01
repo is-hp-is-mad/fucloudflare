@@ -890,7 +890,20 @@ pub struct Store {
     withheld_version: Mutex<Option<(String, String)>>,
     clock: Arc<HlcClock>,
     sync_node_id: RwLock<String>,
+    sign_outs: SignOuts,
 }
+
+/// Ends of sign-ins on their way into the configuration: each write of it goes
+/// to every node whole, so those of one second go together.
+#[derive(Default)]
+struct SignOuts {
+    waiting: Mutex<Vec<(String, String, u64)>>,
+    /// Whose turn it is to write, and when that was done last.
+    turn: tokio::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// How long between two writes of them.
+const SIGN_OUTS_APART: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Overlay a JSON body on the existing global object `id` (or on nothing).
 fn merge_global<T: Serialize + serde::de::DeserializeOwned>(
@@ -1712,6 +1725,7 @@ impl Store {
             version,
             clock,
             sync_node_id: RwLock::new(sync_node_id),
+            sign_outs: SignOuts::default(),
             withheld_version: Mutex::new(None),
         })
     }
@@ -1738,6 +1752,7 @@ impl Store {
             version,
             clock,
             sync_node_id: RwLock::new(sync_node_id),
+            sign_outs: SignOuts::default(),
             withheld_version: Mutex::new(None),
         }
     }
@@ -2188,12 +2203,28 @@ impl Store {
     }
 
     /// Sessions of the auth service are over (crate::edge::access::rules::sign_ins_over).
+    /// Written once this answers: at once, or with the others of the same second.
     pub async fn sign_ins_over(&self, list: Vec<(String, String, u64)>) -> Result<(), StoreError> {
-        self.mutate_async(move |d, clock, node| {
-            crate::edge::access::rules::sign_ins_over(d, clock, node, list);
-            Ok(())
-        })
-        .await
+        if list.is_empty() {
+            return Ok(());
+        }
+        self.sign_outs.waiting.lock().unwrap().extend(list);
+        let mut last = self.sign_outs.turn.lock().await;
+        if self.sign_outs.waiting.lock().unwrap().is_empty() {
+            return Ok(()); // (whoever had the turn before wrote these too)
+        }
+        if let Some(rest) = last.and_then(|at| SIGN_OUTS_APART.checked_sub(at.elapsed())) {
+            tokio::time::sleep(rest).await;
+        }
+        let all = std::mem::take(&mut *self.sign_outs.waiting.lock().unwrap());
+        let written = self
+            .mutate_async(move |d, clock, node| {
+                crate::edge::access::rules::sign_ins_over(d, clock, node, all);
+                Ok(())
+            })
+            .await;
+        *last = Some(std::time::Instant::now());
+        written
     }
 
     /// The Access signing keys as stored, private keys included.
@@ -2581,6 +2612,19 @@ impl Store {
     pub fn add_verified_email_address(&self, owner: Option<&str>, email: &str) -> crate::mail_addresses::EmailAddress {
         let owner = owner.map(str::to_string);
         self.mutate(move |d, clock, sync_node| apply_request_email_address(d, clock, sync_node, owner, email, true, 0)).unwrap().0
+    }
+
+    /// Tests: the zone is `owner`'s from now on.
+    #[cfg(test)]
+    pub fn give_zone(&self, id: &str, owner: &str) {
+        let (id, owner) = (id.to_string(), owner.to_string());
+        self.mutate(move |d, clock, sync_node| {
+            let sync = stamp_next(d, clock, sync_node, false);
+            let z = d.zones.iter_mut().find(|z| z.id == id).ok_or(StoreError::NotFound)?;
+            (z.owner, z.sync) = (Some(owner), sync);
+            Ok(())
+        })
+        .unwrap()
     }
 
     /// A link that was made but could not be sent: forget it, so that

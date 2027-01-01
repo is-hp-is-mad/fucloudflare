@@ -22,17 +22,18 @@ thread_local! {
 
 /// What one Worker may hold: Cloudflare's 128 MB are for V8, which needs a
 /// third or a quarter of what this engine needs for the same things. On a
-/// node with little memory it is half of what the process may have.
+/// node with little memory it is a third of what the process may have. What
+/// all of them may hold together is [`super::room`]'s to say.
 pub fn limit() -> i64 {
     static LIMIT: LazyLock<i64> = LazyLock::new(|| limit_for(crate::memlimit::own_limit()));
     *LIMIT
 }
 
 const MOST: i64 = 512 << 20;
-const LEAST: i64 = 256 << 20;
+const LEAST: i64 = 128 << 20;
 
 fn limit_for(process: Option<u64>) -> i64 {
-    process.map_or(MOST, |n| i64::try_from(n / 2).unwrap_or(MOST).clamp(LEAST, MOST))
+    process.map_or(MOST, |n| i64::try_from(n / 3).unwrap_or(MOST).clamp(LEAST, MOST))
 }
 
 /// Allocated on this thread and not given back on it.
@@ -109,7 +110,7 @@ pub fn stopped() -> bool {
 }
 
 /// What one context holds, as the engine asks for it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Account {
     /// What was held when it began, less what it held then itself.
     base: Cell<i64>,
@@ -120,13 +121,18 @@ pub struct Account {
     /// Where it is worth looking for garbage: the collector itself counts
     /// objects alone, not the texts and buffers they hold.
     collect_at: Cell<i64>,
+    /// What the node was last told that it holds.
+    taken: super::room::Taken,
 }
+
+/// The node is told of it again after so much more or less.
+const TOLD_EVERY: i64 = 1 << 20;
 
 impl Account {
     /// The context is made from now on.
     pub fn new() -> Account {
         STOPPED.set(false);
-        Account { base: Cell::new(held()), began: Cell::new(0), least: Cell::new(i64::MAX), collect_at: Cell::new(limit() / 4) }
+        Account { base: Cell::new(held()), began: Cell::new(0), least: Cell::new(i64::MAX), collect_at: Cell::new(limit() / 4), taken: super::room::purse().open(&super::running()) }
     }
 
     fn holds(&self) -> i64 {
@@ -148,6 +154,7 @@ impl Account {
         if self.holds() - self.began.get() > 8 << 20 {
             boa_engine::gc::force_collect();
         }
+        self.taken.set(self.holds().max(0));
         Some(self.holds().max(self.least.get())).filter(|n| *n < limit() / 4)
     }
 
@@ -162,7 +169,27 @@ impl Account {
     /// Whether it holds more than it may, once what is garbage is gone.
     #[inline]
     pub fn over(&self) -> bool {
-        self.holds() > self.collect_at.get() && self.look()
+        let holds = self.holds();
+        if (holds - self.taken.bytes()).abs() > TOLD_EVERY {
+            self.taken.set(holds.max(0));
+            if self.taken.is_too_much() {
+                return self.give_way();
+            }
+        }
+        holds > self.collect_at.get() && self.look()
+    }
+
+    /// The Workers of the node hold too much together, and this one more
+    /// than a little of it.
+    #[cold]
+    fn give_way(&self) -> bool {
+        boa_engine::gc::force_collect();
+        self.taken.set(self.holds().max(0));
+        if self.taken.is_too_much() {
+            STOPPED.set(true);
+            return true;
+        }
+        false
     }
 
     #[cold]
@@ -187,8 +214,8 @@ mod tests {
     fn what_a_script_may_hold_follows_the_process() {
         assert_eq!(limit_for(None), 512 << 20);
         assert_eq!(limit_for(Some(8 << 30)), 512 << 20);
-        assert_eq!(limit_for(Some(700 << 20)), 350 << 20);
-        assert_eq!(limit_for(Some(100 << 20)), 256 << 20);
+        assert_eq!(limit_for(Some(900 << 20)), 300 << 20);
+        assert_eq!(limit_for(Some(100 << 20)), 128 << 20);
     }
 
     #[cfg(target_os = "linux")]

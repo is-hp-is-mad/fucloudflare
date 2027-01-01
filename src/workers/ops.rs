@@ -12,6 +12,7 @@
 
 use super::codec::{Codec, Coding};
 use super::{arg_string, throw, State, STATE};
+use super::room::{Reading, Whose};
 use crate::edge::{full, Body, BoxError, WORKER_BODY_LIMIT};
 use boa_engine::object::builtins::JsArrayBuffer;
 use boa_engine::{js_string, Context, JsObject, JsResult, JsString, JsValue};
@@ -86,7 +87,8 @@ impl Coming {
 
     /// All that is left of it, without its compression, if it is no more
     /// than a script may hold.
-    async fn rest(&mut self, room: impl Fn(usize) -> Result<(), String>) -> Result<Bytes, String> {
+    async fn rest(&mut self, whose: &Whose, room: impl Fn(usize) -> Result<(), String>) -> Result<Bytes, String> {
+        let reading = Reading::new(whose);
         let mut first: Option<Bytes> = None;
         let mut all = Vec::new();
         while let Some(chunk) = self.chunk().await? {
@@ -95,6 +97,7 @@ impl Coming {
                 self.body = None;
                 return Err(TOO_LARGE.into());
             }
+            reading.more(chunk.len()).await?;
             match first.take() {
                 None if all.is_empty() => first = Some(chunk),
                 None => all.extend_from_slice(&chunk),
@@ -105,7 +108,7 @@ impl Coming {
                 }
             }
         }
-        Ok(first.unwrap_or_else(|| Bytes::from(all)))
+        Ok(reading.done(first.unwrap_or_else(|| Bytes::from(all))))
     }
 }
 
@@ -595,8 +598,8 @@ enum Sent {
 }
 
 async fn fetch(state: FetchState, call: FetchCall, body: Sent) -> Result<Answer, String> {
-    let FetchState { edge, snap, info, name, depth, scope, began, .. } = &state;
-    let caller = || crate::edge::Caller { script: name, depth: *depth };
+    let FetchState { edge, snap, info, name, owner, depth, scope, began, .. } = &state;
+    let caller = || crate::edge::Caller { script: name, owner: owner.as_deref(), depth: *depth };
     let _turn = state.asking.acquire().await.map_err(|e| e.to_string())?;
     // (what Access guards is one person's: neither kept nor given from what is kept)
     let mut guarded = edge.guards(snap, &call.url);
@@ -654,7 +657,8 @@ async fn fetch(state: FetchState, call: FetchCall, body: Sent) -> Result<Answer,
     let mut keep = place.as_ref().filter(|_| !guarded).and_then(|place| Some((place, call.cf.as_ref()?.lifetime(parts.status.as_u16(), &parts.headers)?)));
     let mut ahead = if keep.is_some() { WORKER_BODY_LIMIT } else { READ_AHEAD };
     let room = size.map_or(ahead, |n| usize::try_from(n).unwrap_or(usize::MAX).min(ahead));
-    if state.ahead.fetch_add(room, std::sync::atomic::Ordering::Relaxed) + room > AHEAD_BUDGET {
+    let reading = Reading::new(&Whose::of(name, owner.as_deref()));
+    if state.ahead.fetch_add(room, std::sync::atomic::Ordering::Relaxed) + room > AHEAD_BUDGET || !reading.more_now(room) {
         (keep, ahead) = (None, 0);
     }
     // (one of unknown length may be a stream that never ends: read only when it is to be kept)
@@ -667,7 +671,8 @@ async fn fetch(state: FetchState, call: FetchCall, body: Sent) -> Result<Answer,
                     let tags = call.cf.as_ref().map(|cf| cf.cache_tags.as_slice()).unwrap_or_default();
                     edge.worker_fetch_keep(scope, place, &asked, given, ttl, tags, *began);
                 }
-                HostBody::Whole(data.clone(), coding.filter(|_| !data.is_empty()))
+                let coding = coding.filter(|_| !data.is_empty());
+                HostBody::Whole(reading.done(data), coding)
             }
             Err(rest) => Coming::new(rest, coding),
         }
@@ -690,6 +695,7 @@ struct FetchState {
     snap: Arc<crate::store::Snapshot>,
     info: crate::expr::ReqInfo,
     name: String,
+    owner: Option<String>,
     depth: u8,
     scope: crate::edge::cacheapi::Scope,
     began: crate::edge::cache::Moment,
@@ -747,6 +753,7 @@ pub(super) fn host_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
                     snap: s.snap.clone(),
                     info: s.info.clone(),
                     name: s.name.clone(),
+                    owner: s.owner.clone(),
                     depth: s.depth,
                     scope: s.cache_scope.clone(),
                     began: s.began,
@@ -760,6 +767,7 @@ pub(super) fn host_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
                 let call: BodyCall = serde_json::from_str(&json).map_err(bad)?;
                 let from = coming(s, call.id)?;
                 let read = s.ops.read.clone();
+                let whose = s.whose();
                 s.ops.start(&runtime, async move {
                     let mut from = from.lock().await;
                     let budget = |n: usize| {
@@ -774,7 +782,7 @@ pub(super) fn host_op(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
                             None => Answer::Null,
                         });
                     }
-                    let data = from.rest(budget).await?;
+                    let data = from.rest(&whose, budget).await?;
                     Ok(match kind.as_str() {
                         "bodyText" => Answer::Text(String::from_utf8_lossy(&data).into_owned()),
                         "bodyKeep" => Answer::Keep(data),

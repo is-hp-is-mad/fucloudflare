@@ -76,6 +76,8 @@ pub struct WorkerLimits {
     pub d1_databases: u64,
     /// Bytes of one D1 database (its file).
     pub d1_bytes: u64,
+    /// Bytes of all the account's D1 databases together.
+    pub d1_total_bytes: u64,
     /// Which Workers keep their context from one invocation to the next
     /// (crate::workers::isolate): 0 none, each invocation sets up a new one
     /// and sees nothing an earlier one left; 1 the administrators'
@@ -116,6 +118,8 @@ impl Default for WorkerLimits {
             // 1,000,000 D1 databases of 10 GB each
             d1_databases: 500_000,
             d1_bytes: 5 << 30,
+            // (every full node keeps them all; 1 TB there)
+            d1_total_bytes: 10 << 30,
             warm_isolates: 1,
             multiplier: 1.0,
             modified_on: String::new(),
@@ -125,7 +129,7 @@ impl Default for WorkerLimits {
 }
 
 /// Every setting by name, for the API's view and its partial changes.
-const FIELDS: [&str; 16] = [
+const FIELDS: [&str; 17] = [
     "cpu_ms",
     "admin_cpu_ms",
     "snippet_cpu_ms",
@@ -140,6 +144,7 @@ const FIELDS: [&str; 16] = [
     "kv_bytes",
     "d1_databases",
     "d1_bytes",
+    "d1_total_bytes",
     "warm_isolates",
     "multiplier",
 ];
@@ -163,6 +168,7 @@ impl WorkerLimits {
             kv_bytes: scale(self.kv_bytes),
             d1_databases: scale(self.d1_databases),
             d1_bytes: scale(self.d1_bytes),
+            d1_total_bytes: scale(self.d1_total_bytes),
             multiplier: 1.0,
             ..self.clone()
         }

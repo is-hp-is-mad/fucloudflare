@@ -268,7 +268,8 @@ fn private_v4(v4: std::net::Ipv4Addr) -> bool {
 /// CGNAT (100.64.0.0/10), other reserved IPv4 ranges (see `private_v4`),
 /// IPv6 ULA (fc00::/7), site-local (fec0::/10) and multicast addresses, and
 /// for private IPv4 addresses carried in IPv6 (mapped, NAT64 64:ff9b::/96,
-/// 6to4 2002::/16), which a NAT64 or 6to4 gateway would deliver.
+/// 6to4 2002::/16), which a NAT64 or 6to4 gateway would deliver; and the
+/// NAT64 prefixes of a network's own (64:ff9b:1::/48), whatever they carry.
 pub fn is_private_or_reserved_ip(ip: std::net::IpAddr) -> bool {
     if is_blocked_metadata_ip(ip) {
         return true;
@@ -285,6 +286,7 @@ pub fn is_private_or_reserved_ip(ip: std::net::IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfe80
                 || (s[0] & 0xffc0) == 0xfec0
                 || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && private_v4(embedded(s[6], s[7])))
+                || s[..3] == [0x64, 0xff9b, 1]
                 || (s[0] == 0x2002 && private_v4(embedded(s[1], s[2])))
         }
     }

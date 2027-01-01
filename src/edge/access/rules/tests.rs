@@ -335,3 +335,34 @@ async fn ended_sessions_are_known_on_every_node_and_the_list_stays_short() {
     assert_eq!(a.version(), b.version());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// However many sign out at once, the configuration is written once a second.
+#[tokio::test]
+async fn sign_outs_of_one_second_are_written_together() {
+    let dir = std::env::temp_dir().join(format!("fucf-gone-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = std::sync::Arc::new(crate::store::Store::open(&dir.join("a.json"), vec![]).unwrap());
+    let (now, mut changed) = (super::super::unix_now(), store.subscribe());
+    let writes = tokio::spawn(async move {
+        let mut n = 0;
+        while let Ok(Ok(())) = tokio::time::timeout(std::time::Duration::from_secs(3), changed.changed()).await {
+            n += 1;
+        }
+        n
+    });
+    let all: Vec<_> = (0..40)
+        .map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store.sign_ins_over(vec![(format!("s{i}"), format!("u{i}"), now + 86_400)]).await.unwrap();
+                assert!(store.with_data(|d| d.access_marks.iter().any(|m| m.counts(now))), "written by the time it answers");
+            })
+        })
+        .collect();
+    for one in all {
+        one.await.unwrap();
+    }
+    assert_eq!(store.with_data(|d| d.access_marks.len()), 40);
+    assert!(writes.await.unwrap() <= 3);
+    let _ = std::fs::remove_dir_all(dir);
+}

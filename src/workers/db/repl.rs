@@ -35,9 +35,10 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 /// A write's rows above this go as "take a copy" instead.
-const MAX_CHANGES_BYTES: usize = 1 << 20;
+const MAX_CHANGES_BYTES: usize = 6 << 20;
 /// Writes held while the ones before them have not come.
 const MAX_PENDING: usize = 4096;
+const MAX_PENDING_BYTES: usize = 16 << 20;
 /// How long a replica waits for a missing write before it takes a copy.
 const GAP_PATIENCE: Duration = Duration::from_secs(15);
 /// How long a replica a term behind waits before it takes a copy.
@@ -66,6 +67,16 @@ pub(super) enum Work {
     },
     Batch(Vec<(String, Vec<D1Param>)>),
     Exec(String),
+}
+
+impl Work {
+    fn within(&self) -> Result<(), String> {
+        match self {
+            Work::Query { params, .. } => answer::within(params.iter()),
+            Work::Batch(stmts) => answer::within(stmts.iter().flat_map(|(_, ps)| ps)),
+            Work::Exec(_) => Ok(()),
+        }
+    }
 }
 
 /// What a D1 session (`env.DB.withSession(...)`) asks of a query.
@@ -130,6 +141,18 @@ pub(super) enum Change {
     },
 }
 
+impl Change {
+    /// What it takes, about.
+    pub fn bytes(&self) -> usize {
+        let params = |ps: &[D1Param]| ps.iter().map(|p| p.bytes() + 16).sum::<usize>();
+        64 + match self {
+            Change::Put { t, cols, vals, .. } => t.len() + cols.iter().map(|c| c.len() + 24).sum::<usize>() + params(vals),
+            Change::Del { t, .. } | Change::Seq { t, .. } => t.len(),
+            Change::Sql { sql, params: ps } | Change::Replay { sql, params: ps } => sql.len() + params(ps),
+        }
+    }
+}
+
 /// How far this node is in a database's history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -143,6 +166,7 @@ pub(super) struct DbRepl {
 /// Writes that came before the ones they follow.
 pub(super) struct Pending {
     ops: BTreeMap<(u64, u64), D1Op>,
+    bytes: usize,
     since: Instant,
 }
 
@@ -474,7 +498,7 @@ fn write_in(conn: &Connection, work: &Work, cap: &mut Capture) -> Result<Outcome
     }
     let mut changes = std::mem::take(&mut cap.changes);
     let mut snapshot = cap.snapshot;
-    if !snapshot && serde_json::to_vec(&changes).map(|b| b.len()).unwrap_or(usize::MAX) > MAX_CHANGES_BYTES {
+    if !snapshot && changes.iter().map(Change::bytes).sum::<usize>() > MAX_CHANGES_BYTES {
         snapshot = true;
     }
     if snapshot {
@@ -696,6 +720,8 @@ impl D1Store {
     // ---- Queries ----
 
     pub(super) fn run(&self, db_id: &str, work: Work, session: &Session) -> Result<(Value, Served), String> {
+        work.within()?;
+        let _counting = answer::Counting::begin();
         let me = self.me();
         let Some(p) = self.placement(db_id) else {
             let v = match work {
@@ -774,6 +800,8 @@ impl D1Store {
     /// Run `work` here, as the primary: the answer, the write it made (to
     /// send), and the position after it.
     fn primary_run(&self, db_id: &str, work: &Work) -> Result<(Value, Option<D1Op>, (u64, u64)), String> {
+        work.within()?;
+        let _counting = answer::Counting::begin();
         if self.frozen_now(db_id) {
             return Err(String::from("D1_ERROR: this database's primary is moving to another node; try again in a moment"));
         }
@@ -835,6 +863,9 @@ impl D1Store {
         }
         r.seq += 1;
         r.stale = false;
+        // (only builds from before primaries look at them; where the rows say it all, or a copy
+        // is to be taken, long ones are left out)
+        let statements = if statements.iter().map(|s| s.sql.len() + s.params.iter().map(D1Param::bytes).sum::<usize>()).sum::<usize>() > MAX_STATEMENTS { Vec::new() } else { statements };
         let (term, seq) = (r.term, r.seq);
         let sync = match sync {
             Some(mut s) => {
@@ -855,7 +886,7 @@ impl D1Store {
             snapshot,
         };
         idx.oplog.push(op.clone());
-        trim_oplog(idx);
+        trim_oplog(&mut idx.oplog);
         op
     }
 
@@ -939,7 +970,7 @@ impl D1Store {
         idx.local_rev = idx.local_rev.saturating_add(1);
         op.sync.local_rev = idx.local_rev;
         idx.oplog.push(op);
-        trim_oplog(idx);
+        trim_oplog(&mut idx.oplog);
         Ok(())
     }
 
@@ -971,9 +1002,11 @@ impl D1Store {
 
     fn hold(&self, op: D1Op) {
         let mut pending = self.pending.lock().unwrap();
-        let pd = pending.entry(op.db_id.clone()).or_insert_with(|| Pending { ops: BTreeMap::new(), since: Instant::now() });
-        if pd.ops.len() < MAX_PENDING {
-            pd.ops.insert((op.term, op.seq), op);
+        let pd = pending.entry(op.db_id.clone()).or_insert_with(|| Pending { ops: BTreeMap::new(), bytes: 0, since: Instant::now() });
+        // (one that is not kept is missed: a copy comes instead)
+        let n = op.bytes();
+        if pd.ops.len() < MAX_PENDING && pd.bytes + n <= MAX_PENDING_BYTES && pd.ops.insert((op.term, op.seq), op).is_none() {
+            pd.bytes += n;
         }
     }
 
@@ -1003,7 +1036,7 @@ impl D1Store {
                 idx.local_rev = idx.local_rev.saturating_add(1);
                 op.sync.local_rev = idx.local_rev;
                 idx.oplog.push(op);
-                trim_oplog(idx);
+                trim_oplog(&mut idx.oplog);
                 Ok(true)
             }
             Some(p) if p.node == self.me() => {
@@ -1176,6 +1209,15 @@ impl D1Store {
             return Err("not a copy of a database".into());
         };
         let bytes = B64.decode(b64).map_err(|e| e.to_string())?;
+        self.install(db_id, term, seq, |s| s.restore_unlocked(db_id, &bytes))
+    }
+
+    /// The same, from a file, which is gone afterwards.
+    pub(super) fn install_copy(&self, db_id: &str, file: &std::path::Path, term: u64, seq: u64) -> Result<(), String> {
+        self.install(db_id, term, seq, |s| s.restore_file(db_id, file))
+    }
+
+    fn install(&self, db_id: &str, term: u64, seq: u64, restore: impl FnOnce(&Self) -> Result<(), String>) -> Result<(), String> {
         let lock = self.db_lock(db_id);
         let _g = lock.lock().unwrap();
         let _w = self.write_lock.lock().unwrap();
@@ -1194,7 +1236,7 @@ impl D1Store {
         if !r.stale && r.term == term && seq <= r.seq {
             return Err("not newer than this copy".into());
         }
-        self.restore_unlocked(db_id, &bytes)?;
+        restore(self)?;
         idx.repl.insert(db_id.to_string(), DbRepl { term, seq, stale: false });
         self.asked.lock().unwrap().remove(db_id);
         self.behind.lock().unwrap().remove(db_id);
@@ -1235,7 +1277,9 @@ impl D1Store {
                 behind.remove(&id);
                 false
             };
-            if !want || asked.get(&id).is_some_and(|t| t.elapsed() < ASK_AGAIN) {
+            // (too large for this node: copies.rs)
+            let left_out = self.left_out.lock().unwrap().get(&id).is_some_and(|t| t.elapsed() < copies::TOO_LARGE_FOR);
+            if left_out || !want || asked.get(&id).is_some_and(|t| t.elapsed() < ASK_AGAIN) {
                 continue;
             }
             asked.insert(id.clone(), Instant::now());
@@ -1432,8 +1476,7 @@ impl D1Store {
             let stale = self.index.lock().unwrap().repl.get(db_id).is_some_and(|r| r.stale);
             if (t, s) != (*term, *seq) || stale {
                 let fwd = self.forward.get().ok_or("no way to reach the other nodes")?;
-                let v = fwd.call(from, json!({ "store": "d1", "op": "snapshot", "db_id": db_id })).map_err(|e| e.to_string())?;
-                self.install_snapshot(db_id, &v)?;
+                self.take_copy(fwd.as_ref(), from, db_id)?;
             }
             if self.position(db_id) != (*term, *seq) {
                 return Err("could not catch up with the primary".into());
@@ -1504,8 +1547,7 @@ impl D1Store {
                 if let Some(v) = to_primary(self.placement(db_id))? {
                     return Ok(v);
                 }
-                let (bytes, term, seq) = self.export_with_position(db_id).map_err(refused)?.ok_or_else(|| refused("no copy of the database here".into()))?;
-                Ok(json!({ "term": term, "seq": seq, "b64": B64.encode(bytes) }))
+                self.serve_copy(db_id, req).map_err(refused)
             }
             "move" => {
                 if let Some(v) = to_primary(self.placement(db_id))? {
@@ -1567,13 +1609,6 @@ fn settle(r: &mut DbRepl, p: &Placement, me: &str) {
         *r = DbRepl { term: p.term, seq: p.from_seq, stale: r.stale };
     } else if p.resync || r.seq > p.from_seq {
         r.stale = true;
-    }
-}
-
-fn trim_oplog(idx: &mut D1Index) {
-    if idx.oplog.len() > MAX_OPLOG {
-        let drain = idx.oplog.len() - MAX_OPLOG;
-        idx.oplog.drain(0..drain);
     }
 }
 

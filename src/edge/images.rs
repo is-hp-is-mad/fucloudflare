@@ -23,22 +23,25 @@
 //! at most [`MAX_INPUT`] bytes and [`MAX_PIXELS`] pixels (read from the
 //! header before anything is decoded, against decompression bombs), at most
 //! [`MAX_DECODE_BYTES`] for the decoded image, at most [`MAX_SIDE`] pixels
-//! a side out, and [`CONCURRENT`] transformations at a time per node.
+//! a side out, [`CONCURRENT`] transformations at a time per node, and
+//! originals of at most [`HELD`] MiB in memory, half of them one zone's.
 //!
 //! A result is cached under the original's bytes and the options, for as
 //! long as the original may be cached; an original the cache may not keep
 //! (`DYNAMIC`, `BYPASS`) is transformed every time.
 
 use super::cache::{self, Decision};
-use super::{cached_response, full, read_up_to, Body, Conditional, Edge, EdgeError, Prefixed};
+use super::{cached_response, full, read_up_to, Body, Conditional, Edge, EdgeError, Holding, Prefixed};
 use bytes::Bytes;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response, StatusCode};
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
+use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The endpoint's path prefix.
 pub const PREFIX: &str = "/cdn-cgi/image/";
@@ -61,6 +64,41 @@ const QUEUE_WAIT: Duration = Duration::from_secs(10);
 const DEFAULT_QUALITY: u8 = 85;
 
 static PERMITS: Semaphore = Semaphore::const_new(CONCURRENT);
+
+/// Originals held in memory at once, in MiB: on the node, and of one zone.
+/// An original is read only once there is room for it, and counts until it,
+/// or what was made of it, is gone: requests that wait hold nothing.
+const HELD: usize = 48;
+const HELD_BY_ZONE: usize = 24;
+/// What a zone is charged at least: a small file takes its turn all the same.
+const LEAST_BY_ZONE: u32 = 3;
+
+/// Room for one original.
+struct Room {
+    _zone: OwnedSemaphorePermit,
+    _node: OwnedSemaphorePermit,
+}
+
+impl Room {
+    /// For `bytes` of an original of `zone_id`, once there is some; `None`
+    /// when there was none within [`QUEUE_WAIT`].
+    async fn take(zone_id: &str, bytes: u64) -> Option<Room> {
+        static NODE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(HELD)));
+        static ZONES: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> = LazyLock::new(Mutex::default);
+        let mib = u32::try_from(bytes.div_ceil(1 << 20)).unwrap_or(u32::MAX).clamp(1, (MAX_INPUT >> 20) as u32);
+        let zone = {
+            let mut zones = ZONES.lock().unwrap();
+            // (whoever waits or holds has one of its own)
+            zones.retain(|_, s| Arc::strong_count(s) > 1);
+            zones.entry(zone_id.to_string()).or_insert_with(|| Arc::new(Semaphore::new(HELD_BY_ZONE))).clone()
+        };
+        let both = async {
+            let zone = zone.acquire_many_owned(mib.max(LEAST_BY_ZONE)).await.ok()?;
+            Some(Room { _zone: zone, _node: NODE.clone().acquire_many_owned(mib).await.ok()? })
+        };
+        tokio::time::timeout(QUEUE_WAIT, both).await.ok()?
+    }
+}
 
 /// How a result fills the box `width` x `height`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -332,20 +370,25 @@ pub async fn finish(edge: &Edge, job: Job, answer: Result<Response<Body>, EdgeEr
         parts.headers.insert("fcf-resized", Skip::TooLarge.header());
         return Ok(Response::from_parts(parts, body));
     }
+    let Some(room) = Room::take(&job.zone_id, hyper::body::Body::size_hint(&body).exact().unwrap_or(MAX_INPUT as u64)).await else {
+        parts.headers.insert("fcf-resized", Skip::Busy.header());
+        return Ok(Response::from_parts(parts, body));
+    };
     let data = match read_up_to(body, MAX_INPUT).await {
+        Ok((mut chunks, None)) if chunks.len() == 1 => chunks.remove(0),
         Ok((chunks, None)) => Bytes::from(chunks.concat()),
         Ok((chunks, Some(rest))) => {
             parts.headers.insert("fcf-resized", Skip::TooLarge.header());
-            return Ok(Response::from_parts(parts, Prefixed { head: chunks.into(), rest }.boxed()));
+            return Ok(Response::from_parts(parts, Holding { inner: Prefixed { head: chunks.into(), rest }.boxed(), _permit: room }.boxed()));
         }
         Err(e) => return Err(EdgeError::origin(502, super::ORIGIN_BAD_RESPONSE, format!("reading the original image: {e}"))),
     };
-    let original = |mut parts: hyper::http::response::Parts, why: Skip, data: Bytes| {
+    let original = |mut parts: hyper::http::response::Parts, why: Skip, data: Bytes, room: Room| {
         parts.headers.insert("fcf-resized", why.header());
-        Response::from_parts(parts, full(data))
+        Response::from_parts(parts, Holding { inner: full(data), _permit: room }.boxed())
     };
     if Format::sniff(&data).is_none() {
-        return Ok(original(parts, Skip::Unsupported, data));
+        return Ok(original(parts, Skip::Unsupported, data, room));
     }
     let key = variant_key(&job, &data);
     let ttl = cache_ttl(&job.uri, &parts.headers);
@@ -368,7 +411,7 @@ pub async fn finish(edge: &Edge, job: Job, answer: Result<Response<Body>, EdgeEr
     };
     let output = match output {
         Ok(output) => output,
-        Err(why) => return Ok(original(parts, why, data)),
+        Err(why) => return Ok(original(parts, why, data, room)),
     };
     let entry = cache::Entry {
         status: StatusCode::OK,
@@ -383,8 +426,10 @@ pub async fn finish(edge: &Edge, job: Job, answer: Result<Response<Body>, EdgeEr
     let resp = cached_response(&entry, &job.method, &job.cond, "MISS");
     if ttl.is_some() {
         edge.cache.put_exact(key, entry);
+        return Ok(resp);
     }
-    Ok(resp)
+    drop(data);
+    Ok(resp.map(|inner| Holding { inner, _permit: room }.boxed()))
 }
 
 /// The cache key of a result: the original's name and bytes and the
@@ -620,6 +665,19 @@ fn flatten(img: &DynamicImage) -> image::RgbImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Originals wait for room before they are read; one zone's do not take it all.
+    #[tokio::test]
+    async fn originals_are_held_within_a_budget_half_of_it_one_zones() {
+        let big = MAX_INPUT as u64;
+        let first = Room::take("budget-a", big).await.expect("room");
+        assert!(tokio::time::timeout(Duration::from_millis(200), Room::take("budget-a", big)).await.is_err(), "over the zone's half");
+        let small = Room::take("budget-a", 10).await.expect("a small one");
+        let other = Room::take("budget-b", big).await.expect("another zone");
+        let (third, _) = tokio::join!(Room::take("budget-a", big), async { drop(first) });
+        assert!(third.is_some(), "taken once it is free");
+        drop((small, other, third));
+    }
 
     /// A test picture: the left half red, the right half blue, half transparent at the bottom.
     fn picture(w: u32, h: u32, format: Format) -> Vec<u8> {

@@ -20,7 +20,8 @@
 //   GET  /login/oauth/:provider/callback
 //   GET  /account
 //   POST /account/passkey/delete
-//   POST /account/identity/unlink
+//   POST /account/identity/link | unlink
+//   POST /account/password | password/remove
 //   POST /account/session/revoke
 //   POST /account/consent-skip/revoke
 //   POST /account/qr/create | auto | renew | revoke | renew-all | revoke-all
@@ -992,7 +993,7 @@ async function onceFor(env, once, returnTo) {
 // Signs `userId` in; the Set-Cookie values that say so to the browser. The
 // newest sign-in answers the request in `returnTo`: one made earlier for that
 // request alone ends here, or it would go on answering in its place.
-async function signIn(env, request, url, userId, amr, once, returnTo, via = "", code = null, qr = "") {
+async function signIn(env, request, url, userId, amr, once, returnTo, via = "", code = null, qr = "", more = {}) {
   const cookies = [];
   const pendingId = pendingOf(returnTo);
   if (pendingId) {
@@ -1008,7 +1009,7 @@ async function signIn(env, request, url, userId, amr, once, returnTo, via = "", 
   // was opened with it, somebody else does not.
   const before = once ? null : await loadSession(env, parseCookies(request)[COOKIE_SID]);
   const same = !!before && before.sess.user_id === userId;
-  const sid = await createSession(env, request, userId, amr, once, via, code, qr, same ? famOf(before.sess) : "");
+  const sid = await createSession(env, request, userId, amr, once, via, code, qr, same ? famOf(before.sess) : "", more);
   if (before) {
     if (!same) signInOver(env, before.sess);
     await env.AUTH_KV.delete("session:" + before.sid);
@@ -1033,7 +1034,7 @@ async function endOnce(env, session, url, res) {
 // by QR code. `code`: the fixed code it was opened with, { id, made } (see
 // codeEnded), so that it can be ended with that code. `qr`: which kind of QR
 // code it was, for the sign-in rules (see openedBy). `fam`: see famOf.
-async function createSession(env, request, userId, amr = ["pwd"], once = "", via = "", code = null, qr = "", fam = "") {
+async function createSession(env, request, userId, amr = ["pwd"], once = "", via = "", code = null, qr = "", fam = "", more = {}) {
   const sid = randomToken(24);
   const csrfToken = randomToken(24);
   const now = Math.floor(Date.now() / 1000);
@@ -1047,6 +1048,7 @@ async function createSession(env, request, userId, amr = ["pwd"], once = "", via
     ip: requestIp(request),
     created_at: now,
     expires_at: now + ttl,
+    ...more,
   };
   if (once) sess.once = once;
   if (code) sess.code = code;
@@ -1121,6 +1123,41 @@ async function userEmails(env, userId) {
 
 async function verifiedEmails(env, userId) {
   return (await userEmails(env, userId)).filter((r) => r.verified).map((r) => r.email);
+}
+
+const ID_FORM = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// User names that can be chosen: letters, digits and . _ - (names chosen before there was a rule stay as they are).
+const USER_NAME_FORM = /^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]{0,39}$/u;
+const userNameOk = (s) => USER_NAME_FORM.test(s) && !ID_FORM.test(s);
+
+// Adds an account, unless its user name is another's already (or an address
+// another signs in with), or its address `email` is: in one statement, so
+// that of two at the same moment one gets it. Whether it did.
+async function addUser(env, u, now) {
+  const low = String(u.username).toLowerCase();
+  const done = await env.AUTH_DB.prepare(
+    `INSERT INTO users (id, email, username, name, picture, role, password_hash, created_at, updated_at)
+     SELECT ?, ?, ?, ?, ?, 'user', ?, ?, ? WHERE NOT EXISTS
+       (SELECT 1 FROM users WHERE lower(username) = ? OR lower(email) = ? OR lower(email) = ?)`
+  ).bind(u.id, u.email || null, u.username, u.name || null, u.picture || null, u.password_hash || null, now, now, low, low, u.email || null).run();
+  return Number(done && done.meta && done.meta.changes) > 0;
+}
+
+// Whether the account is the first with its user name. Accounts made by other
+// sites' sign-ins once took the name they have there, somebody's here or not:
+// a name on a list means the one who had it first.
+async function namedFirst(env, user) {
+  if (!user.username) return true;
+  const row = await env.AUTH_DB.prepare("SELECT id FROM users WHERE lower(username) = ? ORDER BY created_at, id LIMIT 1")
+    .bind(String(user.username).toLowerCase()).first();
+  return !row || row.id === user.id;
+}
+
+// A user name for an account made by a provider's sign-in, out of the one it
+// has there.
+function nameFrom(theirs, fallback) {
+  const clean = String(theirs || "").normalize("NFKC").replace(/@.*$/, "").replace(/[^\p{L}\p{M}\p{N}._-]+/gu, "-").replace(/^[^\p{L}\p{N}]+/u, "").slice(0, 30);
+  return userNameOk(clean) ? clean : fallback;
 }
 
 // The user with `verified_emails` set, which is what an app's list matches.
@@ -1438,6 +1475,7 @@ select{width:100%;height:40px;padding:0 10px;border:1px solid var(--line);border
 const ERROR_TEXT = {
   "Invalid credentials": ["邮箱、用户名或密码不正确。", "Wrong email, username or password."],
   "Email or username already exists": ["这个邮箱或用户名已被注册。", "This email or username is already taken."],
+  username_form: ["用户名只能用文字、数字和 . _ -，最长 40 个字。", "A user name takes letters, digits and . _ - only, 40 at most."],
   "Email/username and password are required": ["请填写邮箱或用户名，以及密码。", "Enter your email or username, and your password."],
   "Valid email, username, and password (>= 8 chars) are required": ["请填写有效的邮箱、用户名和至少 8 位的密码。", "Enter a valid email, a username and a password of at least 8 characters."],
   csrf_origin_mismatch: ["请求来源与本站不一致，已拒绝。请直接在本页面操作。", "The request did not come from this site and was refused. Please use this page directly."],
@@ -1473,6 +1511,7 @@ const ERROR_TEXT = {
   last_admin: ["至少要保留一位管理员。", "At least one administrator must remain."],
   invalid_code: ["验证码不对，或已经用过。", "That code is wrong or was already used."],
   password_tries: ["密码错误次数太多，请 15 分钟后再试，或者用别的方式登录。", "Too many wrong passwords. Try again in 15 minutes, or sign in another way."],
+  sign_ins_many: ["登录太频繁了，请过一分钟再试。", "Too many sign-ins. Try again in a minute."],
   mfa_locked: ["错误次数太多，请 15 分钟后再试。", "Too many wrong tries. Try again in 15 minutes."],
   method_not_allowed: ["这个应用不接受这种验证方式。", "This app does not take that way of confirming."],
   login_method_not_allowed: ["这个应用要求用下面的方式登录。", "This app asks you to sign in one of the ways below."],
@@ -1482,6 +1521,9 @@ const ERROR_TEXT = {
   access_revoked: ["你已不在这个应用的白名单里。", "You are no longer on this app's list."],
   rule_sign_in_again: ["登录规则要看你是怎么登录的，请重新登录一次。", "A sign-in rule depends on how you signed in. Please sign in again."],
   rule_step_first: ["登录规则要求先通过一项验证，才能改账户的登录方式。", "A sign-in rule asks for one more check before the ways to sign in can be changed."],
+  proof_first: ["要改账户的登录方式，请先确认是你本人。", "Before the ways to sign in to your account change, confirm that it is you."],
+  password_short: ["新密码至少 8 位。", "The new password needs at least 8 characters."],
+  only_way_in: ["这是你唯一的登录方式。先添加通行密钥或连接一个第三方账户，再移除密码。", "It is your only way in. Add a passkey or connect an account first, then remove the password."],
   rule_step_missing: ["登录规则要求的验证你还没有设置，现在也不能自己设置。请联系管理员在面板的 Access 里给你开放设置时间，或者用通行密钥登录后再设置。", "A sign-in rule asks for a check your account has not set up, and you cannot set it up now. Ask an administrator to open the time for it under Access in the panel, or sign in with a passkey first."],
   rule_refused: ["登录规则不允许这样操作。", "The sign-in rules do not allow this."],
   email_in_rule: ["登录规则里用到了这个邮箱，只有管理员能去掉它。", "A sign-in rule names this address. Only an administrator can take it off."],
@@ -1542,7 +1584,7 @@ var l=localStorage.getItem("fucf_lang");if(l!=="zh"&&l!=="en")l=/^zh/i.test(navi
 
 // A page's script whose request a sign-in rule holds back for one more step
 // goes and asks for it (ownCallStopped).
-const STEP_SCRIPT = `(function(){var f=window.fetch;window.fetch=async function(){var r=await f.apply(this,arguments);if(r.status===403){try{var d=await r.clone().json();if(d&&d.error==="rule_step_first"&&/^\\/mfa\\?/.test(d.redirect||""))location.href=d.redirect}catch(e){}}return r}})();`;
+const STEP_SCRIPT = `(function(){var f=window.fetch;window.fetch=async function(){var r=await f.apply(this,arguments);if(r.status===403){try{var d=await r.clone().json();if(d&&(d.error==="rule_step_first"||d.error==="proof_first")&&/^\\/(mfa|login)\\?/.test(d.redirect||""))location.href=d.redirect}catch(e){}}return r}})();`;
 const SWITCH_SCRIPT = `(function(){var d=document.documentElement;
 var order=["auto","light","dark"],names={auto:["跟随系统","Auto"],light:["浅色","Light"],dark:["深色","Dark"]};
 function mode(){try{return localStorage.getItem("cf_theme")||"auto"}catch(e){return "auto"}}
@@ -2026,7 +2068,7 @@ function renderAccountPage({ env, user, passkeys, identities, sessions, allProvi
     return `
       <div class="row">
         <div><b>${escapeHtml(p.name)}</b><small>${t("未连接", "Not connected")}</small></div>
-        <a class="btn sm" href="/login/oauth/${encodeURIComponent(p.id)}?return_to=%2Faccount&link=1">${t("连接", "Connect")}</a>
+        <button type="button" class="sm" data-action="link-provider" data-id="${escapeHtml(p.id)}">${t("连接", "Connect")}</button>
       </div>`;
   }).join("") || `<p class="empty">${t("还没有配置第三方登录。", "No external sign-in providers are configured.")}</p>`;
 
@@ -2034,7 +2076,7 @@ function renderAccountPage({ env, user, passkeys, identities, sessions, allProvi
     <div class="row">
       <div><b><span class="mono">${escapeHtml(s.sid.slice(0, 10))}…</span> ${s.current ? `<span class="tag pri">${t("当前", "This device")}</span>` : ""}</b>
         <small>${addressHtml(env, s.ip)} · ${escapeHtml((s.ua || "Browser").slice(0, 72))}</small>${s.via ? `<small>${s.via === "qr" ? t("扫码登录", "signed in by QR code") : t(`用授权码“${String(s.via).slice(5)}”登录`, `signed in with the code \u201c${String(s.via).slice(5)}\u201d`)}</small>` : ""}</div>
-      <button type="button" class="outbad sm" data-action="revoke-session" data-id="${escapeHtml(s.sid)}">${s.current ? t("退出", "Sign out") : t("撤销", "Revoke")}</button>
+      <button type="button" class="outbad sm" data-action="revoke-session" data-id="${escapeHtml(s.ref)}">${s.current ? t("退出", "Sign out") : t("撤销", "Revoke")}</button>
     </div>
   `).join("") || `<p class="empty">${t("没有活动会话。", "No active sessions.")}</p>`;
 
@@ -2068,6 +2110,8 @@ ${renderQrWaiting(qrRequests, qrCodes.length > 0)}
   <div class="hd"><h2>${t("通行密钥", "Passkeys")}</h2><button type="button" id="btn-add-pk" class="pri sm">${t("添加通行密钥", "Add a passkey")}</button></div>
   <div class="bd"><div id="pk-msg" class="alert hidden" style="margin-top:12px"></div>${passkeyRows}</div>
 </div>
+
+${twoStep ? renderPasswordCard(!!twoStep.password_hash) : ""}
 
 ${twoStep ? renderTwoStepCard({ user: twoStep, hasPasskey: passkeys.length > 0 }) : ""}
 
@@ -2141,19 +2185,21 @@ ${renderQrCodesCard(env, qrCodes, sessions, qrUses)}
     "del-email": ["删除这个邮箱？", "Remove this address?"],
     "primary-email": ["把这个邮箱设为主要邮箱？应用之后看到的是它。", "Make this your primary address? Apps are told this one from now on."]
   };
-  var paths = { "del-passkey": ["/account/passkey/delete", "id"], "unlink-provider": ["/account/identity/unlink", "provider"], "revoke-session": ["/account/session/revoke", "sid"], "revoke-skip": ["/account/consent-skip/revoke", "id"],
+  var paths = { "link-provider": ["/account/identity/link", "provider"], "del-passkey": ["/account/passkey/delete", "id"], "unlink-provider": ["/account/identity/unlink", "provider"], "revoke-session": ["/account/session/revoke", "sid"], "revoke-skip": ["/account/consent-skip/revoke", "id"],
     "del-email": ["/account/email/remove", "email"], "primary-email": ["/account/email/primary", "email"] };
   document.addEventListener("click", async function(e) {
     var btn = e.target && e.target.closest ? e.target.closest("[data-action]") : null;
     if (!btn) return;
     var act = btn.getAttribute("data-action");
-    if (!paths[act] || !confirm(L(confirmText[act][0], confirmText[act][1]))) return;
+    if (!paths[act] || (confirmText[act] && !confirm(L(confirmText[act][0], confirmText[act][1])))) return;
     var body = {}; body[paths[act][1]] = btn.getAttribute("data-id") || "";
     btn.disabled = true;
     var r = await fetch(paths[act][0], { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrfToken }, body: JSON.stringify(body) });
-    if (!r.ok) { var d = {}; try { d = await r.json(); } catch (x) {} btn.disabled = false; alert(E(d.error, "操作失败", "That did not work")); return; }
+    if (!r.ok) { var d = {}; try { d = await r.json(); } catch (x) {} btn.disabled = false; if (!d.redirect) alert(E(d.error, "操作失败", "That did not work")); return; }
+    if (act === "link-provider") { location.href = (await r.json()).redirect; return; }
     location.reload();
   });
+  ${PASSWORD_SCRIPT}
   ${TWO_STEP_SCRIPT}
   ${QR_CODES_SCRIPT}
 })();
@@ -2187,6 +2233,9 @@ async function requireAdmin(request, env) {
   if (session.user.role !== "admin") return { error: jsonResponse({ error: "admin_only" }, 403) };
   const ruled = await strictGate(request, env, session);
   if (ruled) return { error: await ownCallStopped(request, env, session, ruled, "/admin") };
+  // (what an administrator does stays when the code that opened the session is called off)
+  const unproved = session.sess.code ? await proofFirst(env, session, "/admin", SESSION_TTL) : null;
+  if (unproved) return { error: unproved };
   return { session };
 }
 
@@ -2783,11 +2832,43 @@ async function strictGate(request, env, session, adding = false) {
   return first;
 }
 
+// When the person last showed who they are: as they signed in, or with a step
+// since. A sign-in by QR code shows an open session elsewhere, or a picture,
+// and not that.
+function provedAt(sess) {
+  const in_ = sess.code || sess.qr || firstFactor(sess.amr) === "qr" ? 0 : Number(sess.created_at) || 0;
+  return Math.max(in_, Number(sess.proved) || 0, ...Object.values(sess.steps || {}).map((at) => Number(at) || 0));
+}
+
+// Before another way in is made (a passkey, a code, a linked account, an
+// authenticator): the person shows once more that it is them, unless they
+// just did. What a borrowed session leaves behind would outlive it. The
+// answer that asks for it, or null. `within`: how long ago is soon enough.
+async function proofFirst(env, session, back = "/account", within = PROOF_FOR) {
+  if (provedAt(session.sess) > nowSec() - within) return null;
+  const user = await fullUser(env, session.user.id);
+  const redirect = user && (await secondFactors(env, user, "", { mfaMethods: [] })).length
+    ? await askStep(env, back, false, { fresh: true })
+    : "/login?error=proof_first&return_to=" + encodeURIComponent(back);
+  return jsonResponse({ error: "proof_first", redirect }, 403);
+}
+const PROOF_FOR = 900;
+
+// What the step page's answer does to the session. Shown only to prove that
+// it is them still (`proofFirst`), what they signed in with is no second step.
+async function passed(env, session, method, request, fresh) {
+  const again = method === firstFactor(session.sess.amr);
+  if (!(fresh && again)) return markMfa(env, session, method, request);
+  session.sess.proved = nowSec();
+  const ttl = Math.max(60, (session.sess.expires_at || nowSec() + SESSION_TTL) - nowSec());
+  await env.AUTH_KV.put("session:" + session.sid, JSON.stringify(session.sess), { expirationTtl: ttl });
+}
+
 // A request for a step in front of a page of our own, kept like an app's: the
 // page for the second step then answers it the same way.
-async function askStep(env, back, strict) {
+async function askStep(env, back, strict, more = {}) {
   const id = randomToken(18);
-  await env.AUTH_KV.put("pending_auth:" + id, JSON.stringify({ own: back, strict: !!strict }), { expirationTtl: STATE_TTL });
+  await env.AUTH_KV.put("pending_auth:" + id, JSON.stringify(Object.assign({ own: back, strict: !!strict }, more)), { expirationTtl: STATE_TTL });
   return "/mfa?pending=" + encodeURIComponent(id);
 }
 
@@ -3002,9 +3083,12 @@ function methodIn(list, method) {
 // Whether `user` is on `list`: by id, user name, or one of their verified
 // addresses (`user.verified_emails`, see withVerifiedEmails). An address
 // nobody verified never matches: anybody may sign up giving any address.
+// Nor does a user name that looks like an address or an id: an entry with an
+// @ is an address, one in the form of an id is an id.
 function identMatches(list, user) {
-  const own = [user.id, user.username, ...(user.verified_emails || [])].filter(Boolean).map((s) => String(s).toLowerCase());
-  return list.some((x) => own.includes(String(x).trim().toLowerCase()));
+  const low = (s) => String(s).trim().toLowerCase();
+  const id = low(user.id), name = low(user.username || ""), mails = (user.verified_emails || []).map(low);
+  return list.map(low).some((x) => x && (x.includes("@") ? mails.includes(x) : x === id || (x === name && !ID_FORM.test(x))));
 }
 
 // The list an app serves at its URL (JSON array of user names, ids or
@@ -3050,6 +3134,7 @@ async function accessAllowed(env, client, user) {
   if (user && user.role === "admin") return true;
   if (!user) return false;
   const who = await withVerifiedEmails(env, user);
+  if (!(await namedFirst(env, user))) who.username = null;
   if (identMatches(p.allowList, who)) return true;
   const remote = await remoteAllowList(env, client);
   return !!(remote && identMatches(remote, who));
@@ -3088,7 +3173,8 @@ async function hasOwnSecondFactor(env, user, policy) {
 
 function mfaDone(sess, policy) {
   const first = firstFactor(sess.amr);
-  if (policy.passkeySkips && first === "passkey") return true;
+  // (a key that only noticed a touch is one step)
+  if (policy.passkeySkips && first === "passkey" && !sess.touch_only) return true;
   return (Array.isArray(sess.mfa_via) ? sess.mfa_via : []).some((m) => methodIn(policy.mfaMethods, m === "backup" ? "totp" : m));
 }
 
@@ -3300,6 +3386,10 @@ async function stepFor(request, env, session, pendingId) {
   if (!p) return null;
   const user = await fullUser(env, session.user.id);
   if (!user) return null;
+  if (p.pending.fresh) {
+    const any = await secondFactors(env, user, "", { mfaMethods: [] });
+    return { client: null, user, rule: false, fresh: true, methods: any, taken: any, lack: [], canEnroll: false };
+  }
   const policy = p.client && clientPolicy(p.client);
   const theirs = p.client ? await secondFactors(env, user, firstFactor(session.sess.amr), policy) : [];
   const out = { client: p.client, user, rule: false, methods: theirs, taken: theirs, lack: [],
@@ -3322,7 +3412,7 @@ async function handleMfaPage(request, env, url) {
   const providers = await listConfiguredOAuthProviders(env);
   return htmlResponse(renderMfaPage({
     client: p.client, user: p.user, methods: p.methods, providers, pendingId, rule: p.rule, lack: p.lack,
-    canEnroll: p.canEnroll, csrfToken: session.sess.csrf_token || "",
+    canEnroll: p.canEnroll, fresh: !!p.fresh, csrfToken: session.sess.csrf_token || "",
   }));
 }
 
@@ -3344,7 +3434,7 @@ async function handleMfaVerify(request, env, url) {
     return jsonResponse({ error: method === "password" ? "Invalid credentials" : "invalid_code" }, 401);
   }
   await triedRight(env, mfaTries(user.id), true);
-  await markMfa(env, session, method, request);
+  await passed(env, session, method, request, p.fresh);
   return jsonResponse({ ok: true, redirect: "/authorize?pending=" + encodeURIComponent(String(body.pending_id)) });
 }
 
@@ -3387,7 +3477,7 @@ async function handleMfaPasskeyFinish(request, env, url) {
   if (checked.chal.sid !== session.sid || checked.pk.user_id !== session.user.id) {
     return jsonResponse({ error: "passkey not registered" }, 401);
   }
-  await markMfa(env, session, "passkey", request);
+  await passed(env, session, "passkey", request, p.fresh);
   return jsonResponse({ ok: true, redirect: "/authorize?pending=" + encodeURIComponent(String(body.pending_id)) });
 }
 
@@ -3397,11 +3487,13 @@ async function handleMfaPasskeyFinish(request, env, url) {
 async function handleTotpSetup(request, env, url) {
   const gate = await sessionForPost(request, env, url, true);
   if (gate.error) return gate.error;
-  const { session } = gate;
+  const { session, body } = gate;
   const ruled = await strictGate(request, env, session, true);
   if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const user = await fullUser(env, session.user.id);
   if (Number(user.totp_enabled) === 1) return jsonResponse({ error: "totp_already_enabled" }, 409);
+  const unproved = await proofFirst(env, session, body.pending_id ? "/mfa?pending=" + encodeURIComponent(String(body.pending_id)) : "/account");
+  if (unproved) return unproved;
   const secret = base32Encode(crypto.getRandomValues(new Uint8Array(20)));
   await env.AUTH_KV.put("totp_setup:" + user.id, JSON.stringify({ secret }), { expirationTtl: TOTP_SETUP_TTL });
   return jsonResponse({ secret, uri: otpauthUri(secret, user.email || user.username) });
@@ -3536,7 +3628,7 @@ function clientPolicyUpdate(body, existing) {
 
 // The second step of a sign-in to an app: whatever this user has that the
 // app takes, or setting up an authenticator app when they have nothing.
-function renderMfaPage({ client, user, methods, providers, pendingId, canEnroll, csrfToken, rule = false, lack = [] }) {
+function renderMfaPage({ client, user, methods, providers, pendingId, canEnroll, csrfToken, rule = false, fresh = false, lack = [] }) {
   const has = (m) => methods.includes(m);
   const oauth = methods.filter((m) => m.startsWith("oauth:")).map((m) => m.slice(6));
   const names = Object.fromEntries(providers.map((p) => [p.id, p.name]));
@@ -3548,8 +3640,8 @@ function renderMfaPage({ client, user, methods, providers, pendingId, canEnroll,
   const body = `
 <div class="login">
   <div class="app"><i>${escapeHtml(String(app).slice(0, 1).toUpperCase())}</i><div><b>${escapeHtml(app)}</b><br><small style="color:var(--sub)">${escapeHtml(user.email || user.username || "")}</small></div></div>
-  <h1>${t("两步验证", "Two-step verification")}</h1>
-  <p class="sub">${rule && nothing && !canEnroll
+  <h1>${fresh ? t("确认是你本人", "Confirm it is you") : t("两步验证", "Two-step verification")}</h1>
+  <p class="sub">${fresh ? t("要改账户的登录方式，先确认一次。", "The ways to sign in to your account are about to change: confirm once.") : rule && nothing && !canEnroll
     ? t(`登录规则要求再通过一项验证：${escapeHtml(wants.map((x) => x[0]).join("、"))}。你的账户现在可以设置它，请到账户页添加后再试。`, `A sign-in rule asks for one more check: ${escapeHtml(wants.map((x) => x[1]).join(", "))}. Your account may set it up now: add it on your account page, then try again.`)
     : rule && !nothing ? t("登录规则要求再通过一项验证，确认是你本人。", "A sign-in rule asks for one more check, to confirm it is you.")
     : nothing
@@ -3784,7 +3876,7 @@ async function issueAuthCodeAndRedirect(request, env, pending, session) {
       nonce: pending.nonce || null,
       code_challenge: pending.code_challenge || null,
       code_challenge_method: pending.code_challenge_method || null,
-      auth_time: now,
+      auth_time: Math.max(Number(session.sess.created_at) || 0, provedAt(session.sess)) || now,
       amr: amr || ["pwd"],
       // for the sign-in rules, asked again when the code is traded
       sign: signOf(session, request),
@@ -3879,6 +3971,12 @@ async function handleAuthorize(request, env, url) {
     }
     // prompt=login: the session open now does not answer this request
     if (prompts.has("login")) params.relogin = true;
+    // max_age: nor does one in which they showed who they are longer ago
+    const maxAge = sp.get("max_age");
+    if (maxAge !== null && /^\d{1,9}$/.test(maxAge)) {
+      const open = await getSession(request, env);
+      if (open && nowSec() - provedAt(open.sess) >= Number(maxAge)) params.relogin = true;
+    }
     pendingId = randomToken(18);
   }
   const prompts = promptsOf(params);
@@ -3998,7 +4096,7 @@ async function handleAuthorizeConsent(request, env, url) {
   const session = await getSession(request, env, String(body.pending_id || ""));
   if (!session) return jsonResponse({ error: "login_required" }, 401);
   const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
-  if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
+  if (!suppliedCsrf || !session.sess.csrf_token || !timingSafeEqual(String(suppliedCsrf), session.sess.csrf_token)) {
     return jsonResponse({ error: "invalid_csrf_token" }, 403);
   }
   const pendingId = body.pending_id;
@@ -4083,7 +4181,7 @@ async function userClaims(env, user, scope) {
 // already: nothing is issued then. `opened`: the fixed QR code the sign-in was
 // made with, if any; the tokens carry it and end with it (see codeEnded).
 // `sign`, `hint`: for the sign-in rules (see signOf), carried on by both tokens.
-async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime, amr, spend = null, opened = null, sign = null, hint = "") {
+async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime, amr, spend = null, opened = null, sign = null, hint = "", family = "") {
   const now = Math.floor(Date.now() / 1000);
   const jti = randomToken(16);
 
@@ -4117,9 +4215,13 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
   if (nonce) idPayload.nonce = nonce;
   const idToken = await signJwt(env, idPayload);
 
-  const refreshToken = randomToken(32);
+  // Its first part names the sign-in all its refresh tokens come from, and its
+  // entry in `tokens` is named after it and a hash of the rest (see
+  // refreshedTwice).
+  const fam = family || randomToken(12).replace(/[^A-Za-z0-9_-]/g, "");
+  const refreshToken = fam + "." + randomToken(32);
   const refreshHash = await sha256Hex(refreshToken);
-  const refreshJti = randomToken(16);
+  const refreshJti = refreshId(refreshToken, refreshHash);
   const noted = env.AUTH_DB.prepare(
     "INSERT INTO tokens (id, user_id, client_id, token_type, scope, revoked, expires_at, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)"
   ).bind(refreshJti, user.id, clientId, "refresh", scope, now + REFRESH_TTL, now);
@@ -4135,7 +4237,7 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
   }
   await env.AUTH_KV.put(
     "refresh:" + refreshHash,
-    JSON.stringify({ jti: refreshJti, user_id: user.id, client_id: clientId, scope, expires_at: now + REFRESH_TTL, ...(sign ? { sign } : {}), ...(hint ? { hint } : {}), ...(opened ? { opened } : {}) }),
+    JSON.stringify({ jti: refreshJti, user_id: user.id, client_id: clientId, scope, expires_at: now + REFRESH_TTL, auth_time: authTime || now, ...(sign ? { sign } : {}), ...(hint ? { hint } : {}), ...(opened ? { opened } : {}) }),
     { expirationTtl: REFRESH_TTL }
   );
   if (!spend) await noted.run();
@@ -4149,6 +4251,24 @@ async function mintTokenSet(env, issuer, user, clientId, scope, nonce, authTime,
     scope,
   };
 }
+
+const familyOf = (token) => (/^([A-Za-z0-9_-]{8,40})\.[A-Za-z0-9_-]{20,}$/.exec(String(token)) || [])[1] || "";
+const refreshId = (token, hash) => familyOf(token) + "." + hash.slice(0, 32);
+
+// A refresh token is good once. One that comes again, a while after it was
+// traded, is in two hands: whoever traded it first and whoever holds it now.
+// Nobody knows which of them is the app, so all that came of that sign-in
+// ends, and the person signs in once more. (Soon after, it is the app itself
+// asking twice: an answer that got lost, two tabs.)
+async function refreshedTwice(env, token, hash) {
+  const fam = familyOf(token);
+  if (!fam) return;
+  const id = refreshId(token, hash);
+  const spent = await env.AUTH_DB.prepare("SELECT s.expires_at AS until FROM tokens t JOIN spent_tokens s ON s.jti = 'refresh:' || t.id WHERE t.id = ?").bind(id).first();
+  if (!spent || nowSec() - (Number(spent.until) - REFRESH_TTL) < REFRESH_AGAIN) return;
+  await env.AUTH_DB.prepare("UPDATE tokens SET revoked = 1 WHERE id > ? AND id < ? AND revoked = 0").bind(fam + ".", fam + "/").run();
+}
+const REFRESH_AGAIN = 60;
 
 // What an access token says of the sign-in, for /userinfo to ask the rules
 // with. Where it was made from only while a rule asks: apps can read this.
@@ -4254,7 +4374,10 @@ async function handleToken(request, env, url) {
     if (!rt) return jsonResponse({ error: "invalid_request", error_description: "missing refresh_token" }, 400);
     const rtHash = await sha256Hex(rt);
     const rtData = await env.AUTH_KV.get("refresh:" + rtHash, { type: "json" });
-    if (!rtData) return jsonResponse({ error: "invalid_grant", error_description: "invalid or expired refresh_token" }, 400);
+    if (!rtData) {
+      await refreshedTwice(env, rt, rtHash);
+      return jsonResponse({ error: "invalid_grant", error_description: "invalid or expired refresh_token" }, 400);
+    }
 
     const dbTok = await env.AUTH_DB.prepare("SELECT revoked FROM tokens WHERE id = ?").bind(rtData.jti).first();
     if (dbTok && dbTok.revoked === 1) {
@@ -4273,6 +4396,7 @@ async function handleToken(request, env, url) {
     }
 
     if (!(await consumeSingleUseToken(env, "refresh:" + rtData.jti, REFRESH_TTL))) {
+      await refreshedTwice(env, rt, rtHash);
       return jsonResponse({ error: "invalid_grant", error_description: "token already used" }, 400);
     }
     await env.AUTH_KV.delete("refresh:" + rtHash);
@@ -4289,7 +4413,8 @@ async function handleToken(request, env, url) {
       return jsonResponse({ error: "invalid_grant", error_description: "refused by a sign-in rule" }, 400);
     }
 
-    const tokens = await mintTokenSet(env, issuer, user, rtData.client_id, rtData.scope, null, null, ["rt"], null, rtData.opened, rtData.sign, rtData.hint);
+    const tokens = await mintTokenSet(env, issuer, user, rtData.client_id, rtData.scope, null,
+      rtData.auth_time || (rtData.sign && rtData.sign.at) || null, ["rt"], null, rtData.opened, rtData.sign, rtData.hint, familyOf(rt));
     return jsonResponse(tokens);
   }
 
@@ -4342,6 +4467,7 @@ async function handleUserinfo(request, env) {
 
 // ---- WebAuthn Passkey Endpoints ----
 
+const PASSKEY_A_MINUTE = 20;
 async function handlePasskeyLoginBegin(request, env, url) {
   const challenge = randomToken(32);
   const challengeId = randomToken(18);
@@ -4428,7 +4554,7 @@ async function checkPasskeyAssertion(env, body, type) {
   // signature counter of 0, so the number of sign-ins is counted here.
   const uses = Number((await env.AUTH_KV.get("pk_uses:" + credId)) || 0) + 1;
   await env.AUTH_KV.put("pk_uses:" + credId, String(uses));
-  return { chal, pk };
+  return { chal, pk, verified: (authData[32] & 0x04) !== 0 };
 }
 
 async function handlePasskeyLoginFinish(request, env, url) {
@@ -4437,25 +4563,30 @@ async function handlePasskeyLoginFinish(request, env, url) {
   if (error) return error;
   const checked = await checkPasskeyAssertion(env, body, "auth");
   if (checked.error) return checked.error;
+  // (each sign-in, and its end, is told to every node: no account needs so many)
+  if (!(await mayTry(env, [["in:" + checked.pk.user_id, PASSKEY_A_MINUTE]], 60))) return jsonResponse({ error: "sign_ins_many" }, 429);
   return jsonResponse(
     { ok: true, redirect: safeReturnTo(body.return_to, "/account") },
     200,
-    { "set-cookie": await signIn(env, request, url, checked.pk.user_id, ["hwk", "pop"], once, body.return_to) }
+    { "set-cookie": await signIn(env, request, url, checked.pk.user_id, ["hwk", "pop"], once, body.return_to, "", null, "", checked.verified ? {} : { touch_only: 1 }) }
   );
 }
 
 async function handlePasskeyRegisterBegin(request, env, url) {
-  const session = await getSession(request, env);
-  if (!session) return jsonResponse({ error: "unauthorized" }, 401);
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session } = gate;
   const ruled = await strictGate(request, env, session, true);
   if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
+  const unproved = await proofFirst(env, session);
+  if (unproved) return unproved;
 
   const challenge = randomToken(32);
   const challengeId = randomToken(18);
   const rpId = url.hostname;
   await env.AUTH_KV.put(
     "webauthn_chal:" + challengeId,
-    JSON.stringify({ challenge, type: "reg", user_id: session.user.id, rp_id: rpId, origin: url.origin }),
+    JSON.stringify({ challenge, type: "reg", user_id: session.user.id, sid: session.sid, rp_id: rpId, origin: url.origin }),
     { expirationTtl: CHALLENGE_TTL }
   );
   return jsonResponse({
@@ -4476,20 +4607,16 @@ async function handlePasskeyRegisterBegin(request, env, url) {
   });
 }
 
-async function handlePasskeyRegisterFinish(request, env) {
-  const session = await getSession(request, env);
-  if (!session) return jsonResponse({ error: "unauthorized" }, 401);
-  const body = await parseRequestParams(request);
-  const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
-  if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
-    return jsonResponse({ error: "invalid_csrf_token" }, 403);
-  }
+async function handlePasskeyRegisterFinish(request, env, url) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session, body } = gate;
   const ruled = await strictGate(request, env, session, true);
   if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
   const chalId = body.challenge_id;
   if (!chalId || !body.response) return jsonResponse({ error: "invalid_request" }, 400);
   const chal = await env.AUTH_KV.get("webauthn_chal:" + chalId, { type: "json" });
-  if (!chal || chal.type !== "reg" || chal.user_id !== session.user.id) {
+  if (!chal || chal.type !== "reg" || chal.user_id !== session.user.id || (chal.sid && chal.sid !== session.sid)) {
     return jsonResponse({ error: "invalid_challenge" }, 400);
   }
   if (!(await consumeSingleUseToken(env, "webauthn_chal:" + chalId, CHALLENGE_TTL))) {
@@ -4540,7 +4667,24 @@ async function handlePasskeyRegisterFinish(request, env) {
 
 // ---- External OAuth2 Providers (Linux.do Connect, GitHub, Google, Custom) ----
 
-async function handleExternalOAuthStart(request, env, url, providerId) {
+// POST /account/identity/link {provider}: the address to go to, to link an
+// account there to the one open here. Only so: a link that leads to a provider
+// signs in with the account there and adds nothing to this one.
+async function handleIdentityLink(request, env, url) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session, body } = gate;
+  const ruled = await strictGate(request, env, session, true);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
+  const unproved = await proofFirst(env, session);
+  if (unproved) return unproved;
+  const to = new URL(url.origin + "/login/oauth/x?return_to=%2Faccount");
+  const res = await handleExternalOAuthStart(request, env, to, String(body.provider || ""), session);
+  if (res.status !== 302) return res;
+  return jsonResponse({ ok: true, redirect: res.headers.get("location") }, 200, { "set-cookie": res.headers.get("set-cookie") });
+}
+
+async function handleExternalOAuthStart(request, env, url, providerId, linker = null) {
   const providers = await listConfiguredOAuthProviders(env);
   const prov = providers.find((p) => p.id === providerId);
   if (!prov) return jsonResponse({ error: "unknown_provider" }, 404);
@@ -4560,14 +4704,8 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
   // sign-in of its own: nothing is linked to the account open here, if any
   const { once, error } = await onceFor(env, mfaPending ? "" : url.searchParams.get("once"), returnTo);
   if (error) return error;
-  // A session the rules want more of links nothing to its account: it is told
-  // so when it came to link (?link=1), and else this is a sign-in of its own.
-  let links = !!session && !mfaPending && !once;
-  const ruled = links ? await strictGate(request, env, session, true) : null;
-  if (ruled) {
-    if (url.searchParams.get("link") === "1") return ownPageStopped(request, env, url, session, ruled, "/account", true);
-    links = false;
-  }
+  // (an account page from before links were asked for by its button)
+  if (url.searchParams.get("link") === "1") return Response.redirect(url.origin + "/account", 302);
   if (returnTo.length > PARAM_MAX) return jsonResponse({ error: "invalid_request" }, 400);
   await env.AUTH_KV.put(
     "oauth_state:" + state,
@@ -4577,7 +4715,7 @@ async function handleExternalOAuthStart(request, env, url, providerId) {
       provider: providerId,
       return_to: returnTo,
       once,
-      link_user_id: links ? session.user.id : null,
+      link_user_id: linker ? linker.user.id : null,
       mfa_user_id: mfaPending ? session.user.id : null,
       mfa_sid: mfaPending ? session.sid : null,
       created_at: Math.floor(Date.now() / 1000),
@@ -4718,7 +4856,8 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
   if (mfaSession) {
     // only the identity already linked to this very account counts
     if (!existingFed || existingFed.user_id !== st.mfa_user_id) return jsonResponse({ error: "method_not_allowed" }, 403);
-    await markMfa(env, mfaSession, "oauth:" + providerId, request);
+    const step = await stepFor(request, env, mfaSession, pendingOf(st.return_to));
+    await passed(env, mfaSession, "oauth:" + providerId, request, !!(step && step.fresh));
     return new Response(null, { status: 302, headers: securityHeaders({ location: url.origin + st.return_to, "set-cookie": extBindersAfter(request, st.binder, url) }) });
   }
 
@@ -4756,9 +4895,14 @@ async function handleExternalOAuthCallback(request, env, url, providerId) {
     // another account already names it (that one keeps it)
     const taken = providerVerified && await env.AUTH_DB.prepare("SELECT id FROM users WHERE lower(email) = ?").bind(providerVerified).first();
     const verifiedEmail = taken ? null : providerVerified;
-    await env.AUTH_DB.prepare(
-      "INSERT INTO users (id, email, username, name, picture, role, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'user', NULL, ?, ?)"
-    ).bind(userId, verifiedEmail, profile.username || profile.id, profile.name, profile.avatar || null, now, now).run();
+    const base = nameFrom(profile.username || profile.id, "user");
+    // (their name there; where somebody has it here, with a few letters more)
+    let made = false;
+    for (let n = 0; n < 5 && !made; n++) {
+      const username = n === 0 && base !== "user" ? base : `${base}-${randomToken(6).replace(/[^A-Za-z0-9]/g, "").slice(0, 5).toLowerCase() || n}`;
+      made = await addUser(env, { id: userId, email: verifiedEmail, username, name: profile.name, picture: profile.avatar }, now);
+    }
+    if (!made) return jsonResponse({ error: "Email or username already exists" }, 409);
   }
 
   await env.AUTH_DB.prepare(
@@ -4814,8 +4958,9 @@ async function handlePasswordLogin(request, env, url) {
   const limits = [["pw@" + addressKey(requestIp(request)), PW_TRIES_ADDRESS], ["pw:" + (await sha256Hex(identifier)), PW_TRIES_ACCOUNT]];
   if (!(await mayTry(env, limits, PW_TRIES_SECONDS))) return jsonResponse({ error: "password_tries" }, 429);
   const user = await env.AUTH_DB.prepare(
-    "SELECT * FROM users WHERE lower(email) = ? OR lower(username) = ?"
-  ).bind(identifier, identifier).first();
+    // (an address is its account's before it is anybody's user name, and a name that two have is the one's with a password)
+    "SELECT * FROM users WHERE lower(email) = ? OR lower(username) = ? ORDER BY lower(coalesce(email, '')) = ? DESC, password_hash IS NULL, created_at LIMIT 1"
+  ).bind(identifier, identifier, identifier).first();
   // (an account that is not there, or has no password, takes as long to answer)
   const right = await verifyPassword(password, (user && user.password_hash) || (await nobodysHash()));
   if (!user || !user.password_hash || !right) return jsonResponse({ error: "Invalid credentials" }, 401);
@@ -4831,12 +4976,13 @@ async function handleRegister(request, env, url) {
   if (!(await registrationOpen(env))) return jsonResponse({ error: "registration_closed" }, 403);
   const body = await parseRequestParams(request);
   const email = String(body.email || "").trim().toLowerCase();
-  const username = String(body.username || "").trim();
+  const username = String(body.username || "").normalize("NFKC").trim();
   const name = String(body.name || username).trim();
   const password = String(body.password || "");
-  if (!email || !username || password.length < 8) {
+  if (!validEmail(email) || !username || password.length < 8) {
     return jsonResponse({ error: "Valid email, username, and password (>= 8 chars) are required" }, 400);
   }
+  if (!userNameOk(username)) return jsonResponse({ error: "username_form" }, 400);
   const { once, error } = await onceFor(env, body.once, body.return_to);
   if (error) return error;
   const dup = await env.AUTH_DB.prepare("SELECT id FROM users WHERE lower(email) = ? OR lower(username) = ?")
@@ -4846,9 +4992,7 @@ async function handleRegister(request, env, url) {
   const userId = crypto.randomUUID();
   const pwHash = await hashPassword(password);
   const now = Math.floor(Date.now() / 1000);
-  await env.AUTH_DB.prepare(
-    "INSERT INTO users (id, email, username, name, picture, role, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, 'user', ?, ?, ?)"
-  ).bind(userId, email, username, name, pwHash, now, now).run();
+  if (!(await addUser(env, { id: userId, email, username, name, password_hash: pwHash }, now))) return jsonResponse({ error: "Email or username already exists" }, 409);
   // nothing checked that this address is theirs
   await addEmail(env, userId, email, "register", false);
 
@@ -4858,6 +5002,9 @@ async function handleRegister(request, env, url) {
     { "set-cookie": await signIn(env, request, url, userId, ["pwd"], once, body.return_to) }
   );
 }
+
+// What the account page calls a session: its id opens the account, and is not for a page to hold.
+const sessionRef = async (sid) => (await sha256Hex("session-ref:" + sid)).slice(0, 32);
 
 async function handleAccountPage(request, env) {
   const session = await getSession(request, env);
@@ -4873,7 +5020,8 @@ async function handleAccountPage(request, env) {
   const identities = await getUserProviders(env, session.user.id);
   const allProviders = await listConfiguredOAuthProviders(env);
 
-  const sessions = (await sessionsOf(env, session.user.id)).map((s) => Object.assign({}, s, { current: s.sid === session.sid }));
+  const sessions = [];
+  for (const s of await sessionsOf(env, session.user.id)) sessions.push(Object.assign({}, s, { current: s.sid === session.sid, ref: await sessionRef(s.sid) }));
   return htmlResponse(renderAccountPage({
     env,
     user: session.user,
@@ -4892,6 +5040,85 @@ async function handleAccountPage(request, env) {
     ).bind(session.user.id, Math.floor(Date.now() / 1000)).all()) || {}).results) || [],
   }));
 }
+
+// POST /account/password {current, password, others}: another password, or a
+// first one. /account/password/remove: none any more, where there is another
+// way in.
+async function handleAccountPassword(request, env, url, remove) {
+  const gate = await sessionForPost(request, env, url);
+  if (gate.error) return gate.error;
+  const { session, body } = gate;
+  const ruled = await strictGate(request, env, session, true);
+  if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
+  const user = await fullUser(env, session.user.id);
+  const now = nowSec();
+  if (remove || !user.password_hash) {
+    const unproved = await proofFirst(env, session);
+    if (unproved) return unproved;
+  } else {
+    if (!(await mayTry(env, mfaTries(user.id), MFA_LOCK_TTL))) return jsonResponse({ error: "mfa_locked" }, 429);
+    if (!(await verifyPassword(String(body.current || ""), user.password_hash))) return jsonResponse({ error: "Invalid credentials" }, 401);
+    await triedRight(env, mfaTries(user.id), true);
+  }
+  if (remove) {
+    const key = await env.AUTH_DB.prepare("SELECT id FROM passkeys WHERE user_id = ? LIMIT 1").bind(user.id).first();
+    if (!key && !(await getUserProviders(env, user.id)).length) return jsonResponse({ error: "only_way_in" }, 409);
+    await env.AUTH_DB.prepare("UPDATE users SET password_hash = NULL, updated_at = ? WHERE id = ?").bind(now, user.id).run();
+    return jsonResponse({ ok: true });
+  }
+  const password = String(body.password || "");
+  if (password.length < 8) return jsonResponse({ error: "password_short" }, 400);
+  await env.AUTH_DB.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?").bind(await hashPassword(password), now, user.id).run();
+  if (body.others === true) {
+    const others = (await sessionsOf(env, user.id)).filter((s) => s.sid !== session.sid);
+    await Promise.all(others.map((s) => endSession(env, s, user.id)));
+  }
+  return jsonResponse({ ok: true });
+}
+
+// A session of this account ends, and what was opened with it.
+async function endSession(env, s, userId) {
+  signInOver(env, s, userId);
+  await env.AUTH_KV.delete("session:" + s.sid);
+  await dropQrApprovals(env, s.sid);
+  await dropIndex(env, userId, s.sid);
+}
+
+function renderPasswordCard(has) {
+  return `
+<div class="card">
+  <div class="hd"><h2>${t("密码", "Password")}</h2>${has ? `<button type="button" class="outbad sm" id="pw-remove">${t("移除密码", "Remove")}</button>` : ""}</div>
+  <div class="bd"><div id="pw-msg" class="alert hidden" style="margin-top:12px"></div>
+    <form id="f-password" style="max-width:360px;padding-bottom:14px">
+      ${has ? `<label for="pw-current">${t("现在的密码", "Current password")}</label><input id="pw-current" type="password" autocomplete="current-password" required>` : `<p class="sub" style="margin:12px 0 0">${t("这个账户没有密码。", "This account has no password.")}</p>`}
+      <label for="pw-new">${t("新密码（至少 8 位）", "New password (8 characters or more)")}</label><input id="pw-new" type="password" autocomplete="new-password" minlength="8" required>
+      <label style="display:flex;gap:8px;align-items:center;font-weight:400;font-size:13px;margin:12px 0"><input type="checkbox" id="pw-others" checked style="width:auto;height:auto"> ${t("同时退出其他设备", "Sign out everywhere else too")}</label>
+      <button type="submit" class="sm">${has ? t("更改密码", "Change password") : t("设置密码", "Set a password")}</button>
+    </form></div>
+</div>`;
+}
+
+const PASSWORD_SCRIPT = `
+  (function() {
+    var $ = function(id) { return document.getElementById(id); }, form = $("f-password");
+    if (!form) return;
+    function say(m, ok) { $("pw-msg").textContent = m; $("pw-msg").className = "alert" + (ok ? " ok" : ""); }
+    async function post(path, data) {
+      var r = await fetch(path, { method: "POST", headers: { "content-type": "application/json", "x-csrf-token": csrfToken }, body: JSON.stringify(data) });
+      var d = {}; try { d = await r.json(); } catch (e) {}
+      if (r.ok) return true;
+      if (!d.redirect) say(E(d.error, "操作失败", "That did not work"));
+      return false;
+    }
+    form.onsubmit = async function(e) {
+      e.preventDefault();
+      if (await post("/account/password", { current: $("pw-current") ? $("pw-current").value : "", password: $("pw-new").value, others: $("pw-others").checked })) { form.reset(); say(L("密码已更改。", "The password is changed."), true); }
+    };
+    if ($("pw-remove")) $("pw-remove").onclick = async function() {
+      if (confirm(L("移除密码？之后只能用其他方式登录。", "Remove the password? You sign in the other ways from then on.")) && await post("/account/password/remove", {})) location.reload();
+    };
+  })();
+`;
 
 // A user's own addresses: they may drop one (never the last, nor the
 // primary one) and make a verified one primary; adding one waits for a way
@@ -5471,6 +5698,9 @@ async function handleQrApprove(request, env, url) {
   const { session, body } = gate;
   const ruled = await strictGate(request, env, session);
   if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
+  // (a session that a fixed code opened ends with the code; one it let in would not)
+  const unproved = session.sess.code ? await proofFirst(env, session, "/account", SESSION_TTL) : null;
+  if (unproved) return unproved;
   const row = await qrRow(env, body.id);
   if (!row) return jsonResponse({ error: "qr_gone" }, 409);
   const number = String(body.number || "").trim();
@@ -5662,6 +5892,9 @@ async function handleQrCodes(request, env, url, action) {
   // (calling a code off never waits for a step)
   const ruled = action.startsWith("revoke") ? null : await strictGate(request, env, session);
   if (ruled) return ownCallStopped(request, env, session, ruled, "/account");
+  const opens = action === "create" || action.startsWith("renew") || (action === "auto" && body.on === true);
+  const unproved = opens ? await proofFirst(env, session) : null;
+  if (unproved) return unproved;
   const userId = session.user.id;
   const now = nowSec();
   const db = env.AUTH_DB;
@@ -7521,7 +7754,7 @@ async function route(request, env) {
   if (path === "/login/passkey/begin" && method === "POST") return handlePasskeyLoginBegin(request, env, url);
   if (path === "/login/passkey/finish" && method === "POST") return handlePasskeyLoginFinish(request, env, url);
   if (path === "/register/passkey/begin" && method === "POST") return handlePasskeyRegisterBegin(request, env, url);
-  if (path === "/register/passkey/finish" && method === "POST") return handlePasskeyRegisterFinish(request, env);
+  if (path === "/register/passkey/finish" && method === "POST") return handlePasskeyRegisterFinish(request, env, url);
 
   if (path === "/login/qr/begin" && method === "POST") return handleQrBegin(request, env, url);
   if (path === "/login/qr/poll" && method === "POST") return handleQrPoll(request, env);
@@ -7577,7 +7810,7 @@ async function route(request, env) {
     if (!session) return jsonResponse({ error: "unauthorized" }, 401);
     const body = await parseRequestParams(request);
     const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
-    if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
+    if (!suppliedCsrf || !session.sess.csrf_token || !timingSafeEqual(String(suppliedCsrf), session.sess.csrf_token)) {
       return jsonResponse({ error: "invalid_csrf_token" }, 403);
     }
     const ruled = await strictGate(request, env, session);
@@ -7586,12 +7819,14 @@ async function route(request, env) {
       .bind(String(body.id || ""), session.user.id).run();
     return jsonResponse({ ok: true });
   }
+  if (path === "/account/identity/link" && method === "POST") return handleIdentityLink(request, env, url);
+  if ((path === "/account/password" || path === "/account/password/remove") && method === "POST") return handleAccountPassword(request, env, url, path.endsWith("/remove"));
   if (path === "/account/identity/unlink" && method === "POST") {
     const session = await getSession(request, env);
     if (!session) return jsonResponse({ error: "unauthorized" }, 401);
     const body = await parseRequestParams(request);
     const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
-    if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
+    if (!suppliedCsrf || !session.sess.csrf_token || !timingSafeEqual(String(suppliedCsrf), session.sess.csrf_token)) {
       return jsonResponse({ error: "invalid_csrf_token" }, 403);
     }
     const ruled = await strictGate(request, env, session);
@@ -7629,11 +7864,14 @@ async function route(request, env) {
     if (!session) return jsonResponse({ error: "unauthorized" }, 401);
     const body = await parseRequestParams(request);
     const suppliedCsrf = request.headers.get("x-csrf-token") || body.csrf_token;
-    if (suppliedCsrf && (!session.sess.csrf_token || !timingSafeEqual(suppliedCsrf, session.sess.csrf_token))) {
+    if (!suppliedCsrf || !session.sess.csrf_token || !timingSafeEqual(String(suppliedCsrf), session.sess.csrf_token)) {
       return jsonResponse({ error: "invalid_csrf_token" }, 403);
     }
-    const targetSid = String(body.sid || "");
+    let targetSid = String(body.sid || "");
     if (!targetSid) return jsonResponse({ error: "invalid_request" }, 400);
+    if (/^[0-9a-f]{32}$/.test(targetSid)) {
+      for (const s of await sessionsOf(env, session.user.id)) if ((await sessionRef(s.sid)) === targetSid) targetSid = s.sid;
+    }
     const targetSess = await env.AUTH_KV.get("session:" + targetSid, { type: "json" });
     if (!targetSess) return jsonResponse({ error: "session_not_found" }, 404);
     if (targetSess.user_id !== session.user.id) return jsonResponse({ error: "forbidden" }, 403);

@@ -137,6 +137,11 @@ function extractCookie(res, name) {
   return m ? `${name}=${m[1]}` : "";
 }
 
+// The CSRF token the pages of this session carry.
+async function csrfOfSession(env, cookie) {
+  return (await env.AUTH_KV.get("session:" + decodeURIComponent(/fucf_auth_sid=([^;]+)/.exec(cookie)[1]), { type: "json" })).csrf_token;
+}
+
 async function sha256B64u(str) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
   return Buffer.from(digest).toString("base64url");
@@ -347,7 +352,7 @@ test("Passkey WebAuthn registration and assertion", async () => {
   // Begin passkey registration
   const beginReg = await worker.fetch(new Request("https://auth.fucloudflare.com/register/passkey/begin", {
     method: "POST",
-    headers: { cookie, "content-type": "application/json" },
+    headers: { cookie, "content-type": "application/json", "x-csrf-token": await csrfOfSession(env, cookie) },
     body: "{}",
   }), env, {});
   assert.equal(beginReg.status, 200);
@@ -376,7 +381,7 @@ test("Passkey WebAuthn registration and assertion", async () => {
 
   const finReg = await worker.fetch(new Request("https://auth.fucloudflare.com/register/passkey/finish", {
     method: "POST",
-    headers: { cookie, "content-type": "application/json" },
+    headers: { cookie, "x-csrf-token": await csrfOfSession(env, cookie), "content-type": "application/json" },
     body: JSON.stringify({
       challenge_id: regOpts.challenge_id,
       name: "Test YubiKey",
@@ -551,7 +556,7 @@ test("Consent flow, edge cases, confidential client Basic auth, account manageme
   const allowRes = await worker.fetch(new Request("https://auth.fucloudflare.com/authorize/consent", {
     method: "POST",
     headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ pending_id: pendingId, decision: "allow" }).toString(),
+    body: new URLSearchParams({ pending_id: pendingId, decision: "allow", csrf_token: await csrfOfSession(env, cookie) }).toString(),
   }), env, {});
   assert.equal(allowRes.status, 302);
   const code = new URL(allowRes.headers.get("location")).searchParams.get("code");
@@ -677,7 +682,7 @@ test("Security & OAuth2 regressions: SSO pending return_to, open redirect, refre
   const allow1 = await worker.fetch(new Request("https://auth.fucloudflare.com/authorize/consent", {
     method: "POST",
     headers: { cookie: daveCookie, "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ pending_id: p1, decision: "allow" }).toString(),
+    body: new URLSearchParams({ pending_id: p1, decision: "allow", csrf_token: await csrfOfSession(env, daveCookie) }).toString(),
   }), env, {});
   const code1 = new URL(allow1.headers.get("location")).searchParams.get("code");
 
@@ -752,7 +757,7 @@ test("Security audit fixes: IDOR session revoke, unverified OAuth email, duplica
   // 3. IDOR in POST /account/session/revoke
   const idorRes = await worker.fetch(new Request("https://auth.fucloudflare.com/account/session/revoke", {
     method: "POST",
-    headers: { cookie: aliceCookie, "content-type": "application/json" },
+    headers: { cookie: aliceCookie, "content-type": "application/json", "x-csrf-token": await csrfOfSession(env, aliceCookie) },
     body: JSON.stringify({ sid: bobSid }),
   }), env, {});
   assert.equal(idorRes.status, 403);
@@ -763,7 +768,7 @@ test("Security audit fixes: IDOR session revoke, unverified OAuth email, duplica
   // Non-existent session -> 404
   const missingSessRes = await worker.fetch(new Request("https://auth.fucloudflare.com/account/session/revoke", {
     method: "POST",
-    headers: { cookie: aliceCookie, "content-type": "application/json" },
+    headers: { cookie: aliceCookie, "content-type": "application/json", "x-csrf-token": await csrfOfSession(env, aliceCookie) },
     body: JSON.stringify({ sid: "non-existent-sid" }),
   }), env, {});
   assert.equal(missingSessRes.status, 404);
@@ -856,7 +861,7 @@ test("Security audit fixes: IDOR session revoke, unverified OAuth email, duplica
   // 7. Duplicate passkey registration -> 409 & signCount rollback -> 401
   const beginReg = await worker.fetch(new Request("https://auth.fucloudflare.com/register/passkey/begin", {
     method: "POST",
-    headers: { cookie: aliceCookie, "content-type": "application/json" },
+    headers: { cookie: aliceCookie, "x-csrf-token": await csrfOfSession(env, aliceCookie), "content-type": "application/json" },
     body: "{}",
   }), env, {});
   const regOpts = await beginReg.json();
@@ -875,7 +880,7 @@ test("Security audit fixes: IDOR session revoke, unverified OAuth email, duplica
 
   const finReg = await worker.fetch(new Request("https://auth.fucloudflare.com/register/passkey/finish", {
     method: "POST",
-    headers: { cookie: aliceCookie, "content-type": "application/json" },
+    headers: { cookie: aliceCookie, "x-csrf-token": await csrfOfSession(env, aliceCookie), "content-type": "application/json" },
     body: JSON.stringify({
       challenge_id: regOpts.challenge_id,
       response: { clientDataJSON: clientDataReg.toString("base64url"), attestationObject: attestationObject.toString("base64url") },
@@ -886,7 +891,7 @@ test("Security audit fixes: IDOR session revoke, unverified OAuth email, duplica
   // Bob attempts to register the same credential ID -> 409
   const bobBegin = await worker.fetch(new Request("https://auth.fucloudflare.com/register/passkey/begin", {
     method: "POST",
-    headers: { cookie: bobCookie, "content-type": "application/json" },
+    headers: { cookie: bobCookie, "x-csrf-token": await csrfOfSession(env, bobCookie), "content-type": "application/json" },
     body: "{}",
   }), env, {});
   const bobOpts = await bobBegin.json();
@@ -897,7 +902,7 @@ test("Security audit fixes: IDOR session revoke, unverified OAuth email, duplica
   }));
   const bobFin = await worker.fetch(new Request("https://auth.fucloudflare.com/register/passkey/finish", {
     method: "POST",
-    headers: { cookie: bobCookie, "content-type": "application/json" },
+    headers: { cookie: bobCookie, "x-csrf-token": await csrfOfSession(env, bobCookie), "content-type": "application/json" },
     body: JSON.stringify({
       challenge_id: bobOpts.challenge_id,
       response: { clientDataJSON: bobClientData.toString("base64url"), attestationObject: attestationObject.toString("base64url") },
@@ -1465,7 +1470,7 @@ test("Two sign-ins through a provider under way in one browser (two tabs, a seco
 
 // Linux.do answers with `profile` for whoever finishes its sign-in; `cookie`
 // is the account linking it (or none: a sign-in through it).
-async function viaLinuxdo(w, cookie, profile) {
+async function viaLinuxdo(w, cookie, profile, link = true) {
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     const u = String(url);
@@ -1474,8 +1479,8 @@ async function viaLinuxdo(w, cookie, profile) {
     throw new Error("Unexpected fetch: " + u);
   };
   try {
-    const start = await w.call("/login/oauth/linuxdo?return_to=%2Faccount", { headers: cookie ? { cookie } : {} });
-    const state = new URL(start.headers.get("location")).searchParams.get("state");
+    const start = cookie && link ? await w.post(cookie, "/account/identity/link", { provider: "linuxdo" }) : await w.call("/login/oauth/linuxdo?return_to=%2Faccount", { headers: cookie ? { cookie } : {} });
+    const state = new URL(start.headers.get("location") || (await start.json()).redirect).searchParams.get("state");
     const binder = extractCookie(start, "fucf_auth_ext");
     const cb = await w.call(`/login/oauth/linuxdo/callback?code=c&state=${state}`, { headers: { cookie: [cookie, binder].filter(Boolean).join("; ") } });
     assert.equal(cb.status, 302);
@@ -1992,7 +1997,7 @@ test("OpenID Connect: an app made by fucf, signed in to the way Komari's generic
       const pending = /name="pending_id"\s+value="([^"]+)"/.exec(await res.text())[1];
       res = await worker.fetch(new Request(base + "/authorize/consent", {
         method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ pending_id: pending, decision: "allow" }).toString(),
+        body: new URLSearchParams({ pending_id: pending, decision: "allow", csrf_token: await csrfOfSession(env, cookie) }).toString(),
       }), env, {});
     }
     assert.equal(res.status, 302);
@@ -2095,8 +2100,8 @@ test("an app's redirect URIs can be changed: the old address is refused at once,
   const authorize = (uri, jar = cookie) => worker.fetch(new Request(base + "/authorize?" + new URLSearchParams({
     client_id: app.client_id, state: "s", scope: "openid email", redirect_uri: uri, response_type: "code" }), { headers: { cookie: jar } }), env, {});
   const pendingOf = async (res) => /name="pending_id"\s+value="([^"]+)"/.exec(await res.text())[1];
-  const consent = (pending, decision = "allow") => worker.fetch(new Request(base + "/authorize/consent", {
-    method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ pending_id: pending, decision }).toString(),
+  const consent = async (pending, decision = "allow") => worker.fetch(new Request(base + "/authorize/consent", {
+    method: "POST", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ pending_id: pending, decision, csrf_token: await csrfOfSession(env, cookie) }).toString(),
   }), env, {});
   const token = (code, uri) => worker.fetch(new Request(base + "/token", {
     method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -3287,13 +3292,18 @@ test("A session opened with a code that links a provider stays one of that code;
       assert.equal((await dev.finish(q.id)).http, 200);
       return dev;
     };
-    const through = async (dev) => {
-      const go = await dev.call("/login/oauth/linuxdo?return_to=%2Faccount");
-      const back = await dev.call("/login/oauth/linuxdo/callback?code=c&state=" + new URL(go.headers.get("location")).searchParams.get("state"));
-      assert.equal(back.status, 302);
+    const back = async (dev, to) => {
+      assert.equal((await dev.call("/login/oauth/linuxdo/callback?code=c&state=" + new URL(to).searchParams.get("state"))).status, 302);
       return dev;
     };
-    const links = await through(await enter());
+    const through = async (dev) => back(dev, (await dev.call("/login/oauth/linuxdo?return_to=%2Faccount")).headers.get("location"));
+    const links = await enter();
+    const ask = async () => jsonCall(links, "/account/identity/link", { provider: "linuxdo", csrf_token: await csrfOfSession(w.env, links.cookies()) });
+    const first = await ask();
+    assert.equal(first.error, "proof_first", "a code shows nothing of whose hands it is in");
+    const pending = new URL(first.redirect, w.base).searchParams.get("pending");
+    assert.equal((await jsonCall(links, "/mfa/verify", { pending_id: pending, method: "password", password: "a long password here", csrf_token: await csrfOfSession(w.env, links.cookies()) })).http, 200);
+    await back(links, (await ask()).redirect);
     const page = await whoIs(w, links.cookies());
     assert.ok(page.includes("&quot;me&quot;:true"), "still of the code");
     const own = await through(await enter());
@@ -3721,10 +3731,10 @@ test("Sign-in rules: a stolen password sets up no step and no other way in; with
   };
   for (const [path, r] of Object.entries(await tries())) assert.equal(r, "403 rule_step_missing", path);
   // linking a provider: told so when it came to link, else a sign-in of its own
-  assert.equal((await w.call("/login/oauth/linuxdo?return_to=%2Faccount&link=1", { headers: { cookie: alice } })).status, 403);
+  assert.equal((await (await w.post(alice, "/account/identity/link", { provider: "linuxdo" })).json()).error, "rule_step_missing");
   const other = await w.reg("other");
   await viaLinuxdo(w, other, { id: 77, username: "ldother", name: "o", email: "o@linux.do" }).then((c) => assert.ok(c));
-  const as = await viaLinuxdo(w, alice, { id: 77, username: "ldother", name: "o", email: "o@linux.do" });
+  const as = await viaLinuxdo(w, alice, { id: 77, username: "ldother", name: "o", email: "o@linux.do" }, false);
   assert.equal((await w.sessionOf(as)).user_id, await w.uid("other"), "it signed in as whose it is, and linked nothing to alice");
   assert.equal(await w.env.AUTH_KV.get("session:" + alice.split("=")[1]), null, "alice's session, whose cookie that took, is over");
   alice = await w.login("alice");
@@ -4018,4 +4028,123 @@ test("An app's request with a parameter too long to keep is refused", async () =
   assert.equal((await w.call(at.pathname + at.search)).status, 400);
   at.searchParams.set("state", "s".repeat(3000));
   assert.equal((await w.call(at.pathname + at.search)).status, 200);
+});
+
+// ---- Ways in, and who may make one ----
+
+// As if everything this session did was `seconds` ago.
+async function ageSession(w, cookie, seconds) {
+  const key = "session:" + decodeURIComponent(cookie.split("=")[1]);
+  const sess = await w.env.AUTH_KV.get(key, { type: "json" });
+  sess.created_at -= seconds;
+  if (sess.proved) sess.proved -= seconds;
+  for (const k of Object.keys(sess.steps || {})) sess.steps[k] -= seconds;
+  await w.env.AUTH_KV.put(key, JSON.stringify(sess), { expirationTtl: 3600 });
+}
+
+test("Ways in: another one is made only soon after the person showed who they are; the page that asks goes back to where they were", async () => {
+  const w = policyWorld({ LINUXDO_CLIENT_ID: "id", LINUXDO_CLIENT_SECRET: "secret" });
+  const alice = await w.reg("alice");
+  const tries = async () => Promise.all([["/register/passkey/begin", {}], ["/account/totp/setup", {}], ["/account/identity/link", { provider: "linuxdo" }], ["/account/qr/create", { name: "x", auto: true }], ["/account/password/remove", {}]]
+    .map(async ([path, data]) => (await (await w.post(alice, path, data)).json())));
+  assert.ok((await tries()).every((r) => r.error !== "proof_first"), "just signed in");
+  await ageSession(w, alice, 3600);
+  const asked = await tries();
+  assert.deepEqual(asked.map((r) => r.error), Array(5).fill("proof_first"));
+  const at = asked[0].redirect, pending = new URL(at, w.base).searchParams.get("pending");
+  const page = await (await w.call(at, { headers: { cookie: alice } })).text();
+  assert.ok(page.includes("Confirm it is you") && page.includes('id="f-pw"') && !page.includes('id="f-totp"'));
+  assert.equal((await w.post(alice, "/mfa/verify", { pending_id: pending, method: "password", password: "wrong-password" })).status, 401);
+  assert.equal((await tries())[0].error, "proof_first");
+  assert.equal((await w.post(alice, "/mfa/verify", { pending_id: pending, method: "password", password: "a long password here" })).status, 200);
+  assert.equal((await w.call("/authorize?pending=" + pending, { headers: { cookie: alice } })).headers.get("location"), w.base + "/account");
+  assert.ok((await tries()).every((r) => r.error !== "proof_first"));
+  // the same password again is no second step for an app that wants two
+  const sess = await w.env.AUTH_KV.get("session:" + decodeURIComponent(alice.split("=")[1]), { type: "json" });
+  assert.ok(!(sess.mfa_via || []).length && !sess.amr.includes("mfa"), JSON.stringify(sess));
+  // what needs no new way in asks nothing, however old the session
+  await ageSession(w, alice, 3600);
+  assert.equal((await w.post(alice, "/account/passkey/delete", { id: "x" })).status, 200);
+  assert.equal((await w.call("/account", { headers: { cookie: alice } })).status, 200);
+});
+
+test("Ways in: a password is changed with the one before, set after showing who one is, and removed only where there is another way in", async () => {
+  const w = policyWorld({ LINUXDO_CLIENT_ID: "id", LINUXDO_CLIENT_SECRET: "secret" });
+  const alice = await w.reg("alice"), elsewhere = await w.login("alice");
+  const change = async (data, cookie = alice) => { const r = await w.post(cookie, "/account/password", data); return Object.assign({ http: r.status }, await r.json()); };
+  assert.equal((await change({ current: "nope-nope", password: "another-password" })).http, 401);
+  assert.equal((await change({ current: "a long password here", password: "short" })).error, "password_short");
+  await ageSession(w, alice, 3600);
+  assert.equal((await change({ current: "a long password here", password: "another-password", others: true })).http, 200);
+  assert.equal((await w.call("/account", { headers: { cookie: alice } })).status, 200);
+  assert.equal((await w.call("/account", { headers: { cookie: elsewhere } })).status, 302, "signed out elsewhere");
+  const enter = async (password) => (await w.call("/login/password", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ identifier: "alice", password }) })).status;
+  assert.deepEqual([await enter("a long password here"), await enter("another-password")], [401, 200]);
+  const again = await w.reg("bob");
+  assert.equal((await (await w.post(again, "/account/password/remove", {})).json()).error, "only_way_in");
+  await w.env.AUTH_DB.prepare("INSERT INTO passkeys (id, user_id, public_key_b64, created_at) SELECT 'pk', id, 'KEY', 1 FROM users WHERE username = 'bob'").run();
+  assert.equal((await w.post(again, "/account/password/remove", {})).status, 200);
+  assert.ok((await (await w.call("/account", { headers: { cookie: again } })).text()).includes("This account has no password"));
+});
+
+test("User names: none that is an address or an id, none twice, whatever a provider calls somebody; a list means the first who had it", async () => {
+  const w = policyWorld({ LINUXDO_CLIENT_ID: "id", LINUXDO_CLIENT_SECRET: "secret" });
+  const reg = async (username, email) => w.call("/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username, email, password: "a long password here" }) });
+  const boss = await w.reg("boss");
+  for (const [name, mail] of [["boss@example.com", "e1@example.com"], ["123e4567-e89b-42d3-a456-426614174000", "e2@example.com"], ["a b", "e3@example.com"], ["x".repeat(41), "e4@example.com"], ["fine", "no-address"]]) assert.equal((await reg(name, mail)).status, 400, name);
+  assert.equal((await reg("BOSS", "e5@example.com")).status, 409);
+  assert.equal((await reg("小明_1", "e6@example.com")).status, 201);
+  const two = await Promise.all([reg("twin", "t1@example.com"), reg("Twin", "t2@example.com")]);
+  assert.deepEqual(two.map((r) => r.status).sort(), [201, 409], "of two at once one gets it");
+
+  await viaLinuxdo(w, null, { id: 900, username: "boss", name: "not them" });
+  const made = await w.env.AUTH_DB.prepare("SELECT u.username FROM users u JOIN federated_identities f ON f.user_id = u.id WHERE f.id = 'linuxdo:900'").first();
+  assert.match(made.username, /^boss-[a-z0-9]+$/);
+  await viaLinuxdo(w, null, { id: 901, username: "boss@example.com", name: "not them" });
+  assert.ok(!(await w.env.AUTH_DB.prepare("SELECT u.username FROM users u JOIN federated_identities f ON f.user_id = u.id WHERE f.id = 'linuxdo:901'").first()).username.includes("@"));
+
+  // accounts from before the rule keep their name and their way in, and are on no list by it
+  const old = await w.reg("old");
+  await w.env.AUTH_DB.prepare("UPDATE users SET username = 'chief@example.com' WHERE username = 'old'").run();
+  assert.equal((await w.call("/login/password", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ identifier: "chief@example.com", password: "a long password here" }) })).status, 200);
+  const late = await w.reg("late");
+  await w.env.AUTH_DB.prepare("UPDATE users SET username = 'boss', created_at = created_at + 50 WHERE username = 'late'").run();
+  await w.env.AUTH_DB.prepare("UPDATE oauth_clients SET allow_all = 0, allow_list = ? WHERE client_id = 'dashboard-fucloudflare'").bind(JSON.stringify(["chief@example.com", "Boss"])).run();
+  assert.equal((await w.authorize(old)).status, 403);
+  assert.equal((await w.authorize(late)).status, 403);
+  assert.ok(w.codeOf(await w.authorize(boss)));
+});
+
+test("Tokens: a refresh token that comes back long after it was traded ends its sign-in; soon after, only itself; each says when the person signed in", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  await ageSession(w, alice, 5000);
+  const form = async (data) => { const r = await w.call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(Object.assign({ client_id: "dashboard-fucloudflare" }, data)) }); return Object.assign({ http: r.status }, await r.json()); };
+  const begin = async () => form({ grant_type: "authorization_code", code: w.codeOf(await w.authorize(alice)), code_verifier: "verifier-verifier-verifier-verifier-1", redirect_uri: "https://dashboard.fucloudflare.com/client/v4/auth/oauth/callback" });
+  const refresh = (t) => form({ grant_type: "refresh_token", refresh_token: t.refresh_token });
+  const said = (t) => JSON.parse(Buffer.from(t.id_token.split(".")[1], "base64url").toString()).auth_time;
+  const now = Math.floor(Date.now() / 1000);
+  const a = await begin(), other = await begin();
+  assert.ok(Math.abs(now - 5000 - said(a)) < 30, String(said(a)));
+  const b = await refresh(a);
+  assert.equal(b.http, 200);
+  assert.equal(said(b), said(a));
+  assert.equal((await refresh(a)).http, 400);
+  const c = await refresh(b);
+  assert.equal(c.http, 200, "an answer that got lost ends nothing");
+  await w.env.AUTH_DB.prepare("UPDATE spent_tokens SET expires_at = expires_at - 300 WHERE jti LIKE 'refresh:%'").run();
+  assert.equal((await refresh(a)).http, 400);
+  assert.equal((await refresh(c)).http, 400, "ended");
+  assert.equal((await refresh(other)).http, 200, "another sign-in goes on");
+});
+
+test("max_age: a sign-in from longer ago does not answer", async () => {
+  const w = policyWorld();
+  const alice = await w.reg("alice");
+  const ask = (more) => w.authorize(alice, more);
+  await ageSession(w, alice, 100);
+  assert.equal((await ask({ max_age: "3600" })).status, 302);
+  const r = await ask({ max_age: "60" });
+  assert.ok(r.status === 200 && (await r.text()).includes('id="form-login"'));
+  assert.equal(new URL((await ask({ max_age: "60", prompt: "none" })).headers.get("location")).searchParams.get("error"), "login_required");
 });

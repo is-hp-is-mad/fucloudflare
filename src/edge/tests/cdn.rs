@@ -19,7 +19,7 @@ static DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 ///   and a date, answering `If-None-Match`, `HEAD` and `Range` as nginx does;
 /// - `/expires/…`: an `Expires` an hour ago (`past`) or ahead, no `Cache-Control`;
 /// - `/down/…`: fresh for a second and `must-revalidate`, 503 while [`DOWN`].
-async fn site(env: &Env) -> (String, Asked) {
+pub(super) async fn site(env: &Env) -> (String, Asked) {
     let asked: Asked = Arc::default();
     let log = asked.clone();
     let app = axum::Router::new().fallback(move |req: AxRequest| {

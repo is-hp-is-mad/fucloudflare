@@ -17,11 +17,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod answer;
+mod copies;
 mod repl;
 pub use repl::{Served, Session};
 use repl::{Change, DbRepl, Pending};
 
 const MAX_OPLOG: usize = 2000;
+/// What the kept writes may take together. A node that misses one that is
+/// gone takes a copy of the database instead.
+const MAX_OPLOG_BYTES: usize = 16 << 20;
+/// Writes longer than this are kept as the rows they changed alone (what
+/// builds from before primaries replay is left out).
+const MAX_STATEMENTS: usize = 64 << 10;
+/// The longest string, blob, row or SQL text SQLite works with.
+const SQLITE_LENGTH: i32 = 16 << 20;
+/// Databases up to this much together go along in a full delta; the others
+/// are asked for one by one (copies.rs).
+const INLINE_COPIES: u64 = 16 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct D1Database {
@@ -50,6 +63,15 @@ pub enum D1Param {
 }
 
 impl D1Param {
+    /// What it takes in memory, about.
+    fn bytes(&self) -> usize {
+        match self {
+            D1Param::Text(s) => s.len(),
+            D1Param::Blob(b) => b.len() / 4 * 3,
+            _ => 8,
+        }
+    }
+
     fn to_sql(&self) -> Result<SqlValue, String> {
         Ok(match self {
             D1Param::Null => SqlValue::Null,
@@ -118,6 +140,55 @@ struct D1Op {
     snapshot: bool,
 }
 
+impl D1Op {
+    /// What it takes, about.
+    fn bytes(&self) -> usize {
+        let params = |ps: &[D1Param]| ps.iter().map(|p| p.bytes() + 16).sum::<usize>();
+        let said: usize = self.statements.iter().map(|s| s.sql.len() + params(&s.params) + 32).sum();
+        let did: usize = self.changes.iter().flatten().map(Change::bytes).sum();
+        256 + said + did
+    }
+}
+
+/// The newest writes that [`MAX_OPLOG`] and [`MAX_OPLOG_BYTES`] leave room for.
+fn trim_oplog(oplog: &mut Vec<D1Op>) {
+    let (mut keep, mut bytes) = (0, 0);
+    for op in oplog.iter().rev().take(MAX_OPLOG) {
+        bytes += op.bytes();
+        if bytes > MAX_OPLOG_BYTES && keep > 0 {
+            break;
+        }
+        keep += 1;
+    }
+    let gone = oplog.len() - keep;
+    oplog.drain(..gone);
+}
+
+/// Read a list of writes without ever holding more than is kept of it: a
+/// list that an earlier build let grow is no reason not to start.
+fn read_oplog<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<D1Op>, D::Error> {
+    struct Ops;
+    impl<'de> serde::de::Visitor<'de> for Ops {
+        type Value = Vec<D1Op>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of writes")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<D1Op>, A::Error> {
+            let (mut ops, mut bytes) = (std::collections::VecDeque::<(usize, D1Op)>::new(), 0);
+            while let Some(op) = seq.next_element::<D1Op>()? {
+                let n = op.bytes();
+                bytes += n;
+                ops.push_back((n, op));
+                while ops.len() > MAX_OPLOG || (bytes > MAX_OPLOG_BYTES && ops.len() > 1) {
+                    bytes -= ops.pop_front().map_or(0, |(n, _)| n);
+                }
+            }
+            Ok(ops.into_iter().map(|(_, op)| op).collect())
+        }
+    }
+    d.deserialize_seq(Ops)
+}
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
@@ -129,6 +200,7 @@ struct D1Index {
     local_rev: u64,
     databases: BTreeMap<String, D1Database>,
     db_tombstones: BTreeMap<String, SyncMeta>,
+    #[serde(deserialize_with = "read_oplog")]
     oplog: Vec<D1Op>,
     /// Where each database's primary is (crate::sync::storage).
     placements: BTreeMap<String, Placement>,
@@ -174,6 +246,14 @@ pub struct D1Store {
     asked: Mutex<HashMap<String, Instant>>,
     /// Since when this copy has been a term behind the primary.
     behind: Mutex<HashMap<String, Instant>>,
+    /// Copies on their way to other nodes, by their tokens (copies.rs).
+    copies: Mutex<HashMap<String, copies::Copy>>,
+    /// The sizes of the copies kept in memory, and the databases too large
+    /// for that, since when.
+    mem_sizes: Mutex<HashMap<String, u64>>,
+    left_out: Mutex<HashMap<String, Instant>>,
+    /// What each account's databases take, and when that was measured.
+    account_bytes: Mutex<HashMap<String, (Instant, u64)>>,
 }
 
 fn now_iso() -> String {
@@ -196,6 +276,11 @@ const QUERY_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 fn configure_conn(conn: &mut Connection, wal: bool, max_bytes: Option<u64>) -> Result<(), String> {
     conn.pragma_update(None, "cache_size", -2000i64)
         .map_err(|e| e.to_string())?;
+    for limit in [rusqlite::ffi::SQLITE_LIMIT_LENGTH, rusqlite::ffi::SQLITE_LIMIT_SQL_LENGTH] {
+        // SAFETY: the handle is this live connection's, used on this thread
+        // only, and sqlite3_limit only lowers a number SQLite keeps for it.
+        unsafe { rusqlite::ffi::sqlite3_limit(conn.handle(), limit, SQLITE_LENGTH) };
+    }
     if let Some(max) = max_bytes {
         let page: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0)).map_err(|e| e.to_string())?;
         conn.pragma_update(None, "max_page_count", (max / page.max(512) as u64).max(1) as i64).map_err(|e| e.to_string())?;
@@ -449,8 +534,9 @@ fn run_stmt(
         while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
             let mut arr = Vec::with_capacity(col_count);
             for i in 0..col_count {
-                let v = row.get_ref(i).map_err(|e| sql_err(&e))?;
-                arr.push(sql_val_to_json(v));
+                let v = sql_val_to_json(row.get_ref(i).map_err(|e| sql_err(&e))?);
+                answer::spend(answer::size_of(&v))?;
+                arr.push(v);
             }
             out.push(Value::Array(arr));
             if first_col.is_some() {
@@ -464,8 +550,9 @@ fn run_stmt(
     while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
         let mut map = Map::new();
         for (i, name) in col_names.iter().enumerate() {
-            let v = row.get_ref(i).map_err(|e| sql_err(&e))?;
-            map.insert(name.clone(), sql_val_to_json(v));
+            let v = sql_val_to_json(row.get_ref(i).map_err(|e| sql_err(&e))?);
+            answer::spend(name.len() + answer::size_of(&v))?;
+            map.insert(name.clone(), v);
         }
         objects.push(Value::Object(map));
         if first_col.is_some() {
@@ -512,8 +599,9 @@ impl D1Store {
     pub fn open(dir: PathBuf, clock: Arc<HlcClock>, sync_node: String) -> anyhow::Result<Arc<Self>> {
         crate::auth::private_dir(&dir)?;
         let idx_path = dir.join("index.json");
-        let mut idx: D1Index = match std::fs::read(&idx_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
+        // (read as it comes: see `read_oplog`)
+        let mut idx: D1Index = match std::fs::File::open(&idx_path) {
+            Ok(file) => serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, file))
                 .map_err(|e| anyhow::anyhow!("corrupt D1 index {}: {e}", idx_path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => D1Index::default(),
             Err(e) => return Err(e.into()),
@@ -521,7 +609,7 @@ impl D1Store {
         if idx.epoch.is_empty() {
             idx.epoch = new_id();
         }
-        Ok(Arc::new(D1Store {
+        let store = Arc::new(D1Store {
             dir: Some(dir),
             read_only: AtomicBool::new(false),
             clock,
@@ -537,7 +625,13 @@ impl D1Store {
             frozen: Mutex::new(HashMap::new()),
             asked: Mutex::new(HashMap::new()),
             behind: Mutex::new(HashMap::new()),
-        }))
+            copies: Mutex::new(HashMap::new()),
+            mem_sizes: Mutex::new(HashMap::new()),
+            left_out: Mutex::new(HashMap::new()),
+            account_bytes: Mutex::new(HashMap::new()),
+        });
+        store.clear_copies();
+        Ok(store)
     }
 
     pub fn open_ephemeral(clock: Arc<HlcClock>, sync_node: String) -> Arc<Self> {
@@ -559,6 +653,10 @@ impl D1Store {
             frozen: Mutex::new(HashMap::new()),
             asked: Mutex::new(HashMap::new()),
             behind: Mutex::new(HashMap::new()),
+            copies: Mutex::new(HashMap::new()),
+            mem_sizes: Mutex::new(HashMap::new()),
+            left_out: Mutex::new(HashMap::new()),
+            account_bytes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -600,10 +698,30 @@ impl D1Store {
         let _ = self.limits.set(Box::new(limits));
     }
 
-    /// How large a database may grow by a query, if it is a user's.
+    /// How large a database may grow by a query, if it is a user's: to the
+    /// quota of one, and to what the account's others leave of the quota of all.
     fn size_limit(&self, db_id: &str) -> Option<u64> {
-        let owned = self.index.lock().unwrap().databases.get(db_id).is_some_and(|db| db.owner.is_some());
-        owned.then(|| self.limits.get().map(|l| l().d1_bytes)).flatten()
+        let owner = self.index.lock().unwrap().databases.get(db_id)?.owner.clone()?;
+        let limits = self.limits.get()?();
+        let here = self.db_path(db_id).and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
+        let others = self.account_bytes(&owner).saturating_sub(here);
+        Some(limits.d1_bytes.min(limits.d1_total_bytes.saturating_sub(others)))
+    }
+
+    /// What the account's databases take together, measured now and then
+    /// (there may be thousands of them).
+    fn account_bytes(&self, owner: &str) -> u64 {
+        const MEASURED_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+        if let Some((at, n)) = self.account_bytes.lock().unwrap().get(owner) {
+            if at.elapsed() < MEASURED_FOR {
+                return *n;
+            }
+        }
+        let n = self.usage(Some(owner))["bytes"].as_u64().unwrap_or(0);
+        let mut all = self.account_bytes.lock().unwrap();
+        all.retain(|_, (at, _)| at.elapsed() < MEASURED_FOR);
+        all.insert(owner.to_string(), (Instant::now(), n));
+        n
     }
 
     /// What the account `owner` keeps: `{databases, bytes}`.
@@ -662,7 +780,7 @@ impl D1Store {
                 map.entry(db_id.to_string())
                     .or_insert_with(|| {
                         let mut c = Connection::open_in_memory().expect("in-memory sqlite");
-                        let _ = configure_conn(&mut c, false, None);
+                        let _ = configure_conn(&mut c, false, Some(copies::IN_MEMORY));
                         Arc::new(Mutex::new(c))
                     })
                     .clone()
@@ -677,10 +795,7 @@ impl D1Store {
         let mut idx = self.index.lock().unwrap().clone();
         let sync = self.stamp(&mut idx, false);
         idx.oplog.push(D1Op { db_id: db_id.to_string(), is_exec, statements, sync, term: 0, seq: 0, changes: None, snapshot: false });
-        if idx.oplog.len() > MAX_OPLOG {
-            let drain = idx.oplog.len() - MAX_OPLOG;
-            idx.oplog.drain(0..drain);
-        }
+        trim_oplog(&mut idx.oplog);
         self.save_index(&idx)?;
         *self.index.lock().unwrap() = idx;
         Ok(())
@@ -1058,29 +1173,14 @@ impl D1Store {
         Ok(counts)
     }
 
-    /// The database as a file, with the position it is at; the caller
-    /// holds its lock.
-    fn export_unlocked(&self, db_id: &str) -> Result<Option<Vec<u8>>, String> {
-        if let Some(path) = self.db_path(db_id) {
-            if !path.exists() {
-                return Ok(None);
-            }
-            // Checkpoint WAL so the main .sqlite file is self-contained.
-            if let Ok(conn) = Connection::open(&path) {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            }
-            std::fs::read(&path).map(Some).map_err(|e| e.to_string())
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// The database as a file and the position `(term, seq)` it is at.
-    fn export_with_position(&self, db_id: &str) -> Result<Option<(Vec<u8>, u64, u64)>, String> {
+    /// The database as a file and the position `(term, seq)` it is at;
+    /// `None` also when it is larger than `most`.
+    fn export_with_position(&self, db_id: &str, most: u64) -> Result<Option<(Vec<u8>, u64, u64)>, String> {
         let lock = self.db_lock(db_id);
         let _g = lock.lock().unwrap();
         let (term, seq) = self.position(db_id);
-        Ok(self.export_unlocked(db_id)?.map(|b| (b, term, seq)))
+        let Some((path, _)) = self.checkpointed(db_id).filter(|(_, size)| *size <= most) else { return Ok(None) };
+        Ok(Some((std::fs::read(path).map_err(|e| e.to_string())?, term, seq)))
     }
 
     fn restore_sqlite_bytes(&self, db_id: &str, bytes: &[u8]) -> Result<(), String> {
@@ -1091,27 +1191,34 @@ impl D1Store {
 
     /// Replace the database with `bytes`; the caller holds its lock.
     fn restore_unlocked(&self, db_id: &str, bytes: &[u8]) -> Result<(), String> {
+        // owner-only: another user on the machine would read the replica
+        let tmp = match self.db_path(db_id) {
+            Some(path) => path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple())),
+            None => std::env::temp_dir().join(format!("fucf-d1-sync-{}.sqlite", uuid::Uuid::new_v4().simple())),
+        };
+        if let Some(parent) = tmp.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        crate::auth::write_private(&tmp, bytes).map_err(|e| e.to_string())?;
+        self.restore_file(db_id, &tmp)
+    }
+
+    /// Replace the database with the one in the file `tmp`, which is gone
+    /// afterwards; the caller holds its lock.
+    fn restore_file(&self, db_id: &str, tmp: &std::path::Path) -> Result<(), String> {
         if let Some(path) = self.db_path(db_id) {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-            crate::auth::write_private(&tmp, bytes).map_err(|e| e.to_string())?;
             let _ = std::fs::remove_file(format!("{}-wal", path.display()));
             let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-            std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+            std::fs::rename(tmp, &path).map_err(|e| e.to_string())?;
         } else {
-            // Write to temp file and use rusqlite::backup into in-memory DB.
-            // owner-only: another user on the machine would read the replica
-            let tmp = std::env::temp_dir().join(format!("fucf-d1-sync-{}.sqlite", uuid::Uuid::new_v4().simple()));
-            crate::auth::write_private(&tmp, bytes).map_err(|e| e.to_string())?;
-            let src = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+            let size = std::fs::metadata(tmp).map_or(0, |m| m.len());
+            let src = Connection::open_with_flags(tmp, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
             let mc = {
                 let mut map = self.mem_conns.lock().unwrap();
                 map.entry(db_id.to_string())
                     .or_insert_with(|| {
                         let mut c = Connection::open_in_memory().expect("in-memory sqlite");
-                        let _ = configure_conn(&mut c, false, None);
+                        let _ = configure_conn(&mut c, false, Some(copies::IN_MEMORY));
                         Arc::new(Mutex::new(c))
                     })
                     .clone()
@@ -1122,7 +1229,8 @@ impl D1Store {
                 backup.run_to_completion(100, std::time::Duration::from_millis(0), None).map_err(|e| e.to_string())?;
             }
             drop(src);
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp);
+            self.mem_sizes.lock().unwrap().insert(db_id.to_string(), size);
         }
         Ok(())
     }
@@ -1167,12 +1275,16 @@ impl SyncProvider for D1Store {
             }
         }
         if full_resync {
+            let mut room = INLINE_COPIES;
             for id in idx.databases.keys() {
                 // a node that is waiting for a copy has none to give
                 if idx.repl.get(id).is_some_and(|r| r.stale) {
                     continue;
                 }
-                if let Some((bytes, term, seq)) = self.export_with_position(id)? {
+                // (one without a primary can be had no other way)
+                let most = if idx.placements.contains_key(id) { room } else { copies::WHOLE };
+                if let Some((bytes, term, seq)) = self.export_with_position(id, most)? {
+                    room = room.saturating_sub(bytes.len() as u64);
                     payload.snapshots.push((id.clone(), B64.encode(&bytes)));
                     payload.positions.push((id.clone(), term, seq));
                 }

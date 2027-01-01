@@ -5646,12 +5646,12 @@ async function workerDomains(name) {
 // what the account uses of its quotas, and the limits each run of a Worker is held to (src/workers/quota.rs)
 const W_LIMITS = [["cpu_ms", "用户的 Worker 每次运行的 CPU 时间（毫秒）"], ["admin_cpu_ms", "管理员的 Worker 每次运行的 CPU 时间（毫秒）"], ["snippet_cpu_ms", "每个代码片段的 CPU 时间（毫秒）"],
   ["scripts", "Worker 数量"], ["script_bytes", "每个脚本的大小（字节）"], ["crons", "定时触发"], ["routes", "路由"], ["custom_domains", "自定义域名"], ["workflows", "Workflows"],
-  ["kv_namespaces", "KV 命名空间"], ["kv_keys", "KV 键"], ["kv_bytes", "KV 数据（字节）"], ["d1_databases", "D1 数据库"], ["d1_bytes", "每个 D1 数据库的大小（字节）"]];
+  ["kv_namespaces", "KV 命名空间"], ["kv_keys", "KV 键"], ["kv_bytes", "KV 数据（字节）"], ["d1_databases", "D1 数据库"], ["d1_bytes", "每个 D1 数据库的大小（字节）"], ["d1_total_bytes", "D1 数据总大小（字节）"]];
 const W_WARM = [["0", "每次都重新开始"], ["1", "管理员的 Worker 保留"], ["2", "所有 Worker 都保留"]];
 async function workerUsage() {
   const r = C.workerLimits = await api("GET", "/workers/limits"), e = (r.limits && r.limits.effective) || {}, u = r.usage || {}, kv = u.kv || {}, d1 = u.d1 || {};
   const rows = [["Worker 数量", u.scripts, e.scripts], ["定时触发", u.crons, e.crons], ["路由", u.routes, e.routes], ["自定义域名", u.custom_domains, e.custom_domains], ["Workflows", u.workflows, e.workflows],
-    ["KV 命名空间", kv.namespaces, e.kv_namespaces], ["KV 键", kv.keys, e.kv_keys], ["KV 数据", kv.bytes, e.kv_bytes, bytes], ["D1 数据库", d1.databases, e.d1_databases], ["D1 数据", d1.bytes, null, bytes]];
+    ["KV 命名空间", kv.namespaces, e.kv_namespaces], ["KV 键", kv.keys, e.kv_keys], ["KV 数据", kv.bytes, e.kv_bytes, bytes], ["D1 数据库", d1.databases, e.d1_databases], ["D1 数据", d1.bytes, e.d1_total_bytes, bytes]];
   const run = [["用户的 Worker", `每次运行 ${num(e.cpu_ms)} 毫秒 CPU`], ["管理员的 Worker", `每次运行 ${num(e.admin_cpu_ms)} 毫秒 CPU`], ["代码片段", `每个 ${num(e.snippet_cpu_ms)} 毫秒 CPU`],
     ["每个脚本", "最大 " + bytes(e.script_bytes)], ["每个 D1 数据库", "最大 " + bytes(e.d1_bytes)], ["运行环境", (W_WARM[e.warm_isolates] || W_WARM[1])[1]]];
   return card("用量", "", table([
@@ -7901,6 +7901,7 @@ const I18N_EN = {
   "所有 Worker 都保留": "Keep it for all Workers",
   "KV 数据": "KV data",
   "D1 数据": "D1 data",
+  "D1 数据总大小（字节）": "D1 data in all (bytes)",
   "用户的 Worker": "A user's Worker",
   "每次运行 {} 毫秒 CPU": "{} ms of CPU per run",
   "管理员的 Worker": "An administrators' Worker",

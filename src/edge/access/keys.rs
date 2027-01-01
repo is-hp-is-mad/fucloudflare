@@ -345,6 +345,13 @@ impl Keyring {
         self.keys.iter().find(|k| k.retires_at == 0 && k.pair.is_some())
     }
 
+    /// As a node has it that the private keys were withheld from.
+    #[cfg(test)]
+    pub fn public_only(&self) -> Keyring {
+        let keys = self.keys.iter().map(|k| Signer { kid: k.kid.clone(), pair: None, public: k.public.clone(), mac: None, retires_at: k.retires_at });
+        Keyring { keys: keys.collect() }
+    }
+
     /// The keys whose signatures count at `now`.
     fn valid(&self, now: u64) -> impl Iterator<Item = &Signer> {
         self.keys.iter().filter(move |k| k.retires_at == 0 || now < k.retires_at)
