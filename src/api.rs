@@ -5986,6 +5986,7 @@ fn launch_view(st: &ApiState) -> Value {
         "mail_listening": st.mail.as_ref().and_then(|m| m.status()["listening"].as_str().map(String::from)),
         "geoip": geo.is_some_and(|g| g.has_country_db()),
         "cn_provinces": geo.is_some_and(|g| g.has_cn_db()),
+        "geoip_zx": geo.is_some_and(|g| g.has_zx()),
         "reputation_lists": st.edge.reputation.get().map(|r| r.loaded().into_iter().map(|(name, n)| json!({ "name": name, "networks": n })).collect::<Vec<_>>()),
         "leaked_password_entries": st.edge.leaked_passwords.get().map(|t| t.entries()),
         "analytics_engine": st.edge.analytics_engine.enabled(),
@@ -7222,7 +7223,7 @@ async fn test_steering(State(st): St, Query(q): Params) -> ApiResult {
             "asn": loc.asn,
             "as_org": loc.as_org,
         },
-        "databases": { "country": geo.has_country_db(), "cn_provinces": geo.has_cn_db() },
+        "databases": { "country": geo.has_country_db(), "cn_provinces": geo.has_cn_db(), "zx": geo.has_zx() },
         "rule": rule.map(|r| json!({ "id": r.id, "name": r.name, "action": r.action, "nodes": r.nodes, "priority": r.priority })),
         "continent_nodes": continent,
         // what a `fastest` rule goes by: the nodes that measured this visitor's network, fastest first

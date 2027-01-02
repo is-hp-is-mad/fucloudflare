@@ -46,6 +46,8 @@ pub struct Geo {
     asn: Option<maxminddb::Reader<maxminddb::Mmap>>,
     /// ip2region databases (IPv4 and/or IPv6): provinces of mainland China.
     cn: Vec<crate::geo_cn::Xdb>,
+    /// Provinces of mainland IPv6 addresses by ZX (see crate::geo_zx), where its licence was agreed to.
+    zx: RwLock<Option<crate::geo_zx::Provinces>>,
     #[cfg(test)]
     pub fixed: HashMap<IpAddr, Location>,
     #[cfg(test)]
@@ -87,6 +89,16 @@ impl Geo {
     /// Whether an ip2region database is loaded.
     pub fn has_cn_db(&self) -> bool {
         !self.cn.is_empty()
+    }
+
+    /// Use `provinces` from now on.
+    pub fn set_zx(&self, provinces: crate::geo_zx::Provinces) {
+        *self.zx.write().unwrap() = Some(provinces);
+    }
+
+    /// Whether the ZX IPv6 database is loaded.
+    pub fn has_zx(&self) -> bool {
+        self.zx.read().unwrap().is_some()
     }
 
     /// Whether a Country/City GeoIP database is loaded.
@@ -136,7 +148,13 @@ impl Geo {
         // GeoLite2 rarely knows the province of a mainland address: ip2region does
         if matches!(loc.country.as_deref(), None | Some("CN")) {
             let ip = ip.to_canonical();
-            let place = self.cn.iter().find_map(|db| db.lookup(ip)).and_then(crate::geo_cn::parse);
+            let mut place = self.cn.iter().find_map(|db| db.lookup(ip)).and_then(crate::geo_cn::parse);
+            // ip2region has much of the mainland's IPv6 space in Beijing: ZX, when there, goes first
+            if let IpAddr::V6(v6) = ip {
+                if let Some(region) = self.zx.read().unwrap().as_ref().and_then(|zx| zx.lookup(v6)) {
+                    place.get_or_insert_with(Default::default).region = Some(region);
+                }
+            }
             if let Some(place) = place {
                 if loc.country.is_none() {
                     (loc.country, loc.continent) = (Some("CN".into()), Some("AS".into()));

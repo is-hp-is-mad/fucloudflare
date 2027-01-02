@@ -298,6 +298,11 @@ fn unix_now() -> u64 {
 }
 
 async fn fetch(edge: &super::Edge, url: &str) -> Result<String, String> {
+    fetch_bytes(edge, url, 64 << 20).await.map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// GET a public file of at most `max` bytes.
+pub(crate) async fn fetch_bytes(edge: &super::Edge, url: &str, max: usize) -> Result<bytes::Bytes, String> {
     use http_body_util::BodyExt;
     let target = super::upstream::Target::from_url(url)?;
     let uri: hyper::Uri = url.parse().map_err(|e| format!("{e}"))?;
@@ -312,8 +317,8 @@ async fn fetch(edge: &super::Edge, url: &str) -> Result<String, String> {
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
         }
-        let body = http_body_util::Limited::new(resp.into_body(), 64 << 20).collect().await.map_err(|e| e.to_string())?.to_bytes();
-        Ok(String::from_utf8_lossy(&body).into_owned())
+        let body = http_body_util::Limited::new(resp.into_body(), max).collect().await.map_err(|e| e.to_string())?.to_bytes();
+        Ok(body)
     };
     tokio::time::timeout(std::time::Duration::from_secs(120), exchange).await.map_err(|_| "timed out".to_string())?
 }

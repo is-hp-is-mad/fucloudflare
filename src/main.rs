@@ -25,6 +25,7 @@ mod fleetview;
 mod withheld;
 mod geo;
 mod geo_cn;
+mod geo_zx;
 mod gfw;
 #[cfg(unix)]
 mod handoff;
@@ -121,6 +122,14 @@ struct Args {
     /// rules by province. Default: those files next to --geoip-db, if present.
     #[arg(long, env = "FUCF_GEOIP_CN_DB", value_delimiter = ',')]
     geoip_cn_db: Vec<PathBuf>,
+
+    /// Agree to the licence of the "ZX IP地址数据库" (https://ip.zxinc.org/:
+    /// free, for non-commercial use only) and use it for the provinces of
+    /// mainland China's IPv6 addresses, most of which ip2region puts in
+    /// Beijing. The node then downloads it into <data-dir>/geoip-zx and
+    /// looks for a newer one every week. Off: nothing is downloaded or used.
+    #[arg(long, env = "FUCF_GEOIP_ZX_ACCEPT_LICENSE", default_value_t = false, action = clap::ArgAction::Set)]
+    geoip_zx_accept_license: bool,
 
     /// Domain whose every sub-name resolves to the edge (e.g. cdn.example.com,
     /// delegated to this server). Zones in "partial" mode CNAME their hosts to it.
@@ -1344,6 +1353,9 @@ async fn main() -> anyhow::Result<()> {
     };
     let geo = Arc::new(geo::Geo::open(args.geoip_db.as_deref(), args.geoip_asn_db.as_deref())?.with_cn(&args.geoip_cn_db, args.geoip_db.as_deref())?);
     let _ = edge.geo.set(geo.clone());
+    if args.geoip_zx_accept_license {
+        tokio::spawn(geo_zx::run(geo.clone(), edge.clone(), args.data_dir.join("geoip-zx")));
+    }
     if args.ip_reputation {
         // threat scores of visitors' addresses (see edge::reputation)
         let rep = Arc::new(edge::reputation::Reputation::new(Some(args.data_dir.join("reputation"))));

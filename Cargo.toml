@@ -60,6 +60,8 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["h
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 lol_html = "3"
 memmap2 = "0.9"
+# unpacks the ZX IPv6 database (LZMA only, no C code)
+sevenz-rust2 = { version = "0.30", default-features = false }
 
 # jemalloc on Linux (glibc and musl): it hands freed memory back to the OS
 # (see the `malloc_conf` in src/main.rs) where glibc's arenas keep it.
