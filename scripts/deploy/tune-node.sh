@@ -28,7 +28,8 @@ modprobe tcp_bbr 2>/dev/null || true
 sysctl -q --system
 sysctl -n net.ipv4.tcp_congestion_control net.core.default_qdisc net.ipv4.tcp_fastopen net.ipv4.tcp_rmem net.ipv4.tcp_slow_start_after_idle | tr '\n' ' '; echo
 
-# GeoIP databases (City for country+province + ASN), refreshed weekly.
+# GeoIP databases (City for country+province + ASN, ip2region for the provinces
+# of mainland China), refreshed weekly.
 install -d /var/lib/fucf-geoip
 cat > /usr/local/bin/fucf-geoip-update <<'EOF'
 #!/bin/sh
@@ -40,6 +41,15 @@ for db in GeoLite2-City GeoLite2-ASN; do
     if curl -fsSL -m 180 -o "$db.new" "https://github.com/P3TERX/GeoLite.mmdb/raw/download/$db.mmdb" \
         && [ "$(stat -c %s "$db.new")" -gt 1000000 ]; then
         cmp -s "$db.new" "$db.mmdb" 2>/dev/null || { mv "$db.new" "$db.mmdb"; changed=1; }
+    fi
+    rm -f "$db.new"
+done
+for db in ip2region_v4 ip2region_v6; do
+    # put together by hand (its original is kept next to it): left alone
+    [ -e "$db.xdb.orig" ] && continue
+    if curl -fsSL -m 180 -o "$db.new" "https://github.com/lionsoul2014/ip2region/raw/master/data/$db.xdb" \
+        && [ "$(stat -c %s "$db.new")" -gt 1000000 ]; then
+        cmp -s "$db.new" "$db.xdb" 2>/dev/null || { mv "$db.new" "$db.xdb"; changed=1; }
     fi
     rm -f "$db.new"
 done

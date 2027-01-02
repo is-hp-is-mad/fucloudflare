@@ -20,6 +20,10 @@
 #              Once set in the panel (系统设置), the panel's list wins.
 #   PANEL_HOST / CNAME_BASE  (optional; default what this node runs with
 #              now, else dashboard.DOMAIN / cdn.DOMAIN)
+#   GEOIP_ZX_ACCEPT_LICENSE  true: agree to the licence of the ZX IP地址数据库
+#              (https://ip.zxinc.org/, non-commercial use only); the node then
+#              downloads it for the provinces of China's IPv6 addresses
+#              (optional; default what this node runs with now, else false)
 #   RELEASE_KEY  public key that releases are signed with (optional; with
 #              it the node takes the builds the fleet rolls out by itself)
 #
@@ -50,6 +54,12 @@ PANEL_HOST=${PANEL_HOST:-dashboard.${DOMAIN}}
 CNAME_BASE=${CNAME_BASE:-${NOW_CNAME_BASE:-cdn.${DOMAIN}}}
 NS_NAMES=${NS_NAMES:-$(now_env FUCF_NS)}
 NS_NAMES=${NS_NAMES:-ns1.${DOMAIN},ns2.${DOMAIN},ns3.${DOMAIN},ns4.${DOMAIN},ns5.${DOMAIN}}
+GEOIP_ZX_ACCEPT_LICENSE=${GEOIP_ZX_ACCEPT_LICENSE:-$(now_env FUCF_GEOIP_ZX_ACCEPT_LICENSE)}
+GEOIP_ZX_ACCEPT_LICENSE=${GEOIP_ZX_ACCEPT_LICENSE:-false}
+case "$GEOIP_ZX_ACCEPT_LICENSE" in
+    true|false) ;;
+    *) echo "invalid GEOIP_ZX_ACCEPT_LICENSE '$GEOIP_ZX_ACCEPT_LICENSE' (expected true or false)" >&2; exit 1 ;;
+esac
 ROLE=${ROLE:-${FUCF_ROLE:-peer}}
 case "$ROLE" in
     peer|accelerate) ;;
@@ -117,6 +127,9 @@ FUCF_NS=${NS_NAMES}
 FUCF_CNAME_BASE=${CNAME_BASE}
 FUCF_GEOIP_DB=/var/lib/fucf-geoip/GeoLite2-Country.mmdb
 FUCF_GEOIP_ASN_DB=/var/lib/fucf-geoip/GeoLite2-ASN.mmdb
+# true: you agree to the licence of the ZX IP地址数据库 (https://ip.zxinc.org/,
+# non-commercial use only), and fucf downloads and uses it for China's IPv6 provinces.
+FUCF_GEOIP_ZX_ACCEPT_LICENSE=${GEOIP_ZX_ACCEPT_LICENSE}
 FUCF_API_LISTEN=127.0.0.1:8787
 EOF
 if [ -f /etc/haproxy/haproxy.cfg ]; then

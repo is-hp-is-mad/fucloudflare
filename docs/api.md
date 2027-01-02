@@ -5192,7 +5192,7 @@ GET    /system/settings                   the fleet's own settings (admins): "br
                                            "launch_name_servers", the zones whose name servers differ, and this node's
                                            launch parameters; ?fleet=1 adds "launch" (every node's: "node", "role",
                                            "started_at", "cname_base", "panel_host", "edge_ips", "name_servers",
-                                           "listeners", "release_key", "mail_listening", "geoip", "cn_provinces",
+                                           "listeners", "release_key", "mail_listening", "geoip", "cn_provinces", "geoip_zx",
                                            "reputation_lists", "leaked_password_entries", "analytics_engine"), asked
                                            now, and "fleet_nodes" (who answered; see "Views gathered on read")
 PATCH  /system/settings  PUT              {"brand": "...", "sign_in_check": "on|off", "name_servers": ["ns1.example.com", {"host", "node", "family":
@@ -5414,6 +5414,11 @@ GET /steering/measured
 Network, then node: `ms` is the running mean (a new handshake weighs a fifth), `samples` the
 handshakes in it, `age` the seconds since the last one. Measurements older than a day are left out, so
 a fleet that measured nothing yet answers `{}`; each node keeps at most 4000 networks.
+
+`GET /steering/test` tells which databases the answering node placed the address with, in
+`databases`: `country` (GeoLite2), `cn_provinces` (ip2region) and `zx` (the ZX database of China's
+IPv6 provinces, which a node uses only once its operator agreed to the licence, see
+`--geoip-zx-accept-license` in the README).
 `GET /steering/test` answers `measured` too: the network a `fastest` rule would go by for that
 address and the nodes fastest first (`{"network", "nodes": [{"name", "ms"}]}`), or `null`. Both need
 Fleet Read.

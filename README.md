@@ -43,6 +43,7 @@ cargo run --release -- --ns ns1.yourdomain.com,ns2.yourdomain.com --edge-ip 203.
 | `--api-listen` | `127.0.0.1:8787` | 管理 API 与面板 |
 | `--geoip-db` / `--geoip-asn-db` | 无 | MaxMind GeoLite2 Country / ASN 库；启用按大洲、国家、运营商调度和 `ip.geoip.*` 规则字段 |
 | `--geoip-cn-db` | `--geoip-db` 同目录下的 `ip2region_v4.xdb`、`ip2region_v6.xdb`（如果有） | [ip2region](https://github.com/lionsoul2014/ip2region) 库（Apache-2.0 / MIT）：中国大陆地址的省份。GeoLite2 只知道约六分之一大陆地址的省份，按省份调度要靠它 |
+| `--geoip-zx-accept-license` / `FUCF_GEOIP_ZX_ACCEPT_LICENSE` | `false` | 设为 `true` 表示你同意 [ZX IP地址数据库](https://ip.zxinc.org/) 的许可（免费，**仅限非商业使用**），节点才会下载并用它判断大陆 IPv6 地址的省份，见[按省份调度](#大陆-ipv6-地址的省份zx-ip地址数据库) |
 | `--cname-base` | 无 | 该域名下的所有子名都解析到边缘（如 `cdn.example.com`，需委托给本服务）；CNAME 接入模式的域名把主机名 CNAME 到它 |
 | `--panel-host` | 无 | 在边缘上以该主机名对外发布面板和管理 API（HTTPS，仍需令牌） |
 | `--panel-origin` | 无 | 多节点承载面板：本节点把面板主机名的请求转给运行面板的节点（`ip[:port]`，HTTPS，按面板主机名校验证书），访客地址随 `X-Forwarded-For` 带过去；以面板主机名配置的同步对端也直连这里。这样面板的 DNS 记录可以开代理、解析到任意节点 |
@@ -2273,6 +2274,22 @@ scripts/deploy/verify.sh                      # 节点互相探测 HTTPS / QUIC 
 中国大陆的流量在 au 与 eu 之间互为备用，只有两者都不可用时才会落到 us。
 按省份调度（规则的 `regions`，ISO 3166-2 代码如 `JS` `ZJ` `SH` `SD` `AH`）用 ip2region 判断大陆地址的省份：GeoLite2 City 只覆盖约六分之一的大陆地址，江苏电信的 DNS 就查不到省份，规则多半不命中。
 DNS 调度看到的是递归 DNS 的地址（带 ECS 时是访客网段）；面板「调度与 DNS 屏蔽」页可以输入 IP 测试定位和命中的规则。
+
+#### 大陆 IPv6 地址的省份（ZX IP地址数据库）
+
+ip2region、DB-IP 把电信和联通的大部分 IPv6 地址标成北京，GeoLite2 多数查不到省份，所以按省份的规则对 IPv6 访客（和用 IPv6 的递归 DNS）常常不命中。
+[ZX IP地址数据库](https://ip.zxinc.org/) 在这方面准得多，但它的许可只允许非商业使用，因此 fucf 不附带它，默认也不下载、不使用。
+
+同意它的许可（下载后在 `<data-dir>/geoip-zx/版权声明.txt`，也在官网的压缩包里）就在节点的 `/etc/fucf/fucf.env` 里写上，再重启 fucf：
+
+```
+FUCF_GEOIP_ZX_ACCEPT_LICENSE=true
+```
+
+- 节点从官网下载 `ip.7z`，取出 `ipv6wry.db` 和许可，放在 `<data-dir>/geoip-zx`，以后每周检查一次；换上新库不用重启。下载失败时每小时重试，期间照用已有的库或 ip2region。
+- 只用于大陆 IPv6 地址的省份，优先于 ip2region；IPv4 和国家、运营商的判断不变。
+- 每个节点单独设置。`GET /steering/test` 的 `databases.zx` 和面板「各节点启动参数」显示这个节点有没有加载它。
+- 改回 `false` 并重启就不再使用；已下载的文件可以删掉。
 
 `tune-node.sh` 针对 150–260 ms、5–15% 丢包的长肥管道：BBR + fq、TCP Fast Open、32 MiB 的 TCP 窗口上限、
 加大 UDP 默认缓冲（QUIC）、关闭空闲后慢启动、开启 MTU 探测；并安装每周更新的 GeoLite2 库。

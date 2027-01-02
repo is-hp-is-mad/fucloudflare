@@ -7097,7 +7097,7 @@ async function viewSystem() {
     const rows = (Array.isArray(f.launch) ? f.launch : []).filter(isObj);
     const list = l => ((l || []).length ? l.map(val).join(" ") : val(""));
     const loaded = n => [
-      n.geoip ? "GeoIP" : "", n.cn_provinces ? "省份库" : "", (n.reputation_lists || []).length ? "IP 纯净度库" : "",
+      n.geoip ? "GeoIP" : "", n.cn_provinces ? "省份库" : "", n.geoip_zx ? "ZX IPv6 省份库" : "", (n.reputation_lists || []).length ? "IP 纯净度库" : "",
       n.leaked_password_entries !== null && n.leaked_password_entries !== undefined ? "泄露密码表" : "", n.release_key ? "发布公钥" : "",
       n.analytics_engine ? "Analytics Engine" : "", n.mail_listening ? "SMTP 监听" : "",
     ].filter(Boolean);
@@ -11072,6 +11072,7 @@ const I18N_EN = {
   "各节点：": "By node:",
   "查询哪个节点的数据": "Whose data to query",
   "省份库": "Province database",
+  "ZX IPv6 省份库": "ZX IPv6 province database",
   "IP 纯净度库": "IP reputation data",
   "泄露密码表": "Leaked password table",
   "发布公钥": "Release public key",
