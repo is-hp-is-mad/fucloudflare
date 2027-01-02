@@ -481,12 +481,14 @@ test("the HTML view: sanitized, sandboxed, no remote images until asked, cid ima
   assert.equal(app.headers.get("x-frame-options"), "DENY");
 });
 
-test("what is left after taking elements out is looked at again", () => {
+test("taking an element out never joins its two sides into a new one", () => {
   for (const src of [
     `<me<meta>ta http-equiv="refresh" content="0;url=https://example.test/">a`,
     `<scr<script>x</script>ipt>a</scr<script>x</script>ipt>`,
     `<<base>base href="https://example.test/">a`,
     `<if<if<iframe></iframe>rame></iframe>rame src="https://example.test/">a`,
+    `a<meta http-equiv="refresh" content="0;url=https://example.test/"`,
+    `<me<?x?>ta http-equiv="refresh">a`,
   ]) assert.doesNotMatch(sanitizeHtml(src, { images: true }), /<\/?(meta|script|base|iframe)/i, src);
   let deep = "<meta>";
   for (let i = 0; i < 40; i++) deep = "<me" + deep + "ta>";

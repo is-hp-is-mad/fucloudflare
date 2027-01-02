@@ -2267,26 +2267,18 @@ function escapeAttr(s) {
  * policy, and (unless asked) remote images.
  */
 export function sanitizeHtml(src, opts) {
-  let h = String(src), before, passes = 0;
-  // Taking a piece out can join what stood on its two sides into a new tag:
-  // go on until there is nothing left to take out.
-  do {
-    if (++passes > 10) return "<pre>" + escapeAttr(h) + "</pre>";
-    before = h;
-    // whole elements, with their content
-    h = h.replace(/<(script|noscript|template|iframe|frame|frameset|object|applet|title|xml)\b[\s\S]*?<\/\1\s*>/gi, "");
-    // what is left of them, and elements that are dangerous or meaningless here
-    h = h.replace(/<\/?(script|noscript|template|iframe|frame|frameset|object|embed|applet|base|meta|link|form|input|button|textarea|select|option|isindex|portal|xml|title|html|head|body|!doctype)\b[^>]*>/gi, "");
-    h = h.replace(/<\?[\s\S]*?\?>/g, "");
-    // event handlers ("onclick=", also after a "/" as in <img/onerror=...>), in every tag
-    h = h.replace(/<[a-z][a-z0-9-]*(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) =>
-      tag.replace(/([\s\/"'])on[a-z0-9_-]*\s*=\s*("[^"]*"|'[^']*'|[^\s>]*)/gi, "$1"));
-  } while (h !== before);
-  return safeUrls(h, opts);
-}
-
-/** Dangerous URLs in attributes, `cid:` ones and, unless asked for, remote images. */
-function safeUrls(h, opts) {
+  let h = String(src);
+  // A blank stays where something was taken out, so that what stood on its
+  // two sides never joins into a new tag.
+  // whole elements, with their content
+  h = h.replace(/<(script|noscript|template|iframe|frame|frameset|object|applet|title|xml)\b[\s\S]*?<\/\1\s*>/gi, " ");
+  // what is left of them, and elements that are dangerous or meaningless here (also one the mail's end cuts off)
+  h = h.replace(/<\/?(script|noscript|template|iframe|frame|frameset|object|embed|applet|base|meta|link|form|input|button|textarea|select|option|isindex|portal|xml|title|html|head|body|!doctype)\b[^>]*(?:>|$)/gi, " ");
+  h = h.replace(/<\?[\s\S]*?\?>/g, " ");
+  // event handlers ("onclick=", also after a "/" as in <img/onerror=...>), in every tag
+  h = h.replace(/<[a-z][a-z0-9-]*(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) =>
+    tag.replace(/([\s\/"'])on[a-z0-9_-]*\s*=\s*("[^"]*"|'[^']*'|[^\s>]*)/gi, "$1"));
+  // dangerous URLs in attributes
   h = h.replace(/\s(href|src|action|formaction|xlink:href|background|poster|srcset)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, (all, attr, val) => {
     const v = val.replace(/^["']|["']$/g, "");
     // what the browser would read: entities decoded, blanks and control characters gone
