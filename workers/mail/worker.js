@@ -2267,28 +2267,22 @@ function escapeAttr(s) {
  * policy, and (unless asked) remote images.
  */
 export function sanitizeHtml(src, opts) {
+  let h = String(src), before, passes = 0;
   // Taking a piece out can join what stood on its two sides into a new tag:
   // go on until there is nothing left to take out.
-  let h = String(src);
-  for (let i = 0; i < 10; i++) {
-    const next = withoutActive(h);
-    if (next === h) return safeUrls(h, opts);
-    h = next;
-  }
-  return "<pre>" + escapeAttr(h) + "</pre>";
-}
-
-/** One pass over the elements and attributes that do something. */
-function withoutActive(h) {
-  // whole elements, with their content
-  h = h.replace(/<(script|noscript|template|iframe|frame|frameset|object|applet|title|xml)\b[\s\S]*?<\/\1\s*>/gi, "");
-  // what is left of them, and elements that are dangerous or meaningless here
-  h = h.replace(/<\/?(script|noscript|template|iframe|frame|frameset|object|embed|applet|base|meta|link|form|input|button|textarea|select|option|isindex|portal|xml|title|html|head|body|!doctype)\b[^>]*>/gi, "");
-  h = h.replace(/<\?[\s\S]*?\?>/g, "");
-  // event handlers ("onclick=", also after a "/" as in <img/onerror=...>), in every tag
-  h = h.replace(/<[a-z][a-z0-9-]*(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) =>
-    tag.replace(/([\s\/"'])on[a-z0-9_-]*\s*=\s*("[^"]*"|'[^']*'|[^\s>]*)/gi, "$1"));
-  return h;
+  do {
+    if (++passes > 10) return "<pre>" + escapeAttr(h) + "</pre>";
+    before = h;
+    // whole elements, with their content
+    h = h.replace(/<(script|noscript|template|iframe|frame|frameset|object|applet|title|xml)\b[\s\S]*?<\/\1\s*>/gi, "");
+    // what is left of them, and elements that are dangerous or meaningless here
+    h = h.replace(/<\/?(script|noscript|template|iframe|frame|frameset|object|embed|applet|base|meta|link|form|input|button|textarea|select|option|isindex|portal|xml|title|html|head|body|!doctype)\b[^>]*>/gi, "");
+    h = h.replace(/<\?[\s\S]*?\?>/g, "");
+    // event handlers ("onclick=", also after a "/" as in <img/onerror=...>), in every tag
+    h = h.replace(/<[a-z][a-z0-9-]*(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) =>
+      tag.replace(/([\s\/"'])on[a-z0-9_-]*\s*=\s*("[^"]*"|'[^']*'|[^\s>]*)/gi, "$1"));
+  } while (h !== before);
+  return safeUrls(h, opts);
 }
 
 /** Dangerous URLs in attributes, `cid:` ones and, unless asked for, remote images. */

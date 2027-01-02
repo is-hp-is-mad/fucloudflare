@@ -106,7 +106,7 @@ export function pieces(parts) {
     if (HAN.test(s)) found.push(s);
   };
   // a string of attributes for a tag written elsewhere: only the words of those attributes
-  if (/^\s*(?:[\w-]+(?:="[^"]*")?\s*)+$/.test(text) && text.includes('="')) {
+  if (/^\s*(?:[\w-]+="[^"]*"\s*|[\w-]+(?:\s+|$))+$/.test(text) && text.includes('="')) {
     for (const a of text.matchAll(/\b(?:title|aria-label|placeholder|alt)="([^"]*)"/g)) add(a[1]);
     return found;
   }
