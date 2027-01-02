@@ -1,13 +1,17 @@
 //! Mainland China (GFW) reachability probe per edge node.
 //!
-//! Periodically (every 15 minutes) probes two mainland-China websites that serve
+//! Periodically (every 5 minutes) probes two mainland-China websites that serve
 //! HTTP/1.1, HTTP/2 and HTTP/3 (`www.xiaohongshu.com` and `www.zhihu.com`)
 //! using Tencent DNSPod DoH (`doh.pub`) with a mainland-China EDNS Client
 //! Subnet, verifies via the local GeoIP database that the resolved IPv4/IPv6
-//! address is actually inside mainland China (`CN`), and sends up to 5 probes
-//! per site for each `(ip_version, protocol)` pair (stopping early on the
-//! first reply; `www.xiaohongshu.com` is skipped for IPv6 QUIC/UDP because it
+//! address is actually inside mainland China (`CN`), and sends up to 8 probes
+//! per site, 2 seconds apart, for each `(ip_version, protocol)` pair (stopping
+//! early on the first reply; `www.xiaohongshu.com` is skipped for IPv6 QUIC/UDP because it
 //! does not serve HTTP/3 over IPv6).
+//!
+//! A channel that gets no reply is probed again a minute later, and counts as
+//! blocked only when that round fails too: a short network problem is no block.
+//! One reply is enough to count as reachable again.
 //!
 //! All bytes spent by the probe are counted into the node's CDN traffic
 //! allowance (`Limits::add`).
@@ -30,9 +34,15 @@ const TARGETS: &[(&str, bool)] = &[
     ("www.xiaohongshu.com", false),
     ("www.zhihu.com", true),
 ];
-const MAX_ATTEMPTS: usize = 5;
+const MAX_ATTEMPTS: usize = 8;
+/// Wait after a failed attempt, so that one burst of loss does not take them all.
+const ATTEMPT_PAUSE: Duration = Duration::from_secs(2);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
-const PROBE_INTERVAL: Duration = Duration::from_secs(900);
+const PROBE_INTERVAL: Duration = Duration::from_secs(300);
+/// How soon a channel that just failed is looked at again.
+const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// Rounds in a row that must fail before a channel counts as blocked.
+const BLOCKED_AFTER: u32 = 2;
 const INITIAL_DELAY: Duration = Duration::from_secs(20);
 
 const CN_ECS_V4: &[&str] = &["114.114.114.0/24", "223.5.5.0/24", "119.29.29.0/24"];
@@ -294,7 +304,10 @@ async fn probe_channel(
             continue;
         };
         resolved_any = true;
-        for _ in 0..MAX_ATTEMPTS {
+        for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(ATTEMPT_PAUSE).await;
+            }
             let ok = if udp { probe_udp(ip, host, limits).await } else { probe_tcp(ip, host, limits).await };
             if ok {
                 return Some(true);
@@ -324,7 +337,41 @@ pub async fn probe_once(geo: &Geo, limits: &Limits, has_v4: bool, has_v6: bool) 
     }
 }
 
-/// Background task: probes mainland-China reachability every 15 minutes.
+/// Failed rounds in a row of each channel, which decide when it counts as blocked.
+#[derive(Default)]
+struct Confirm([u32; 4]);
+
+impl Confirm {
+    /// What to report after a round: a channel that failed keeps what `before`
+    /// said until `BLOCKED_AFTER` rounds in a row failed. True when a channel
+    /// waits for that confirmation.
+    fn apply(&mut self, before: &GfwStatus, mut round: GfwStatus) -> (GfwStatus, bool) {
+        let mut pending = false;
+        let channels = [
+            (&mut round.v4_tcp, before.v4_tcp),
+            (&mut round.v4_udp, before.v4_udp),
+            (&mut round.v6_tcp, before.v6_tcp),
+            (&mut round.v6_udp, before.v6_udp),
+        ];
+        for (failed, (now, before)) in self.0.iter_mut().zip(channels) {
+            match *now {
+                Some(true) => *failed = 0,
+                // the site's address could not be found: says nothing about the channel
+                None => {}
+                Some(false) => {
+                    *failed = failed.saturating_add(1);
+                    if *failed < BLOCKED_AFTER {
+                        *now = before;
+                        pending = true;
+                    }
+                }
+            }
+        }
+        (round, pending)
+    }
+}
+
+/// Background task: probes mainland-China reachability every 5 minutes.
 pub async fn run(monitor: Arc<GfwMonitor>, geo: Arc<Geo>, limits: Arc<Limits>, edge_ips: Vec<IpAddr>) {
     if !geo.has_country_db() {
         return;
@@ -335,23 +382,55 @@ pub async fn run(monitor: Arc<GfwMonitor>, geo: Arc<Geo>, limits: Arc<Limits>, e
         return;
     }
     tokio::time::sleep(INITIAL_DELAY).await;
+    let mut confirm = Confirm::default();
     loop {
-        let status = probe_once(&geo, &limits, has_v4, has_v6).await;
+        let round = probe_once(&geo, &limits, has_v4, has_v6).await;
+        let (status, pending) = confirm.apply(&monitor.get(), round);
         tracing::info!(
             v4_tcp = ?status.v4_tcp,
             v4_udp = ?status.v4_udp,
             v6_tcp = ?status.v6_tcp,
             v6_udp = ?status.v6_udp,
+            pending,
             "CN reachability probe completed"
         );
         monitor.set(status);
-        tokio::time::sleep(PROBE_INTERVAL).await;
+        tokio::time::sleep(if pending { RECHECK_INTERVAL } else { PROBE_INTERVAL }).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_channel_is_blocked_only_after_two_failed_rounds() {
+        let round = |v4_tcp| GfwStatus { v4_tcp, v6_tcp: Some(true), ..Default::default() };
+        let mut confirm = Confirm::default();
+        let mut seen = GfwStatus::default();
+        // what each round finds, what is reported after it, and whether it is looked at again soon
+        for (i, (found, reported, again)) in [
+            (Some(false), None, true), // the first round after a start: not known yet
+            (Some(true), Some(true), false),
+            (Some(false), Some(true), true), // one bad round changes nothing
+            (Some(true), Some(true), false),
+            (Some(false), Some(true), true),
+            (Some(false), Some(false), false), // the second in a row does
+            (Some(false), Some(false), false),
+            (Some(true), Some(true), false), // one reply is enough to come back
+            (Some(false), Some(true), true),
+            (None, None, false),
+            (Some(false), Some(false), false), // an unknown round in between does not start over
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (status, pending) = confirm.apply(&seen, round(found));
+            assert_eq!((status.v4_tcp, pending), (reported, again), "round {i}");
+            assert_eq!(status.v6_tcp, Some(true), "the other channels are on their own");
+            seen = status;
+        }
+    }
 
     #[test]
     fn status_and_doh_parsing() {
