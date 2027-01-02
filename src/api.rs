@@ -1296,12 +1296,14 @@ fn oauth_redirect_uri(cfg: &crate::auth::OAuthConfig, headers: &axum::http::Head
     (format!("{proto}://{host}/client/v4/auth/oauth/callback"), proto == "https")
 }
 
-fn oauth_random_b64url(len: usize) -> String {
+/// `len` random bytes in base64url, or `None` if the system has no randomness:
+/// a sign-in never starts with values that could be known.
+fn oauth_random_b64url(len: usize) -> Option<String> {
     use base64::Engine;
     use ring::rand::{SecureRandom, SystemRandom};
     let mut buf = vec![0u8; len];
-    let _ = SystemRandom::new().fill(&mut buf);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+    SystemRandom::new().fill(&mut buf).ok()?;
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
 }
 
 fn extract_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
@@ -1326,9 +1328,9 @@ async fn oauth_login(State(st): St, headers: axum::http::HeaderMap, Query(q): Pa
     if !cfg.enabled || cfg.issuer_url.is_empty() || cfg.client_id.is_empty() {
         return oauth_error_redirect("oauth_not_configured", false);
     }
-    let code_verifier = oauth_random_b64url(32);
-    let state = oauth_random_b64url(16);
-    let nonce = oauth_random_b64url(16);
+    let (Some(code_verifier), Some(state), Some(nonce)) = (oauth_random_b64url(32), oauth_random_b64url(16), oauth_random_b64url(16)) else {
+        return oauth_error_redirect("oauth_state_seal_failed", false);
+    };
     let challenge = {
         use base64::Engine;
         let d = ring::digest::digest(&ring::digest::SHA256, code_verifier.as_bytes());

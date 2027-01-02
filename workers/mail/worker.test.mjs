@@ -481,6 +481,20 @@ test("the HTML view: sanitized, sandboxed, no remote images until asked, cid ima
   assert.equal(app.headers.get("x-frame-options"), "DENY");
 });
 
+test("what is left after taking elements out is looked at again", () => {
+  for (const src of [
+    `<me<meta>ta http-equiv="refresh" content="0;url=https://example.test/">a`,
+    `<scr<script>x</script>ipt>a</scr<script>x</script>ipt>`,
+    `<<base>base href="https://example.test/">a`,
+    `<if<if<iframe></iframe>rame></iframe>rame src="https://example.test/">a`,
+  ]) assert.doesNotMatch(sanitizeHtml(src, { images: true }), /<\/?(meta|script|base|iframe)/i, src);
+  let deep = "<meta>";
+  for (let i = 0; i < 40; i++) deep = "<me" + deep + "ta>";
+  assert.doesNotMatch(sanitizeHtml(deep, { images: true }), /<meta/i);
+  const plain = `<table><tr><td style="color:red">1 &lt; 2</td></tr></table><p>ok</p>`;
+  assert.equal(sanitizeHtml(plain, { images: true }), plain);
+});
+
 test("sanitizeHtml on its own", () => {
   const out = sanitizeHtml(`<a HREF = " javascript:x">a</a><img SRC='//evil.test/x'><div style="x" ONMOUSEOVER="y" onfocus=z>t</div><img src="data:image/svg+xml,<svg onload=alert(1)>"><a href="&#106;ava&#x73;cript&colon;x">e</a><img/onerror=alert(1) src=y><p title='a>b' onclick=x>`, { images: false });
   assert.doesNotMatch(out, /javascript/i);
